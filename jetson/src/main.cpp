@@ -1,0 +1,176 @@
+// main.cpp —— P4 入口：取帧 → TensorRT 推理 → 解码 → 按阵营过滤 → 打印/画图
+//
+// 支持的输入源：
+//   --source <图|目录|视频>    离线相机（没相机也能验链路）
+//   --camera                  海康 MVS 相机（需要装 MVS SDK 且编译时打开 RM_HAS_MVS）
+//
+// 阵营（比赛前不知道自己是哪一方，必须可切）：
+//   --our-color red|blue       默认 red；只会保留**敌方颜色**的装甲板
+//
+// 用法：
+//   ./rm_infer --engine ~/rm_vision/best_fp16.engine --source ~/rm_vision/test --frames 100
+//   ./rm_infer --engine ... --camera --our-color blue --frames 300 --draw /tmp/last.jpg
+#include <opencv2/opencv.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "camera.hpp"
+#include "config.hpp"
+#include "trt_module.h"
+#include "types.h"
+
+namespace {
+
+double now_ms() {
+  using namespace std::chrono;
+  return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string engine = "best_fp16.engine";
+  std::string source;
+  std::string draw;
+  std::string our_color = "red";
+  bool use_camera = false;
+  int camera_index = 0;
+  int exposure_us = 0;
+  float conf = 0.25f;
+  int frames = 1;
+  std::string config_path = "config/rm_config.yaml";   // 参数总源
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto next = [&](const char* what) -> std::string {
+      if (i + 1 >= argc) { std::cerr << "[error] " << what << " 缺参数" << std::endl; std::exit(2); }
+      return argv[++i];
+    };
+    if (a == "--engine") engine = next("--engine");
+    else if (a == "--source") source = next("--source");
+    else if (a == "--draw") draw = next("--draw");
+    else if (a == "--our-color") our_color = next("--our-color");
+    else if (a == "--conf") conf = std::stof(next("--conf"));
+    else if (a == "--frames") frames = std::stoi(next("--frames"));
+    else if (a == "--camera") use_camera = true;
+    else if (a == "--camera-index") camera_index = std::stoi(next("--camera-index"));
+    else if (a == "--exposure") exposure_us = std::stoi(next("--exposure"));
+    else if (a == "--config") config_path = next("--config");
+    else { std::cerr << "[error] 未知参数 " << a << std::endl; return 2; }
+  }
+  if (!use_camera && source.empty()) {
+    std::cerr << "用法: " << argv[0]
+              << " --engine <engine> (--source <图|目录|视频> | --camera)"
+                 " [--our-color red|blue] [--conf 0.25] [--frames N] [--draw out.jpg]"
+              << std::endl;
+    return 2;
+  }
+
+  // 参数总源
+  rm::cfg::Config rcfg;
+  if (!rcfg.load(config_path)) {
+    std::cerr << "[error] 读不到配置 " << config_path << "：" << rcfg.error() << std::endl;
+    return 1;
+  }
+
+  const rm::TeamColor ours = rm::parse_team_color(our_color);
+  std::printf("我方阵营：%s → 只保留敌方（%s）装甲板\n",
+              rm::team_color_name(ours), ours == rm::TeamColor::kRed ? "蓝" : "红");
+
+  std::cout << "[1/3] 加载 engine: " << engine << std::endl;
+  rm::TrtModule module;
+  if (!module.load(engine)) return 1;
+
+  std::cout << "[2/3] 打开输入源" << std::endl;
+  std::unique_ptr<rm::Camera> cam;
+  if (use_camera) {
+#ifdef RM_HAS_MVS
+    rm::CameraConfig ccfg = rm::load_camera_config(rcfg);
+    ccfg.device_index = camera_index;
+    if (exposure_us > 0) ccfg.exposure_us = exposure_us;
+    cam = rm::make_mvs_camera(ccfg);
+    std::printf("      海康 MVS 相机 index=%d\n", camera_index);
+#else
+    std::cerr << "[error] 这次编译没打开 MVS 支持（缺 MVS SDK 头文件）。\n"
+                 "        要么装 MVS Linux ARM64 SDK，要么用 --source 指定图片/视频。"
+              << std::endl;
+    return 1;
+#endif
+  } else {
+    cam = rm::make_file_camera(source);
+    std::printf("      离线输入：%s\n", source.c_str());
+  }
+  if (!cam->open()) return 1;
+
+  std::cout << "[3/3] 推理循环" << std::endl;
+  rm::InferOptions opt;
+  opt.conf_thres = conf;
+
+  int idx = 0, shown = 0;
+  double t_start = now_ms();
+  double sum_pre = 0, sum_inf = 0, sum_post = 0;
+  cv::Mat last_view;
+
+  while (idx < frames) {
+    rm::Frame f;
+    if (!cam->grab(&f)) {
+      std::cerr << "  取帧失败，退出" << std::endl;
+      break;
+    }
+    cv::Mat view(f.height, f.width, CV_8UC3, const_cast<uint8_t*>(f.data),
+                 static_cast<size_t>(f.step));
+
+    rm::InferTiming tm;
+    auto dets = module.detect(f.data, f.width, f.height, f.step, opt, &tm);
+    sum_pre += tm.pre_ms;
+    sum_inf += tm.infer_ms;
+    sum_post += tm.post_ms;
+    ++idx;
+
+    int enemy = 0;
+    for (auto& d : dets) {
+      if (!d.is_enemy(ours)) continue;          // 打自己人是要出事的
+      ++enemy;
+      if (shown < 10) {
+        std::printf("  帧%4d  %-3s conf %.3f  框 [%.1f, %.1f, %.1f, %.1f]\n",
+                    idx, rm::kClassNames[d.class_id], d.conf,
+                    d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]);
+        std::printf("        角点 1(%.1f,%.1f) 2(%.1f,%.1f) 3(%.1f,%.1f) 4(%.1f,%.1f)\n",
+                    d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
+                    d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y);
+        ++shown;
+      }
+      if (!draw.empty()) {
+        cv::rectangle(view, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
+                      cv::Point(static_cast<int>(d.bbox[2]), static_cast<int>(d.bbox[3])),
+                      cv::Scalar(0, 255, 255), 2);
+        for (int k = 0; k < 4; ++k) {
+          cv::circle(view, cv::Point(static_cast<int>(d.pts[k].x), static_cast<int>(d.pts[k].y)),
+                     5, cv::Scalar(0, 0, 255), -1);
+        }
+        cv::putText(view, rm::kClassNames[d.class_id],
+                    cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1]) - 6),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 255), 2);
+      }
+    }
+    if (!draw.empty()) last_view = view.clone();
+  }
+
+  const double dt = now_ms() - t_start;
+  std::printf("\n  共处理 %d 帧，用时 %.1f ms\n", idx, dt);
+  if (idx > 0) {
+    std::printf("  平均：预处理 %.2f ms  推理 %.2f ms  后处理 %.2f ms\n",
+                sum_pre / idx, sum_inf / idx, sum_post / idx);
+    std::printf("  **整链 %.1f fps（%.2f ms/帧，含取帧）**\n", idx * 1000.0 / dt, dt / idx);
+  }
+  if (!draw.empty() && !last_view.empty()) {
+    cv::imwrite(draw, last_view);
+    std::cout << "  最后一帧可视化已存: " << draw << std::endl;
+  }
+  cam->close();
+  return 0;
+}

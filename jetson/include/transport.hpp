@@ -1,0 +1,253 @@
+// transport.hpp —— 数据传输层（视觉 ↔ C 板、视觉 ↔ PC）
+//
+// # 为什么单独抽一层
+//   以前"往电控发数据"这件事散在 io 线程里，一句 TODO 顶着。
+//   现在它是一个**通用通道**：帧格式、CRC、编解码、串口/UDP/文件后端
+//   全部与具体消息无关 —— 加一条新协议只要在 protocol.yaml 里加一段字段定义。
+//
+// # 帧格式（所有通道通用，见 config/protocol.yaml）
+//   +------+--------+------+--------+-------------------+--------+
+//   | SOF  |  CMD   | VER  |  LEN   |      PAYLOAD       | CRC16  |
+//   | 0xA5 | 1 byte | 1 B  | 2 (LE) |      LEN 字节      | 2 (LE) |
+//   +------+--------+------+--------+-------------------+--------+
+//   CRC16 : CCITT-FALSE（poly 0x1021, init 0xFFFF, 不反射, xorout 0x0000）
+//   覆盖  : SOF 到 PAYLOAD 末尾，**不含 CRC 自身**
+//   字节序: 全小端
+//
+// # 为什么这么设计（为了"好改"）
+//   ① **字段表驱动**：protocol.yaml 里的字段定义是格式的**唯一真相**，
+//      编码器、解码器、PC 端工具、接口文档全都从它生成 ——
+//      改一处，三边同时生效，不会出现"文档说 A、代码发 B"。
+//   ② **VER + LEN**：加字段、删字段、改宽度都不破坏分帧。
+//      接收端按 LEN 取载荷，VER 不同就只解析自己认识的字段，其余忽略。
+//   ③ **通道与消息解耦**：串口/UDP/文件只是后端，换传输方式不改编码器。
+//   ④ **CRC 只有一处实现**：全项目只有一个 crc16() 函数。
+//
+// # 通道
+//   ec    : 视觉 ↔ C 板（UART，50 Hz 视觉→电控，心跳 100 ms）
+//   debug : 视觉 → PC（UART / UDP / 文件，只发数据不发图像）
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "config.hpp"
+
+namespace rm {
+namespace tx {
+
+// ---------------------------------------------------------------- CRC
+
+// CRC16-CCITT-FALSE：poly 0x1021, init 0xFFFF, 不反射, xorout 0x0000
+uint16_t crc16(const uint8_t* data, size_t len);
+
+// ---------------------------------------------------------------- 字段表
+
+enum class FieldType { kU8, kI8, kU16, kI16, kU32, kI32, kF32, kF64 };
+
+size_t field_width(FieldType t);
+bool field_type_from_string(const std::string& s, FieldType* out);
+
+struct FieldSpec {
+  std::string name;
+  FieldType type = FieldType::kF32;
+  std::string unit;
+  std::string desc;
+};
+
+// 一段载荷的格式定义
+class Schema {
+ public:
+  Schema() = default;
+  Schema(std::string name, uint8_t cmd, uint8_t ver, std::vector<FieldSpec> fields);
+
+  const std::string& name() const { return name_; }
+  uint8_t cmd() const { return cmd_; }
+  uint8_t ver() const { return ver_; }
+  const std::vector<FieldSpec>& fields() const { return fields_; }
+  size_t size() const { return size_; }              // 固定区字节数
+  int index_of(const std::string& name) const;
+  size_t offset_of(int idx) const;                  // 第 idx 个字段在固定区里的偏移
+  size_t width_of(int idx) const;
+
+ private:
+  std::string name_;
+  uint8_t cmd_ = 0;
+  uint8_t ver_ = 0;
+  std::vector<FieldSpec> fields_;
+  std::vector<size_t> offsets_;
+  size_t size_ = 0;
+};
+
+// 从 protocol.yaml 建出所有 schema：key = 帧名
+std::map<std::string, Schema> load_schemas(const cfg::Config& c);
+
+// ---------------------------------------------------------------- 载荷
+
+// 载荷 = 固定区（按 schema 排布）+ 可选变长区（检测框这种数量不定的）
+class Payload {
+ public:
+  Payload() = default;
+  explicit Payload(const Schema* s) : schema_(s), buf_(s ? s->size() : 0, 0) {}
+
+  const Schema* schema() const { return schema_; }
+
+  // 按字段名写数值（自动按 schema 里的类型做窄化转换）
+  bool set(const std::string& field, double v);
+  // 按字段名读数值
+  bool get(const std::string& field, double* v) const;
+  bool get_i(const std::string& field, int* v) const;
+
+  // 变长区：按 f32 追加
+  void append_f32(float v);
+  // 变长区：按固定记录（schema）追加一条
+  void append_record(const Schema& rec, const Payload& values);
+  // 变长区：追加原始字节（比如 JPEG 图像）
+  void append_bytes(const uint8_t* data, size_t n);
+  // 取变长区（固定区 fixed_len 之后的字节）
+  std::vector<uint8_t> tail(size_t fixed_len) const;
+
+  const uint8_t* data() const { return buf_.data(); }
+  uint8_t* mutable_data() { return buf_.data(); }
+  size_t size() const { return buf_.size(); }
+  void resize(size_t n) { buf_.resize(n, 0); }
+  const std::vector<uint8_t>& bytes() const { return buf_; }
+
+ private:
+  const Schema* schema_ = nullptr;
+  std::vector<uint8_t> buf_;
+};
+
+// ---------------------------------------------------------------- 传输后端
+
+class Transport {
+ public:
+  virtual ~Transport() = default;
+  virtual bool open() = 0;
+  virtual void close() = 0;
+  virtual bool is_open() const = 0;
+  // 写。返回写入字节数，<0 表示失败
+  virtual int write(const uint8_t* buf, size_t len) = 0;
+  // 读。返回读到的字节数；0 = 超时；<0 = 错误
+  virtual int read(uint8_t* buf, size_t len, int timeout_ms) = 0;
+  virtual const char* kind() const = 0;
+};
+
+// 串口（termios 原始模式）
+class SerialTransport : public Transport {
+ public:
+  SerialTransport(std::string dev, int baud);
+  ~SerialTransport() override;
+  bool open() override;
+  void close() override;
+  bool is_open() const override { return fd_ >= 0; }
+  int write(const uint8_t* buf, size_t len) override;
+  int read(uint8_t* buf, size_t len, int timeout_ms) override;
+  const char* kind() const override { return "serial"; }
+  const std::string& device() const { return dev_; }
+
+ private:
+  std::string dev_;
+  int baud_;
+  int fd_ = -1;
+};
+
+// 文件（写文件；调试/回放用，读不支持）
+class FileTransport : public Transport {
+ public:
+  explicit FileTransport(std::string path);
+  ~FileTransport() override;
+  bool open() override;
+  void close() override;
+  bool is_open() const override { return f_ != nullptr; }
+  int write(const uint8_t* buf, size_t len) override;
+  int read(uint8_t*, size_t, int) override { return -1; }
+  const char* kind() const override { return "file"; }
+
+ private:
+  std::string path_;
+  void* f_ = nullptr;
+};
+
+// UDP（调试通道走 WiFi 时用）
+class UdpTransport : public Transport {
+ public:
+  UdpTransport(std::string host, int port);
+  ~UdpTransport() override;
+  bool open() override;
+  void close() override;
+  bool is_open() const override { return fd_ >= 0; }
+  int write(const uint8_t* buf, size_t len) override;
+  int read(uint8_t* buf, size_t len, int timeout_ms) override;
+  const char* kind() const override { return "udp"; }
+
+ private:
+  std::string host_;
+  int port_;
+  int fd_ = -1;
+};
+
+// ---------------------------------------------------------------- 通道
+
+struct ChannelStats {
+  uint64_t tx_frames = 0;
+  uint64_t rx_frames = 0;
+  uint64_t crc_errors = 0;
+  uint64_t resyncs = 0;
+  uint64_t tx_bytes = 0;
+  uint64_t rx_bytes = 0;
+  uint64_t tx_fail = 0;
+  uint64_t last_tx_ms = 0;
+};
+
+class Channel {
+ public:
+  Channel(std::string name, std::unique_ptr<Transport> t) : name_(std::move(name)), t_(std::move(t)) {}
+  ~Channel() { close(); }
+
+  bool open();
+  void close();
+  bool is_open() const { return t_ && t_->is_open(); }
+
+  // 发一帧：cmd + payload（payload 的 schema 要和 cmd 对得上）
+  bool send(uint8_t cmd, const Payload& p);
+  // 收一帧：超时返回 false。*cmd 给出命令字，p 按 schema 填好
+  bool recv(uint8_t* cmd, Payload* p, int timeout_ms);
+
+  // 发送节流：按 tx_hz 判断现在该不该发
+  bool should_send(uint64_t now_ms);   // 非 const：返回 true 时会记下发送时刻
+  void set_tx_hz(double hz) { tx_hz_ = hz; }
+  double tx_hz() const { return tx_hz_; }
+
+  const ChannelStats& stats() const { return st_; }
+  const std::string& name() const { return name_; }
+  Transport* transport() { return t_.get(); }
+
+  // 手动注入接收缓冲（测试用）
+  void feed(const uint8_t* buf, size_t len);
+
+ private:
+  bool fill(int timeout_ms);
+
+  std::string name_;
+  std::unique_ptr<Transport> t_;
+  ChannelStats st_;
+  std::vector<uint8_t> rx_;
+  double tx_hz_ = 0.0;
+  uint64_t next_send_ms_ = 0;   // 下次允许发送的时刻（累加，保证长期频率准）
+};
+
+// 组帧 / 拆帧（暴露出来方便单测与工具复用）
+std::vector<uint8_t> encode_frame(uint8_t cmd, const Payload& p);
+// 从 buf[pos..] 解析一帧。成功返回 true 并推进 pos；crc_ok 给出这一帧的 CRC 状态。
+// crc_errors（可选）累加扫描过程中遇到的 CRC 错帧数 —— 用来做链路统计。
+bool decode_frame(const std::vector<uint8_t>& buf, size_t* pos, uint8_t* cmd,
+                  const Schema* schema, Payload* out, bool* crc_ok,
+                  int* crc_errors = nullptr);
+
+}  // namespace tx
+}  // namespace rm

@@ -1,0 +1,19 @@
+# ---- 本地大体积数据（放在这里，不进 Git）----
+/data/
+/archive/
+/out/
+/calib/images/
+
+# ---- Python / Blender / 编译缓存 ----
+__pycache__/
+*.py[cod]
+*.blend1
+_armor_cache.blend
+/tools/bridge_selftest/build/
+
+# ---- 本机密钥与私有配置 ----
+.vscode/
+.env
+.env.*
+*.pem
+*.key

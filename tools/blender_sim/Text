@@ -1,0 +1,910 @@
+import bpy
+import math
+import os
+from mathutils import Vector
+
+# ============================================================
+# 参数
+# ============================================================
+
+TEAM = "RED"              # RED / BLUE
+NUMBER = "3"              # 中央编号，例如 "1"、"2"、"3"
+
+WIDTH = 0.135             # 米：风格化小装甲板宽度
+HEIGHT = 0.125            # 米：高度
+DEPTH = 0.016             # 米：厚度
+
+LED_STRENGTH = 8.0        # 灯带自发光强度
+SAMPLES = 128
+
+OUTPUT_DIR = r"E:\robomaster\视觉框架\tools\blender_sim"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+SX = WIDTH / 0.135
+SY = HEIGHT / 0.125
+SCALE = max(SX, SY)
+
+# ============================================================
+# 清空场景
+# ============================================================
+
+if bpy.context.object and bpy.context.object.mode != "OBJECT":
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+bpy.ops.object.select_all(action="SELECT")
+bpy.ops.object.delete(use_global=False)
+
+scene = bpy.context.scene
+scene.unit_settings.system = "METRIC"
+
+root = bpy.data.objects.new("RM_Small_Armor", None)
+scene.collection.objects.link(root)
+
+# 模型在局部 XY 平面制作，局部 +Z 是正面。
+# 整体竖直摆放，正面朝世界 -Y。
+root.rotation_euler.x = math.radians(90)
+root.location.z = HEIGHT / 2 + 0.003
+
+# ============================================================
+# 材质
+# ============================================================
+
+def make_mat(name, color, roughness=0.4,
+             metallic=0.0, emission=0.0):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+
+    shader = mat.node_tree.nodes.get("Principled BSDF")
+    shader.inputs["Base Color"].default_value = (*color, 1)
+    shader.inputs["Roughness"].default_value = roughness
+    shader.inputs["Metallic"].default_value = metallic
+
+    if emission:
+        socket = shader.inputs.get("Emission Color")
+        if socket is None:
+            socket = shader.inputs.get("Emission")
+        if socket is not None:
+            socket.default_value = (*color, 1)
+
+        strength = shader.inputs.get("Emission Strength")
+        if strength is not None:
+            strength.default_value = emission
+
+    return mat
+
+
+black = make_mat(
+    "黑色外壳", (0.016, 0.020, 0.025), 0.38
+)
+panel = make_mat(
+    "中央受击面", (0.025, 0.030, 0.036), 0.60
+)
+rubber = make_mat(
+    "接缝与灯槽", (0.004, 0.006, 0.008), 0.75
+)
+metal = make_mat(
+    "金属螺丝", (0.25, 0.28, 0.32), 0.3, 0.85
+)
+white = make_mat(
+    "白色编号", (0.85, 0.88, 0.90), 0.6
+)
+ground_mat = make_mat(
+    "深色地面", (0.028, 0.035, 0.045), 0.48
+)
+
+led_color = (
+    (1.0, 0.008, 0.003)
+    if TEAM.upper() == "RED"
+    else (0.003, 0.065, 1.0)
+)
+
+led_mat = make_mat(
+    "灯条自发光",
+    led_color,
+    roughness=0.25,
+    emission=LED_STRENGTH
+)
+
+# ============================================================
+# 建模工具
+# ============================================================
+
+def finish(obj, mat, bevel=0.0):
+    obj.parent = root
+    obj.data.materials.append(mat)
+
+    if bevel:
+        mod = obj.modifiers.new("倒角", "BEVEL")
+        mod.width = bevel
+        mod.segments = 3
+
+        mod = obj.modifiers.new("加权法线", "WEIGHTED_NORMAL")
+        mod.keep_sharp = True
+
+    return obj
+
+
+def prism(name, points, bottom, top, mat, bevel=0.0):
+    points = [(x * SX, y * SY) for x, y in points]
+    n = len(points)
+
+    verts = (
+        [(x, y, bottom) for x, y in points]
+        + [(x, y, top) for x, y in points]
+    )
+
+    faces = [
+        tuple(reversed(range(n))),
+        tuple(range(n, 2 * n))
+    ]
+
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append((i, j, j + n, i + n))
+
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+
+    return finish(obj, mat, bevel)
+
+
+def box(name, pos, size, mat, bevel=0.0):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=pos)
+    obj = bpy.context.object
+    obj.name = name
+    obj.dimensions = size
+
+    bpy.ops.object.transform_apply(
+        location=False, rotation=False, scale=True
+    )
+
+    return finish(obj, mat, bevel)
+
+
+def screw(x, y):
+    x *= SX
+    y *= SY
+
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=32,
+        radius=0.0027,
+        depth=0.0015,
+        location=(x, y, DEPTH / 2 + 0.001)
+    )
+    obj = bpy.context.object
+    obj.name = "固定螺丝"
+    finish(obj, metal, 0.00025)
+
+    for angle in (0, math.pi / 2):
+        slot = box(
+            "十字槽",
+            (x, y, DEPTH / 2 + 0.00178),
+            (0.0036, 0.00055, 0.00012),
+            rubber
+        )
+        slot.rotation_euler.z = angle
+
+
+# ============================================================
+# 小装甲板外壳
+# ============================================================
+
+outline = [
+    (-0.0545, -0.0625),
+    ( 0.0545, -0.0625),
+    ( 0.0675, -0.048),
+    ( 0.0675,  0.048),
+    ( 0.0545,  0.0625),
+    (-0.0545,  0.0625),
+    (-0.0675,  0.048),
+    (-0.0675, -0.048),
+]
+
+prism(
+    "小装甲板外壳",
+    outline,
+    -DEPTH / 2,
+    DEPTH / 2,
+    black,
+    0.0015
+)
+
+front_z = DEPTH / 2
+
+center = [
+    (-0.036, -0.049),
+    ( 0.036, -0.049),
+    ( 0.043, -0.040),
+    ( 0.043,  0.040),
+    ( 0.036,  0.049),
+    (-0.036,  0.049),
+    (-0.043,  0.040),
+    (-0.043, -0.040),
+]
+
+prism(
+    "中央面板密封边",
+    [(x * 1.05, y * 1.035) for x, y in center],
+    front_z,
+    front_z + 0.0015,
+    rubber,
+    0.0006
+)
+
+prism(
+    "中央受击面",
+    center,
+    front_z + 0.001,
+    front_z + 0.0026,
+    panel,
+    0.0008
+)
+
+# ============================================================
+# 左右灯条
+# ============================================================
+
+# 左灯条轮廓，右灯条通过镜像生成。
+#
+# 尺寸按**官方小装甲模块**（assets/armor/小装甲模块_官方图3-16.png）来，
+# 并且必须和 jetson/config/rm_config.yaml 的 armor 段一致：
+#     armor.width_mm  = 132  ← 两条灯条**外沿**之间的宽度
+#     armor.height_mm =  54  ← 灯条本身的长度
+# 视觉框架的 PnP 就是拿这个 132×54 的矩形当物点（half_w=0.066 / half_h=0.027），
+# 仿真的灯条画得不对，角点误差和距离误差就永远对不上。
+# 以前这里是 x∈[-59,-50]、y∈[-46,46]（外沿 118mm、灯条 92mm），两个数都错了。
+left_strip = [
+    (-0.066, -0.027),
+    (-0.057, -0.020),
+    (-0.057,  0.020),
+    (-0.066,  0.027),
+]
+
+right_strip = [
+    (-x, y) for x, y in reversed(left_strip)
+]
+
+for name, points in (
+    ("左灯条", left_strip),
+    ("右灯条", right_strip)
+):
+    cx = sum(x for x, y in points) / len(points)
+    cy = sum(y for x, y in points) / len(points)
+
+    # 灯槽略大于发光面。
+    socket_points = [
+        (
+            cx + (x - cx) * 1.35,
+            cy + (y - cy) * 1.07
+        )
+        for x, y in points
+    ]
+
+    prism(
+        name + "_黑色灯槽",
+        socket_points,
+        front_z,
+        front_z + 0.0018,
+        rubber,
+        0.0007
+    )
+
+    prism(
+        name + "_发光面",
+        points,
+        front_z + 0.0018,
+        front_z + 0.0034,
+        led_mat,
+        0.0006
+    )
+
+# ============================================================
+# 中央数字
+# ============================================================
+
+bpy.ops.object.text_add(
+    location=(0, 0, front_z + 0.0029)
+)
+number = bpy.context.object
+number.name = "装甲板数字_" + NUMBER
+number.parent = root
+
+number.data.body = NUMBER
+number.data.align_x = "CENTER"
+number.data.align_y = "CENTER"
+number.data.size = 0.082 * min(SX, SY)
+number.data.extrude = 0.00005
+number.data.bevel_depth = 0.00002
+number.data.materials.append(white)
+
+# ============================================================
+# 四角螺丝与背座
+# ============================================================
+
+for x in (-0.047, 0.047):
+    for y in (-0.053, 0.053):
+        screw(x, y)
+
+box(
+    "背部安装座",
+    (0, 0, -DEPTH / 2 - 0.005),
+    (0.050 * SX, 0.046 * SY, 0.010),
+    black,
+    0.0015
+)
+
+# ============================================================
+# 灯带辅助照明
+# ============================================================
+
+# 灯带材质本身已经真实发光。
+# 下列弱点光用于增强近处的彩色光照，减少小发光面采样噪点。
+# 它们不是合成器光晕。
+for side in (-1, 1):
+    for y in (-0.030, 0.030):
+        bpy.ops.object.light_add(
+            type="POINT",
+            location=(
+                side * 0.0545 * SX,
+                y * SY,
+                front_z + 0.007
+            )
+        )
+        light = bpy.context.object
+        light.name = "灯带辅助光"
+        light.parent = root
+        light.data.color = led_color
+        light.data.energy = 0.035 * SCALE ** 2
+        light.data.shadow_soft_size = 0.012 * SCALE
+
+# ============================================================
+# 地面、相机、产品灯光
+# ============================================================
+
+bpy.ops.mesh.primitive_plane_add(size=200)
+ground = bpy.context.object
+ground.name = "地面"
+ground.data.materials.append(ground_mat)
+
+target = Vector((0, 0, HEIGHT / 2 + 0.003))
+
+
+def point_at(obj, target_pos):
+    direction = Vector(target_pos) - obj.location
+    obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
+bpy.ops.object.camera_add(
+    location=(
+        0.13 * SCALE,
+        -0.44 * SCALE,
+        target.z + 0.11 * SCALE
+    )
+)
+camera = bpy.context.object
+camera.name = "展示相机"
+camera.data.type = "ORTHO"
+camera.data.ortho_scale = max(WIDTH, HEIGHT) * 1.8
+camera.data.clip_start = 0.001
+point_at(camera, target)
+scene.camera = camera
+
+
+def area_light(name, pos, power, size, color):
+    bpy.ops.object.light_add(type="AREA", location=pos)
+    obj = bpy.context.object
+    obj.name = name
+    obj.data.energy = power * SCALE ** 2
+    obj.data.shape = "DISK"
+    obj.data.size = size * SCALE
+    obj.data.color = color
+    point_at(obj, target)
+
+
+area_light(
+    "主光",
+    (-0.22 * SCALE, -0.30 * SCALE, 0.35 * SCALE),
+    9,
+    0.30,
+    (0.85, 0.90, 1.0)
+)
+
+area_light(
+    "柔和补光",
+    (0.25 * SCALE, -0.15 * SCALE, 0.23 * SCALE),
+    4,
+    0.25,
+    (1.0, 0.90, 0.82)
+)
+
+area_light(
+    "背部轮廓光",
+    (0.05 * SCALE, 0.20 * SCALE, 0.30 * SCALE),
+    14,
+    0.22,
+    (0.60, 0.75, 1.0)
+)
+
+world = bpy.data.worlds.new("暗色环境")
+world.use_nodes = True
+bg = world.node_tree.nodes.get("Background")
+bg.inputs["Color"].default_value = (0.02, 0.025, 0.04, 1)
+bg.inputs["Strength"].default_value = 0.15
+scene.world = world
+
+# ============================================================
+# 渲染设置
+# ============================================================
+
+scene.render.engine = "CYCLES"
+scene.cycles.samples = SAMPLES
+scene.cycles.use_denoising = True
+scene.cycles.use_adaptive_sampling = True
+scene.cycles.adaptive_threshold = 0.015
+
+scene.render.resolution_x = 1400
+scene.render.resolution_y = 1400
+scene.render.resolution_percentage = 100
+
+try:
+    scene.view_settings.view_transform = "AgX"
+except (TypeError, ValueError):
+    scene.view_settings.view_transform = "Filmic"
+
+scene.view_settings.exposure = 0
+scene.view_settings.gamma = 1
+
+# Blender 5.1：不使用旧版 scene.node_tree。
+scene.render.use_compositing = False
+
+# ============================================================
+# 自动启用 GPU
+# ============================================================
+
+def enable_gpu():
+    scene.cycles.device = "CPU"
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        print("没有找到 Cycles 设备配置，使用 CPU。")
+        return False
+
+    prefs = addon.preferences
+
+    for backend in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+        try:
+            prefs.compute_device_type = backend
+
+            if hasattr(prefs, "refresh_devices"):
+                prefs.refresh_devices()
+            else:
+                prefs.get_devices()
+
+            devices = [
+                device for device in prefs.devices
+                if device.type == backend
+            ]
+            if not devices:
+                continue
+
+            for device in prefs.devices:
+                device.use = device.type == backend
+
+            scene.cycles.device = "GPU"
+            print("GPU 后端：", backend)
+            for device in devices:
+                print("启用显卡：", device.name)
+            return True
+
+        except Exception as exc:
+            print(f"{backend} 不可用：{exc}")
+
+    print("未检测到可用 GPU，使用 CPU。")
+    return False
+
+
+using_gpu = enable_gpu()
+
+# ============================================================
+# 保存和渲染
+# ============================================================
+# 四装甲板步兵布局
+# 替换原脚本末尾的“保存和渲染”部分
+# ============================================================
+
+# 尺寸为示意值，随装甲板尺寸一起缩放。
+CHASSIS_WIDTH = 0.300 * SCALE
+CHASSIS_LENGTH = 0.280 * SCALE
+
+ARMOR_BOTTOM = 0.110 * SCALE
+ARMOR_CENTER_Z = ARMOR_BOTTOM + HEIGHT / 2
+
+# 装甲板正面距车体中心的距离。
+SIDE_DISTANCE = 0.167 * SCALE
+FRONT_DISTANCE = 0.157 * SCALE
+
+# 记录原装甲板的子对象，包括数字、灯条和辅助灯。
+original_children = list(root.children)
+
+# 局部 +Z 为装甲板正面。
+# X 旋转 90° 后朝世界 -Y，再绕世界 Z 调整方向。
+# 世界 -Y：前方；+Y：后方；±X：左右两侧。
+placements = [
+    ("前装甲板", 0.0,
+     (0, -FRONT_DISTANCE, ARMOR_CENTER_Z)),
+
+    ("右装甲板", math.pi / 2,
+     (SIDE_DISTANCE, 0, ARMOR_CENTER_Z)),
+
+    ("后装甲板", math.pi,
+     (0, FRONT_DISTANCE, ARMOR_CENTER_Z)),
+
+    ("左装甲板", -math.pi / 2,
+     (-SIDE_DISTANCE, 0, ARMOR_CENTER_Z)),
+]
+
+for index, (name, angle, position) in enumerate(placements):
+    if index == 0:
+        armor_root = root
+    else:
+        armor_root = bpy.data.objects.new(name, None)
+        scene.collection.objects.link(armor_root)
+
+        # 复制板上的零件，保持各自的局部坐标。
+        for source in original_children:
+            duplicate = source.copy()
+
+            # 独立复制数据：灯光、文字、网格均可单独修改。
+            if source.data is not None:
+                duplicate.data = source.data.copy()
+
+            duplicate.name = name + "_" + source.name
+            scene.collection.objects.link(duplicate)
+            duplicate.parent = armor_root
+            duplicate.matrix_parent_inverse.identity()
+            duplicate.matrix_basis = source.matrix_basis.copy()
+
+    armor_root.name = name
+    armor_root.location = position
+    armor_root.rotation_euler = (
+        math.radians(90), 0, angle
+    )
+
+# ============================================================
+# 世界坐标建模工具
+# 不使用前面的 box()：它会自动挂到装甲板下面。
+# ============================================================
+
+def world_box(name, position, dimensions, mat, bevel=0.0):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=position)
+    obj = bpy.context.object
+    obj.name = name
+    obj.dimensions = dimensions
+
+    bpy.ops.object.transform_apply(
+        location=False, rotation=False, scale=True
+    )
+    obj.data.materials.append(mat)
+
+    if bevel > 0:
+        modifier = obj.modifiers.new("倒角", "BEVEL")
+        modifier.width = bevel
+        modifier.segments = 3
+
+        obj.modifiers.new("加权法线", "WEIGHTED_NORMAL")
+
+    return obj
+
+
+def world_cylinder(name, position, radius, depth, mat,
+                   rotation=(0, 0, 0)):
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=48,
+        radius=radius,
+        depth=depth,
+        location=position,
+        rotation=rotation
+    )
+    obj = bpy.context.object
+    obj.name = name
+    obj.data.materials.append(mat)
+
+    modifier = obj.modifiers.new("边缘倒角", "BEVEL")
+    modifier.width = 0.001 * SCALE
+    modifier.segments = 3
+
+    obj.modifiers.new("加权法线", "WEIGHTED_NORMAL")
+    return obj
+
+
+# ============================================================
+# 简化底盘
+# ============================================================
+
+chassis_mat = make_mat(
+    "底盘金属",
+    (0.055, 0.065, 0.080),
+    roughness=0.35,
+    metallic=0.7
+)
+
+tire_mat = make_mat(
+    "轮胎橡胶",
+    (0.009, 0.012, 0.015),
+    roughness=0.8
+)
+
+world_box(
+    "底盘主体",
+    (0, 0, 0.074 * SCALE),
+    (
+        CHASSIS_WIDTH * 0.80,
+        CHASSIS_LENGTH * 0.80,
+        0.044 * SCALE
+    ),
+    chassis_mat,
+    bevel=0.008 * SCALE
+)
+
+world_box(
+    "底盘上盖",
+    (0, 0, 0.099 * SCALE),
+    (
+        CHASSIS_WIDTH * 0.84,
+        CHASSIS_LENGTH * 0.84,
+        0.008 * SCALE
+    ),
+    black,
+    bevel=0.003 * SCALE
+)
+
+# 四个示意车轮。
+# 这里是普通圆柱轮，不是精确的麦克纳姆轮复刻。
+wheel_radius = 0.047 * SCALE
+wheel_width = 0.028 * SCALE
+
+for x_sign in (-1, 1):
+    for y_sign in (-1, 1):
+        wheel_x = x_sign * 0.132 * SCALE
+        wheel_y = y_sign * 0.098 * SCALE
+        wheel_z = wheel_radius
+
+        world_cylinder(
+            "示意车轮",
+            (wheel_x, wheel_y, wheel_z),
+            wheel_radius,
+            wheel_width,
+            tire_mat,
+            rotation=(0, math.pi / 2, 0)
+        )
+
+        world_cylinder(
+            "轮毂",
+            (
+                wheel_x + x_sign * wheel_width / 2,
+                wheel_y,
+                wheel_z
+            ),
+            wheel_radius * 0.53,
+            0.003 * SCALE,
+            metal,
+            rotation=(0, math.pi / 2, 0)
+        )
+
+# ============================================================
+# 四块装甲板安装支架
+# ============================================================
+
+for name, angle, position in placements:
+    # 正面朝向：局部 +Z 经过旋转后的世界方向。
+    outward = Vector((math.sin(angle), -math.cos(angle), 0))
+    armor_position = Vector(position)
+
+    # 支架位于装甲板背面。
+    support_position = armor_position - outward * (0.030 * SCALE)
+    support_position.z = (
+        0.102 * SCALE + ARMOR_BOTTOM
+    ) / 2
+
+    support = world_box(
+        name + "_竖直支架",
+        support_position,
+        (
+            0.030 * SCALE,
+            0.010 * SCALE,
+            max(0.018 * SCALE,
+                ARMOR_BOTTOM - 0.102 * SCALE + 0.030 * SCALE)
+        ),
+        metal,
+        bevel=0.001 * SCALE
+    )
+    support.rotation_euler.z = angle
+
+    # 连接支架与面板背座的横向连接块。
+    connector_position = armor_position - outward * (
+        0.026 * SCALE
+    )
+
+    connector = world_box(
+        name + "_背部连接块",
+        connector_position,
+        (
+            0.032 * SCALE,
+            0.022 * SCALE,
+            0.022 * SCALE
+        ),
+        chassis_mat,
+        bevel=0.002 * SCALE
+    )
+    connector.rotation_euler.z = angle
+
+# ============================================================
+# 示意云台
+# 仅用于表达步兵外形，不代表真实发射机构结构。
+# ============================================================
+
+world_cylinder(
+    "云台立柱",
+    (0, 0, 0.185 * SCALE),
+    0.024 * SCALE,
+    0.164 * SCALE,
+    chassis_mat
+)
+
+world_cylinder(
+    "云台旋转底座",
+    (0, 0, 0.270 * SCALE),
+    0.055 * SCALE,
+    0.016 * SCALE,
+    metal
+)
+
+world_box(
+    "云台主体",
+    (0, 0, 0.302 * SCALE),
+    (
+        0.100 * SCALE,
+        0.085 * SCALE,
+        0.050 * SCALE
+    ),
+    black,
+    bevel=0.006 * SCALE
+)
+
+# 朝前的示意筒体：圆柱轴线沿世界 Y。
+world_cylinder(
+    "云台前向示意筒体",
+    (0, -0.080 * SCALE, 0.303 * SCALE),
+    0.012 * SCALE,
+    0.090 * SCALE,
+    chassis_mat,
+    rotation=(math.pi / 2, 0, 0)
+)
+
+world_cylinder(
+    "筒体前端",
+    (0, -0.126 * SCALE, 0.303 * SCALE),
+    0.008 * SCALE,
+    0.001 * SCALE,
+    rubber,
+    rotation=(math.pi / 2, 0, 0)
+)
+
+# 小型视觉模块示意。
+world_box(
+    "视觉模块",
+    (0.031 * SCALE, -0.047 * SCALE, 0.326 * SCALE),
+    (
+        0.025 * SCALE,
+        0.020 * SCALE,
+        0.018 * SCALE
+    ),
+    chassis_mat,
+    bevel=0.002 * SCALE
+)
+
+world_cylinder(
+    "视觉镜头",
+    (0.031 * SCALE, -0.058 * SCALE, 0.326 * SCALE),
+    0.005 * SCALE,
+    0.003 * SCALE,
+    rubber,
+    rotation=(math.pi / 2, 0, 0)
+)
+
+# ============================================================
+# 调整为整车展示镜头和灯光
+# ============================================================
+
+vehicle_target = Vector((0, 0, 0.163 * SCALE))
+
+camera.location = (
+    0.62 * SCALE,
+    -0.78 * SCALE,
+    0.53 * SCALE
+)
+camera.data.type = "ORTHO"
+camera.data.ortho_scale = 0.64 * SCALE
+point_at(camera, vehicle_target)
+
+scene.render.resolution_x = 1600
+scene.render.resolution_y = 1400
+
+# 移动上一版的三盏产品灯，让它们覆盖整车。
+light_settings = [
+    (
+        "主光",
+        (-0.45, -0.55, 0.80),
+        55,
+        0.55
+    ),
+    (
+        "柔和补光",
+        (0.55, -0.15, 0.55),
+        25,
+        0.45
+    ),
+    (
+        "背部轮廓光",
+        (0.10, 0.50, 0.70),
+        65,
+        0.40
+    ),
+]
+
+for name, position, power, size in light_settings:
+    light = bpy.data.objects.get(name)
+    if light is not None:
+        light.location = tuple(value * SCALE for value in position)
+        light.data.energy = power * SCALE ** 2
+        light.data.size = size * SCALE
+        point_at(light, vehicle_target)
+
+# GPU、自发光材质等继续沿用上一版设置。
+# 不使用旧版 scene.node_tree。
+scene.render.use_compositing = False
+
+# ============================================================
+# 保存与渲染
+# ============================================================
+
+image_path = os.path.join(
+    OUTPUT_DIR,
+    f"Infantry_4Armor_{TEAM}_{NUMBER}.png"
+)
+
+blend_path = os.path.join(
+    OUTPUT_DIR,
+    "RM_Infantry_4Armor.blend"
+)
+
+scene.render.image_settings.file_format = "PNG"
+scene.render.filepath = image_path
+
+for screen in bpy.data.screens:
+    for area in screen.areas:
+        if area.type == "VIEW_3D":
+            area.spaces.active.region_3d.view_perspective = "CAMERA"
+
+bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+
+try:
+    bpy.ops.render.render(write_still=True)
+
+except RuntimeError as exc:
+    if not using_gpu:
+        raise
+
+    print("GPU 渲染失败，回退 CPU：", exc)
+    scene.cycles.device = "CPU"
+    bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+    bpy.ops.render.render(write_still=True)
+
+print("=" * 60)
+print("四装甲板步兵示意模型完成！")
+print("工程：", blend_path)
+print("图片：", image_path)
+print("=" * 60)

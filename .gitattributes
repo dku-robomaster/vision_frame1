@@ -1,0 +1,23 @@
+# 跨平台文本换行；Shell 脚本在 Linux / Jetson 上必须是 LF
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.h text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+
+# 二进制资产不做换行转换
+*.png binary
+*.jpg binary
+*.mp4 binary
+*.pdf binary
+*.pt binary
+*.onnx binary
+*.engine binary
+*.blend binary
+*.npz binary
+*.stl binary
+*.obj binary
+*.dae binary

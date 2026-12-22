@@ -1,0 +1,1091 @@
+// pipeline_main.cpp —— P4 收尾：基于 UMT 的多线程管线
+//
+// 线程划分（P4 先跑三线程，predict/io 留给 P5）：
+//
+//   [sensors]   相机取帧 → clone → publish "frames"
+//                  ↓
+//   [detection] 订阅 frames → TensorRT 推理 → publish "dets"
+//                  ↓
+//   [overlay]   订阅 dets → 画框 → 显示/存图 + 统计
+//
+// 为什么采集线程要 clone：相机（MVS）复用同一块 buf_，不 clone 的话检测线程
+// 拿到的可能是被下一帧覆盖过的数据。cv::Mat 的 clone 是 4.6 MB 一次 memcpy，
+// 1440×1080@30fps ≈ 140 MB/s，Orin Nano 完全吃得下。
+//
+// 用法：
+//   ./rm_pipeline --engine ~/rm_vision/best_fp16.engine --camera --seconds 5
+//   ./rm_pipeline --engine ... --camera --seconds 10 --display --our-color red
+//   ./rm_pipeline --engine ... --source ~/rm_vision/test --seconds 3
+#include <opencv2/opencv.hpp>
+
+#include <atomic>
+#include <cmath>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <filesystem>
+#include <thread>
+#include <vector>
+
+#include "aimer.hpp"
+#include "angle_solver.hpp"
+#include "assist.hpp"
+#include "config.hpp"
+#include "messages.hpp"
+#include "runtime.hpp"
+#include "mpc.hpp"
+#include "transport.hpp"
+#include "camera.hpp"
+#include "pipeline_msgs.hpp"
+#include "trt_module.h"
+#include "types.h"
+#include "umt/umt.hpp"
+
+namespace {
+
+double now_ms() {
+  using namespace std::chrono;
+  return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::atomic<bool> g_running{true};
+// 电控实测弹速（收到 ec_to_vision 就实时覆盖配置里的 v0）
+std::atomic<float> g_v0_override{-1.0f};
+std::atomic<int> g_ec_mode{0};       // C 板回传的档位（0=MANUAL 1=ASSIST 2=AUTO）
+// C 板回传的相机自运动量（相机自运动补偿用）。
+// 视觉只能测目标在**相机系**里的运动，相机自己动的那一份只能靠电控给：
+//   瞄准方向 ∝ q(t_hit) + v_cam · t_flight
+// 收到 ec_to_vision 就更新；解算线程每次解算时读。
+std::atomic<float> g_chassis_vx{0.f};   // 相机平动速度（相机系，m/s）
+std::atomic<float> g_chassis_vy{0.f};
+std::atomic<float> g_chassis_vz{0.f};
+std::atomic<float> g_chassis_yaw_rate_deg_s{0.f};  // 底盘自转角速度（度/秒）
+std::atomic<float> g_friction_omega{0.f};          // 摩擦轮实测角速度（rad/s）
+// 收到过有效的电控数据没有
+std::atomic<bool> g_ec_data_valid{false};
+// 辅助瞄准标记的像素坐标（overlay 线程算完写、io 线程读）
+std::atomic<float> g_mark_aim[2] = {{0.f}, {0.f}};
+std::atomic<float> g_mark_drop[2] = {{0.f}, {0.f}};
+std::atomic<float> g_mark_tgt[2] = {{0.f}, {0.f}};
+std::atomic<float> g_last_flight_ms{0.f};
+// 标记是否算出来了（没有目标/还没算过时为 false）。
+// io 线程发 assist 帧时用它：valid=1 但坐标还是 0 的话，
+// 操作手端会往画面左上角画一个假标记。
+std::atomic<bool> g_marks_valid{false};
+// 实际画面的宽高（assist 帧里要报"这些坐标是按多大的图算的"）。
+// 注意用**实际帧**的尺寸，不是配置里的 camera.width——离线视频可能不是 1440×1080。
+std::atomic<int> g_frame_w{0};
+std::atomic<int> g_frame_h{0};
+double last_ec_rx_ms = 0.0;
+
+// 简单的延迟直方（只记 ms，取 p50/p95）
+class Latency {
+ public:
+  void add(double v) {
+    std::lock_guard<std::mutex> lk(m_);
+    v_.push_back(v);
+  }
+  void summary(const char* name) const {
+    std::vector<double> c;
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      c = v_;
+    }
+    if (c.empty()) {
+      std::printf("  %-22s 无样本\n", name);
+      return;
+    }
+    std::sort(c.begin(), c.end());
+    const double p50 = c[c.size() / 2];
+    const double p95 = c[static_cast<size_t>(c.size() * 0.95) < c.size()
+                             ? static_cast<size_t>(c.size() * 0.95) : c.size() - 1];
+    std::printf("  %-22s p50 %6.2f ms   p95 %6.2f ms   n=%zu\n", name, p50, p95, c.size());
+  }
+
+ private:
+  mutable std::mutex m_;
+  std::vector<double> v_;
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string engine = "best_fp16.engine";
+  std::string source;
+  std::string our_color;            // 空 = 用配置文件里的 aimer.ours
+  std::string config_path = "config/rm_config.yaml";   // 参数总源
+  std::string protocol_path = "config/protocol.yaml";   // 帧格式定义
+  std::string mode_override;  // 运行模式：test / stream / competition / bench（空 = 用配置里的）
+  // 监看通道（transport.debug）的临时覆盖：PC 的 IP 会变，命令行给一次就行
+  std::string dbg_host, dbg_port;
+  bool use_camera = false;
+  bool display = false;
+  double display_scale = 0.5;
+  double seconds = 5.0;
+  float conf = 0.25f;
+  int skip_overlay = 0;
+  std::string save_dir;      // P8：合成画面输出目录（图传路线一的出口）
+  int save_every = 1;
+  // 命令行给过的选项记下来：没给的用配置文件里的值（配置是总源，命令行只是临时覆盖）
+  bool cli_engine = false, cli_seconds = false, cli_conf = false;
+  bool cli_display = false, cli_display_scale = false;
+  bool cli_save_dir = false, cli_save_every = false;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto next = [&](const char* what) -> std::string {
+      if (i + 1 >= argc) { std::cerr << "[error] " << what << " 缺参数" << std::endl; std::exit(2); }
+      return argv[++i];
+    };
+    if (a == "--engine") { engine = next("--engine"); cli_engine = true; }
+    else if (a == "--source") source = next("--source");
+    else if (a == "--our-color") our_color = next("--our-color");
+    else if (a == "--config") config_path = next("--config");
+    else if (a == "--protocol") protocol_path = next("--protocol");
+    else if (a == "--mode") mode_override = next("--mode");
+    else if (a == "--pc-ip") dbg_host = next("--pc-ip");
+    else if (a == "--pc-port") dbg_port = next("--pc-port");
+    else if (a == "--seconds") { seconds = std::stod(next("--seconds")); cli_seconds = true; }
+    else if (a == "--conf") { conf = std::stof(next("--conf")); cli_conf = true; }
+    else if (a == "--display-scale") {
+      display_scale = std::stod(next("--display-scale")); cli_display_scale = true;
+    }
+    else if (a == "--skip-overlay") skip_overlay = std::stoi(next("--skip-overlay"));
+    else if (a == "--save-dir") { save_dir = next("--save-dir"); cli_save_dir = true; }
+    else if (a == "--save-every") { save_every = std::stoi(next("--save-every")); cli_save_every = true; }
+    else if (a == "--display") { display = true; cli_display = true; }
+    else if (a == "--camera") use_camera = true;
+    else { std::cerr << "[error] 未知参数 " << a << std::endl; return 2; }
+  }
+  if (!use_camera && source.empty()) {
+    std::cerr << "用法: " << argv[0]
+              << " --engine <engine> (--camera | --source <图|目录|视频>) [--seconds 5]"
+                 " [--display] [--our-color red|blue]"
+                 " [--config config/rm_config.yaml] [--protocol config/protocol.yaml]"
+                 " [--mode test|stream|competition|bench]"
+                 " [--pc-ip <PC 的 IP>] [--pc-port 5600]"
+              << std::endl;
+    return 2;
+  }
+
+  // ---- 参数总源：所有模块都从这一个文件读 ----
+  rm::cfg::Config rcfg;
+  if (!rcfg.load(config_path)) {
+    std::cerr << "[error] 读不到配置 " << config_path << "：" << rcfg.error() << std::endl;
+    return 1;
+  }
+  std::printf("[config] %s\n", config_path.c_str());
+
+  // ---- 运行模式：决定"要不要往 PC 发、要不要存图" ----
+  // 比赛模式只和 C 板通信；台架模式不往外发；test 模式全部按配置文件走。
+  const rm::RuntimeSettings rt = rm::resolve_runtime(rcfg, mode_override);
+  rt.print_banner(config_path);
+
+  // ---- 命令行没给的选项，用配置文件里的值 ----
+  // 参数总源是"约定的唯一入口"：命令行只是临时覆盖，不是主入口。
+  // 注意这里**一律先读一遍**再决定用谁的 —— 只有读过的键才不会被
+  // 下面的"没人读的键"诊断误报（哪怕命令行覆盖了它）。
+  {
+    const std::string v_engine = rcfg.get_string("model.engine", engine);
+    const double v_conf = rcfg.get_double("model.conf_thres", conf);
+    const double v_seconds = rcfg.get_double("pipeline.seconds", seconds);
+    const bool v_display = rcfg.get_bool("pipeline.display", display);
+    const double v_dscale = rcfg.get_double("pipeline.display_scale", display_scale);
+    const std::string v_savedir = rcfg.get_string("pipeline.save_dir", save_dir);
+    const int v_saveevery = rcfg.get_int("pipeline.save_every", save_every);
+    if (!cli_engine) engine = v_engine;
+    if (!cli_conf) conf = static_cast<float>(v_conf);
+    if (!cli_seconds) seconds = v_seconds;
+    if (!cli_display) display = v_display;
+    if (!cli_display_scale) display_scale = v_dscale;
+    if (!cli_save_dir) save_dir = v_savedir;
+    if (!cli_save_every) save_every = v_saveevery;
+  }
+  display = display && rt.display;
+  // 比赛模式不落盘（SD 卡在赛场上写坏是常事）；其它模式按配置文件
+  const bool do_save = rt.save_images && !save_dir.empty();
+
+  // 相机分辨率：assist 帧里要告诉操作手"这些坐标是按多大的图算的"
+  const int cam_w = rcfg.get_int("camera.width", 1440);
+  const int cam_h = rcfg.get_int("camera.height", 1080);
+  // 标定时的图像尺寸：输入帧和它不一致时要按比例缩放内参
+  const int calib_w = rcfg.get_int("intrinsics.image_width", cam_w);
+  const int calib_h = rcfg.get_int("intrinsics.image_height", cam_h);
+
+  // ---- 相机自运动补偿用的底盘数据 ----
+  // 真值来自 **C 板回传**（ec_to_vision 帧），不是这份配置 ——
+  // 相机自己的速度是运行时数据，配置里放的是"用不用它"的开关和兜底值。
+  // io 线程收到电控的帧后更新 g_chassis_*，解算线程在这里读。
+  // 电控还没回传时，就用配置里的兜底值（默认 0 = 当作"相机不动"）。
+  const bool chassis_cfg_valid = rcfg.get_bool("chassis.valid", false);
+  const double chassis_fallback_rate = rcfg.get_double("chassis.yaw_rate", 0.0);
+  rm::ChassisState chassis;
+  chassis.valid = chassis_cfg_valid;
+  chassis.yaw = 0.0;              // 相机装在云台上，不需要底盘绝对朝向
+  chassis.yaw_rate = chassis_fallback_rate;
+
+  // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
+  auto module = std::make_shared<rm::TrtModule>();
+  if (!module->load(engine)) return 1;
+
+  rm::InferOptions opt;
+  opt.conf_thres = conf;
+  opt.iou_thres = static_cast<float>(rcfg.get_double("model.nms_iou", opt.iou_thres));
+  opt.input_w = rcfg.get_int("model.input_size", opt.input_w);
+  opt.input_h = opt.input_w;
+  opt.num_classes = rcfg.get_int("model.num_classes", opt.num_classes);
+
+  rm::ThreadStats st_sens, st_det, st_ovl;
+  Latency lat_grab, lat_infer, lat_e2e;
+
+  // ★ publisher 必须在起线程之前建好。
+  //   UMT 的 Subscriber 在绑定那一刻如果消息上没有 publisher，pop_for 会抛
+  //   MessageError_Stopped（"no publisher on this message"）——如果像写普通队列那样
+  //   在 catch(...) 里 break，检测线程会在第一帧之前就退出（实测踩到：采集 127 帧、
+  //   检测 0 帧）。这里三个 publisher 都提前创建，subs 循环里再把 Stopped 当「还没就绪」重试。
+  umt::Publisher<rm::FrameMsg> pub_frames("frames");
+  umt::Publisher<rm::DetsMsg> pub_dets("dets");
+  umt::Publisher<rm::TargetCmd> pub_target("target");
+  umt::Publisher<rm::TargetCmd> pub_cmd("cmd");     // P7：MPC 之后的云台指令
+  umt::Publisher<rm::AssistMsg> pub_assist("assist"); // P8：辅助瞄准标记数据
+  // 合成画面：overlay 线程画完 → 图像线程编码成 JPEG 发给 PC（只在 test 模式）
+  umt::Publisher<rm::CanvasMsg> pub_canvas("canvas");
+
+  // ---- P5：目标状态估计与决策 ----
+  rm::AimerConfig acfg = rm::load_aimer_config(rcfg);
+  if (!our_color.empty()) acfg.ours = rm::parse_team_color(our_color);
+  const rm::TeamColor ours = acfg.ours;
+  std::printf("我方阵营：%s → 只保留敌方（%s）装甲板\n",
+              rm::team_color_name(ours), ours == rm::TeamColor::kRed ? "蓝" : "红");
+  rm::Aimer aimer(acfg);
+
+  // P6：弹道与枪口外参
+  rm::AngleSolver solver;
+  solver.load(rcfg);
+  const rm::SolverConfig scfg = solver.config();
+
+  // P7：输出层 MPC
+  rm::MpcConfig mcfg;
+  rm::MpcController mpc(mcfg);
+  mpc.load(rcfg);
+
+  // 相机参数
+  const rm::CameraConfig camcfg = rm::load_camera_config(rcfg);
+  std::printf("[solver] v0=%.1f m/s  k1=%.2e /m  延迟 视觉%.0f+通信%.0f+发射%.0f ms\n",
+              scfg.ball.v0, scfg.ball.k1, scfg.ball.vision_delay_ms,
+              scfg.ball.comm_delay_ms, scfg.ball.shoot_delay_ms);
+  std::printf("[aimer] 物点 %.1f×%.1f mm，我方=%s，切板迟滞 %.0f°，外推 %d 帧\n",
+              acfg.armor_half_w * 2000, acfg.armor_half_h * 2000,
+              (acfg.ours == rm::TeamColor::kRed ? "红" : "蓝"),
+              acfg.switch_deg, acfg.extrapolate_frames);
+
+  // ---- 帧格式定义（protocol.yaml）----  
+  std::map<std::string, rm::tx::Schema> schemas;
+  {
+    rm::cfg::Config pconf;
+    if (pconf.load(protocol_path)) {
+      schemas = rm::tx::load_schemas(pconf);
+      std::printf("[protocol] %s：%zu 个定义（帧 + 变长记录）\n", protocol_path.c_str(), schemas.size());
+    } else {
+      std::cerr << "[error] 读不到协议文件 " << protocol_path << "：" << pconf.error() << std::endl;
+      return 1;
+    }
+  }
+
+  // ---- 数据链路 ----
+  const rm::tx::LinkConfig ec_lc = rm::tx::load_link_config(rcfg, "ec");
+  rm::tx::LinkConfig db_lc = rm::tx::load_link_config(rcfg, "debug");
+  // 命令行临时覆盖监看通道的目标。PC 的 IP 由 DHCP 分、会变，每次改配置很烦；
+  // 只要命令行指名了 PC，就理解为"这一轮要往 PC 发"，不用先去翻配置文件。
+  if (!dbg_host.empty() || !dbg_port.empty()) {
+    db_lc.enabled = true;
+    db_lc.mode = "udp";
+  }
+  if (!dbg_host.empty()) db_lc.udp_host = dbg_host;
+  if (!dbg_port.empty()) db_lc.udp_port = std::stoi(dbg_port);
+
+  std::unique_ptr<rm::tx::Channel> ec_ch, db_ch;
+  // C 板链路只走串口；file 只用于离线复盘（写字节流，不连硬件）。
+  // UDP 是**监看通道**专用的，别拿它冒充电控链路 —— 那是假电控联调时期留下的口子，
+  // 2026-11-20 关掉了：真的 C 板只有串口这一条线，留着 UDP 只会让人误以为在发帧。
+  const bool ec_mode_ok = (ec_lc.mode != "udp");
+  if (ec_lc.enabled && rt.send_to_ec && !ec_mode_ok) {
+    std::cerr << "[io] transport.ec.mode = udp：C 板链路不支持 UDP，本轮不发电控帧\n";
+    std::cerr << "     C 板走 serial（/dev/ttyTHS1），离线复盘走 file。\n";
+    std::cerr << "     要在 PC 上看画面请用 --mode stream，那条走 transport.debug。\n";
+  }
+  if (ec_lc.enabled && rt.send_to_ec && ec_mode_ok) {
+    ec_ch = rm::tx::make_link("ec", ec_lc);
+    if (!ec_ch->open()) {
+      std::cerr << "[io] 电控链路打不开（设备 " << ec_lc.device << "），本轮只打印不发送\n";
+      std::cerr << "     （模式 " << rm::run_mode_name(rt.mode)
+                << "：连不上 C 板就没有云台指令，自瞄不会生效）\n";
+      ec_ch.reset();
+    }
+  }
+  if (db_lc.enabled && rt.send_to_pc) {
+    db_ch = rm::tx::make_link("debug", db_lc);
+    if (!db_ch->open()) {
+      std::cerr << "[dbg] 调试链路打不开（" << db_lc.mode << "），本轮不发调试帧\n";
+      db_ch.reset();
+    }
+  }
+
+  // ---- 配置诊断：把"改了配置没反应"变成看得见的事 ----
+  // 放在**所有模块都读过参数之后**：只有这时候才知道哪些键真的被读了。
+  // （放在读参数之前查，所有键都会显示"没人读"，那是假报告。）
+  {
+    const auto missing = rcfg.missing_keys();
+    const auto& other = rcfg.other_side_key_prefixes();
+    std::vector<std::string> truly_unused;
+    for (const auto& k : rcfg.unused_keys()) {
+      bool skip = false;
+      for (const auto& pre : other) {
+        if (k.compare(0, pre.size(), pre) == 0) { skip = true; break; }
+      }
+      if (!skip) truly_unused.push_back(k);
+    }
+    if (!missing.empty()) {
+      std::printf("[config] ⚠ 代码要用但文件里没有的键（已用默认值兜底）：\n");
+      for (const auto& k : missing) std::printf("         %s\n", k.c_str());
+    }
+    if (!truly_unused.empty()) {
+      std::printf("[config] ⚠ 文件里有、但没有任何程序会读的键（改了不会生效）：\n");
+      for (const auto& k : truly_unused) std::printf("         %s\n", k.c_str());
+      std::printf("         （其余未用键由 PC 端 Python 工具读取，属正常）\n");
+    }
+    if (missing.empty() && truly_unused.empty()) {
+      std::printf("[config] 键全部对得上，无缺失、无冗余\n");
+    }
+  }
+
+  // 是否把合成画面发给 PC：监看模式一定要发，test 模式按配置。
+  // 比赛模式传不到这里（image_stream 被强制关），台架模式也不发。
+  const bool send_images_now = rt.image_stream && db_lc.send_images;
+  // 监看模式是"我明确要看画面"，这时候没通道就得说出来，不能默默开着不发。
+  // test 模式不抱怨：它本来就是"按配置走"，配置里没开调试通道是正常的。
+  if (rt.mode == rm::RunMode::kStream && !db_ch) {
+    std::cerr << "[dbg] 这个模式要往 PC 发画面，但监看通道没开：\n"
+                 "       检查 rm_config.yaml 的 transport.debug 段（enabled: true、mode: udp），\n"
+                 "       或者命令行直接给 PC 的地址：--pc-ip <PC 的 IP> --pc-port 5600\n";
+  }
+  if (send_images_now) {
+    if (db_lc.mode == "udp") {
+      std::printf("[dbg] 合成画面 → UDP %s:%d，%.1f fps，最长边缩到 %d 宽，"
+                  "JPEG 质量 %d（约 %.0f KB/s）\n",
+                  db_lc.udp_host.c_str(), db_lc.udp_port,
+                  db_lc.image_fps, db_lc.image_max_width, db_lc.image_quality,
+                  db_lc.image_fps * 40.0);
+    } else {
+      std::printf("[dbg] 合成画面 → %s（不是 UDP）\n", db_lc.mode.c_str());
+      std::printf("       画面请走 UDP：%s 带不动，image_fps 要降到 1 以下才能勉强看\n",
+                  db_lc.mode == "serial" ? "串口" : "文件模式");
+    }
+  }
+
+  rm::ThreadStats st_pred, st_io, st_ctrl;
+  Latency lat_predict, lat_target_age;
+  std::atomic<int> n_valid_target{0};
+  double total_hit_ms = 0.0;   // 命中时刻累计（predict 线程写）
+  int n_solve = 0;
+  double sum_distance = 0.0;   // 只有 predict 线程写，main 在 join 之后读，不必原子
+  
+  // ---- 线程 1：采集 ----
+  std::thread th_sens([&]() {
+    std::unique_ptr<rm::Camera> cam;
+    if (use_camera) {
+#ifdef RM_HAS_MVS
+      cam = rm::make_mvs_camera(camcfg);
+#else
+      std::cerr << "[error] 没编入 MVS 支持" << std::endl;
+      g_running = false;
+      return;
+#endif
+    } else {
+      cam = rm::make_file_camera(source);
+    }
+    if (!cam->open()) {
+      g_running = false;
+      return;
+    }
+    uint64_t seq = 0;
+    while (g_running) {
+      rm::Frame f;
+      const double t0 = now_ms();
+      if (!cam->grab(&f)) {
+        ++st_sens.drop;
+        continue;
+      }
+      cv::Mat view(f.height, f.width, CV_8UC3, const_cast<uint8_t*>(f.data),
+                   static_cast<size_t>(f.step));
+      rm::FrameMsg msg;
+      msg.img = view.clone();          // 相机缓冲会被覆盖，必须拷一份
+      msg.ts_ms = static_cast<uint64_t>(now_ms());
+      msg.seq = ++seq;
+      if (st_sens.count == 0) st_sens.t_first_ms = now_ms();
+      st_sens.t_last_ms = now_ms();
+      ++st_sens.count;
+      lat_grab.add(now_ms() - t0);
+      pub_frames.push(msg);
+    }
+    cam->close();
+  });
+
+  // ---- 线程 2：检测 ----
+  std::thread th_det([&]() {
+    umt::Subscriber<rm::FrameMsg> sub("frames", 2);
+    while (g_running) {
+      rm::FrameMsg fm;
+      try {
+        fm = sub.pop_for(200);
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));   // 还没就绪
+        continue;
+      } catch (const umt::MessageError_Timeout&) {
+        continue;
+      } catch (const umt::MessageError_Empty&) {
+        continue;
+      } catch (const std::exception& e) {
+        std::cerr << "[det] 退出：" << e.what() << std::endl;
+        break;
+      }
+      const double t0 = now_ms();
+      rm::DetsMsg dm;
+      dm.img = fm.img;
+      dm.ts_ms = fm.ts_ms;
+      dm.seq = fm.seq;
+      // 第一帧：输入尺寸和标定尺寸不一致时，把内参按比例缩放一次。
+      // 用离线视频跑管线时必然遇到（视频 640×480、标定 1440×1080）。
+      // ⚠ 只有**同一颗镜头**换分辨率时这个缩放才对；换成别的相机（视角不同），
+      //    缩放只能让几何自洽，绝对距离不可信 —— 会在日志里警告。
+      if (st_det.count == 0) {
+        const double s = static_cast<double>(fm.img.cols) / std::max(1, calib_w);
+        if (std::fabs(s - 1.0) > 1e-3) {
+          aimer.scale_intrinsics(s);
+          std::cerr << "[aimer] ⚠ 输入是 " << fm.img.cols << "×" << fm.img.rows
+                    << "，标定是 " << calib_w << "×" << calib_h
+                    << "。几何已按比例对齐，但如果这不是同一颗镜头，"
+                       "绝对距离不可信（只适合功能验证）。\n";
+        }
+      }
+      dm.dets = module->detect(fm.img.data, fm.img.cols, fm.img.rows,
+                               static_cast<int>(fm.img.step), opt, &dm.timing);
+      dm.t_detect_end_ms = static_cast<uint64_t>(now_ms());
+      lat_infer.add(dm.timing.infer_ms);
+      if (st_det.count == 0) st_det.t_first_ms = now_ms();
+      st_det.t_last_ms = now_ms();
+      ++st_det.count;
+      lat_e2e.add(now_ms() - t0);
+      pub_dets.push(dm);
+    }
+  });
+
+  // ---- 线程 3：叠加 + 显示/统计 ----
+  std::thread th_ovl([&]() {
+    umt::Subscriber<rm::DetsMsg> sub("dets", 2);
+    umt::Subscriber<rm::AssistMsg> sub_assist("assist", 2);   // P8
+    umt::Subscriber<rm::TargetCmd> sub_cmd("cmd", 2);         // P8：当前云台姿态
+    const char* win = "rm_pipeline";
+    int enemy_total = 0;
+    if (do_save) {
+      std::error_code ec;
+      std::filesystem::create_directories(save_dir, ec);
+    }
+    int save_idx = 0;
+    rm::AssistMsg am;  bool have_assist = false;
+    rm::TargetCmd cur_cmd; bool have_cmd = false;
+    // 相机内参（投影回画面用）。
+    // ⚠ 每帧都要从 aimer 现拿，**不能在建线程时缓存下来** ——
+    //    第一帧发现输入尺寸和标定尺寸不一致时会调 aimer.scale_intrinsics()，
+    //    缓存的那份还是缩放前的 fx（比如 2403），投影到 640 宽的图上就全飞出画面，
+    //    表现就是"画面上只剩进度条，标记一个都看不见"。
+    const rm::AimerConfig* ac = &aimer.config();
+    // 投影统一走 rm::project_to_pixel（overlay 和调试通道算出来必须一致）
+    auto project = [&](const double pc[3], cv::Point& out) {
+      const rm::AimerConfig& c = aimer.config();
+      const double kd[5] = {c.k1, c.k2, c.p1, c.p2, c.k3};
+      double px = 0, py = 0;
+      if (!rm::project_to_pixel(c.fx, c.fy, c.cx, c.cy, kd, pc, &px, &py)) {
+        out = cv::Point(-1, -1);
+        return;
+      }
+      out = cv::Point(static_cast<int>(px), static_cast<int>(py));
+    };
+    while (g_running) {
+      rm::DetsMsg dm;
+      try {
+        dm = sub.pop_for(200);
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      } catch (const umt::MessageError_Timeout&) {
+        continue;
+      } catch (const umt::MessageError_Empty&) {
+        continue;
+      } catch (const std::exception& e) {
+        std::cerr << "[ovl] 退出：" << e.what() << std::endl;
+        break;
+      }
+      if (st_ovl.count == 0) st_ovl.t_first_ms = now_ms();
+      st_ovl.t_last_ms = now_ms();
+      ++st_ovl.count;
+      // 顺手刷新 P8 的两个输入（不阻塞，没消息就沿用上一帧的）
+      try { am = sub_assist.pop_for(1); have_assist = true; } catch (const std::exception&) {}
+      try { cur_cmd = sub_cmd.pop_for(1); have_cmd = true; } catch (const std::exception&) {}
+      if (skip_overlay > 0 && (st_ovl.count % (skip_overlay + 1)) != 0) continue;
+
+      cv::Mat canvas = dm.img.clone();
+      g_frame_w.store(canvas.cols);
+      g_frame_h.store(canvas.rows);
+      for (const auto& d : dm.dets) {
+        if (!d.is_enemy(ours)) continue;
+        ++enemy_total;
+        cv::rectangle(canvas, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
+                      cv::Point(static_cast<int>(d.bbox[2]), static_cast<int>(d.bbox[3])),
+                      cv::Scalar(0, 255, 255), 2);
+        for (int k = 0; k < 4; ++k) {
+          cv::circle(canvas, cv::Point(static_cast<int>(d.pts[k].x), static_cast<int>(d.pts[k].y)),
+                     5, cv::Scalar(0, 0, 255), -1);
+        }
+        cv::putText(canvas, rm::kClassNames[d.class_id],
+                    cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1]) - 6),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 255), 2);
+      }
+      // ---- P8 辅助瞄准标记 ----
+      //  红十字：当前炮口方向的弹道落点（不抬枪会打到哪儿）
+      //  绿环  ：建议发射方向的命中点（含延迟补偿与提前量）
+      try {
+      if (have_assist && have_cmd && am.valid) {
+        const double cur_yaw = cur_cmd.yaw * 0.01745329;
+        const double cur_pitch = cur_cmd.pitch * 0.01745329;
+        const auto marks = rm::compute_marks(cur_yaw, cur_pitch, am.sol_yaw,
+                                             am.sol_pitch, am.tgt_cam, scfg.ball);
+        cv::Point pc;
+        // 目标（预测命中位置）投到画面的像素——给操作手提示用
+        project(am.tgt_cam, pc);
+        g_mark_tgt[0].store(static_cast<float>(pc.x));
+        g_mark_tgt[1].store(static_cast<float>(pc.y));
+        g_last_flight_ms.store(static_cast<float>(marks.flight_s * 1000.0));
+        // 三个标记算出来了（下面逐项投影，至少有一个能用）
+        g_marks_valid.store(marks.has_cross || marks.has_ring);
+        if (marks.has_cross) {
+          project(marks.cross_p, pc);
+          g_mark_drop[0].store(static_cast<float>(pc.x));
+          g_mark_drop[1].store(static_cast<float>(pc.y));
+          cv::line(canvas, cv::Point(pc.x - 10, pc.y), cv::Point(pc.x + 10, pc.y),
+                   cv::Scalar(0, 0, 255), 2);
+          cv::line(canvas, cv::Point(pc.x, pc.y - 10), cv::Point(pc.x, pc.y + 10),
+                   cv::Scalar(0, 0, 255), 2);
+          cv::putText(canvas, cv::format("drop %.2fm", marks.drop_m),
+                      cv::Point(pc.x + 13, pc.y + 5), cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                      cv::Scalar(0, 0, 255), 1);
+        }
+        if (marks.has_ring) {
+          project(marks.ring_p, pc);
+          g_mark_aim[0].store(static_cast<float>(pc.x));
+          g_mark_aim[1].store(static_cast<float>(pc.y));
+          cv::circle(canvas, pc, 9, cv::Scalar(0, 255, 0), 2);
+          cv::putText(canvas, "hit", cv::Point(pc.x + 12, pc.y - 8),
+                      cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 0), 1);
+        }
+      } else {
+        // 没有有效目标 → 标记作废，io 线程就不会发一个画不准的坐标出去
+        g_marks_valid.store(false);
+      }
+      // P8 路线一：这张合成画面就是图传该发出去的东西（带标记的机器人画面）
+      if (do_save && (st_ovl.count % save_every) == 0) {
+        char fn[512];
+        std::snprintf(fn, sizeof(fn), "%s/frame_%06d.jpg", save_dir.c_str(), save_idx++);
+        cv::imwrite(fn, canvas);
+      }
+      } catch (const std::exception& e) {
+        std::cerr << "[ovl] 标记绘制异常：" << e.what() << std::endl;
+      }
+      cv::putText(canvas, cv::format("%s  %.1f fps  %zu det", "pipeline", st_ovl.fps(),
+                                     dm.dets.size()),
+                  cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
+      // 发布给图像线程（共享指针，不拷贝；只在需要发图时才发布）
+      if (send_images_now) {
+        auto msg = std::make_shared<rm::CanvasMsg>();
+        msg->img = std::make_shared<cv::Mat>(canvas.clone());
+        msg->ts_ms = dm.ts_ms;
+        pub_canvas.push(*msg);
+      }
+      if (display) {
+        if (display_scale > 0 && display_scale < 1.0) {
+          cv::Mat small;
+          cv::resize(canvas, small, cv::Size(), display_scale, display_scale);
+          cv::imshow(win, small);
+        } else {
+          cv::imshow(win, canvas);
+        }
+        if ((cv::waitKey(1) & 0xFF) == 27) g_running = false;   // ESC 退出
+      }
+    }
+    if (display) cv::destroyWindow(win);
+    std::printf("  敌方装甲板累计检出 %d 次\n", enemy_total);
+  });
+
+  // ---- 线程 4（P5）：目标状态估计 → TargetCmd ----
+  std::thread th_pred([&]() {
+    umt::Subscriber<rm::DetsMsg> sub("dets", 1);
+    while (g_running) {
+      rm::DetsMsg dm;
+      try {
+        dm = sub.pop_for(200);
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      } catch (const umt::MessageError_Timeout&) {
+        continue;
+      } catch (const umt::MessageError_Empty&) {
+        continue;
+      } catch (const std::exception& e) {
+        std::cerr << "[predict] 退出：" << e.what() << std::endl;
+        break;
+      }
+      const double t0 = now_ms();
+      // 弹速：优先级 —— ① 摩擦轮实测转速换算出来的 ② 电控直接给的 ③ 配置里的占位值
+      //   摩擦轮换算：v0 = ω × 半径 × 滑动系数（两个常数都在 ballistics 段）
+      {
+        const double omega = g_friction_omega.load();
+        if (omega > 1.0) {
+          const double r = solver.config().ball.friction_wheel_radius_m;
+          const double eta = solver.config().ball.friction_slip_factor;
+          solver.config().ball.v0 = static_cast<float>(omega * r * eta);
+        } else {
+          const float v0 = g_v0_override.load();
+          if (v0 > 1.0f) solver.config().ball.v0 = v0;
+        }
+      }
+      // 相机自运动补偿：把电控回传的相机速度填进解算器（相机系 m/s）
+      if (chassis_cfg_valid && g_ec_data_valid.load()) {
+        solver.config().cam_vel_x = g_chassis_vx.load();
+        solver.config().cam_vel_y = g_chassis_vy.load();
+        solver.config().cam_vel_z = g_chassis_vz.load();
+      }
+      auto dec = aimer.step(dm.dets, dm.ts_ms);
+
+      rm::TargetCmd cmd;
+      cmd.ts = dm.ts_ms;
+      if (dec.valid) {
+        // P6：相机系目标 → 枪口系 → 弹道逆解 → 云台角（含延迟补偿）
+        // P8：把「预测命中位置」记下来——绿环要落在预测点上，不是当前点
+        double lead_pos[3] = {dec.armor[0], dec.armor[1], dec.armor[2]};
+        const auto sol = solver.solve_with_lead(
+            dec.armor, [&](double t_ms, float out[3]) {
+              aimer.predict_armor_at(t_ms, out);
+              lead_pos[0] = out[0]; lead_pos[1] = out[1]; lead_pos[2] = out[2];
+            });
+        if (!sol.ok) { pub_target.push(cmd); ++st_pred.count; continue; }
+        cmd.yaw = static_cast<float>(sol.yaw_rad * 57.29578);
+        cmd.pitch = static_cast<float>(sol.pitch_rad * 57.29578);
+        cmd.distance = static_cast<float>(sol.dist);
+        cmd.omega_deg = dec.omega_deg;          // 目标角速度（给电控判反陀螺）
+        // 类别 → 板号：模型类别是 B1..B5,BO,BS,R1..R5,RO,RS；
+        // 敌方那一组的类别序号 +1 就是板号（BO/BS = 大装甲/英雄，算 6/7）
+        const int enemy_base = (ours == rm::TeamColor::kRed) ? 0 : 7;
+        cmd.target_id = (dec.class_id >= enemy_base && dec.class_id < enemy_base + 7)
+                            ? static_cast<uint8_t>(dec.class_id - enemy_base + 1)
+                            : static_cast<uint8_t>(255);
+        total_hit_ms += sol.hit_time_ms;
+        ++n_solve;
+        // 开火许可：有目标 + 距离在合理区间 + 转速已收敛（不满足就只跟不打）
+        const bool dist_ok = dec.distance > 1.2f && dec.distance < 7.0f;
+        const bool spin_ok = std::fabs(dec.omega_deg) < 400.f;
+        const bool hold_ok = dec.hold_frames == 0;   // 外推出来的帧不打
+        cmd.shoot_flag = (dist_ok && spin_ok && hold_ok) ? 1 : 0;
+        n_valid_target.fetch_add(1);
+        sum_distance += dec.distance;
+        rm::AssistMsg am;
+        am.valid = true;
+        am.sol_yaw = sol.yaw_rad;
+        am.sol_pitch = sol.pitch_rad;
+        am.tgt_cam[0] = lead_pos[0]; am.tgt_cam[1] = lead_pos[1]; am.tgt_cam[2] = lead_pos[2];
+        am.ts_ms = dm.ts_ms;
+        pub_assist.push(am);
+      }
+      lat_predict.add(now_ms() - t0);
+      if (st_pred.count == 0) st_pred.t_first_ms = now_ms();
+      st_pred.t_last_ms = now_ms();
+      ++st_pred.count;
+      pub_target.push(cmd);
+    }
+  });
+
+  // ---- 线程 5（P7）：控制层 MPC ----
+  // 输入：predict 给的「应该瞄哪」；输出：平滑、限幅过的「云台指令」
+  std::thread th_ctrl([&]() {
+    umt::Subscriber<rm::TargetCmd> sub("target", 1);
+    double prev_yaw = 0.0, prev_pitch = 0.0, prev_ts = 0.0;
+    bool have_prev = false;
+    double rate_yaw = 0.0, rate_pitch = 0.0;
+    while (g_running) {
+      rm::TargetCmd cmd;
+      try {
+        cmd = sub.pop_for(200);
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      } catch (const umt::MessageError_Timeout&) {
+        continue;
+      } catch (const rm::TargetCmd&) {
+        continue;
+      } catch (const std::exception& e) {
+        std::cerr << "[control] 退出：" << e.what() << std::endl;
+        break;
+      }
+      const double dt = have_prev ? (static_cast<double>(cmd.ts) - prev_ts) / 1000.0 : 0.0;
+      // 目标角速度：相邻两帧有限差分 + 低通（差分对跳变敏感，必须滤）
+      if (have_prev && dt > 1e-3 && dt < 0.5) {
+        double ry = (cmd.yaw - prev_yaw) / dt;
+        double rp = (cmd.pitch - prev_pitch) / dt;
+        ry = std::max(-180.0, std::min(180.0, ry));
+        rp = std::max(-180.0, std::min(180.0, rp));
+        rate_yaw = 0.7 * rate_yaw + 0.3 * ry;
+        rate_pitch = 0.7 * rate_pitch + 0.3 * rp;
+      }
+      prev_yaw = cmd.yaw; prev_pitch = cmd.pitch; prev_ts = cmd.ts;
+      have_prev = true;
+
+      // distance<=0 表示这一帧没有有效目标 → 云台回中
+      const bool has_target = cmd.distance > 0.1f;
+      const double ref_yaw = has_target ? cmd.yaw * 0.01745329 : 0.0;
+      const double ref_pitch = has_target ? cmd.pitch * 0.01745329 : 0.0;
+      // 底盘自转角速度：优先用 C 板回传的真值，没收到就用配置里的兜底值。
+      // 电控给的是**度/秒**，MPC 内部用弧度。
+      chassis.valid = chassis_cfg_valid && g_ec_data_valid.load();
+      if (chassis.valid) {
+        chassis.yaw_rate = g_chassis_yaw_rate_deg_s.load() * 0.01745329;
+      } else {
+        chassis.yaw_rate = chassis_fallback_rate;
+      }
+      const auto out = mpc.step(ref_yaw, ref_pitch,
+                                has_target ? rate_yaw * 0.01745329 : 0.0,
+                                has_target ? rate_pitch * 0.01745329 : 0.0,
+                                chassis, dt);
+      rm::TargetCmd c2 = cmd;
+      c2.yaw = static_cast<float>(out.yaw * 57.29578);
+      c2.pitch = static_cast<float>(out.pitch * 57.29578);
+      // 角速度指令也一起带上：output_mode=velocity 时用的是这一组
+      c2.yaw_rate_deg = static_cast<float>(out.yaw_rate * 57.29578);
+      c2.pitch_rate_deg = static_cast<float>(out.pitch_rate * 57.29578);
+      if (st_ctrl.count == 0) st_ctrl.t_first_ms = now_ms();
+      st_ctrl.t_last_ms = now_ms();
+      ++st_ctrl.count;
+      pub_cmd.push(c2);
+    }
+  });
+
+  // ---- 线程 6（P9）：IO —— 跟电控说话 ----
+  //   发：vision_to_ec（云台指令 + 目标信息），按 transport.ec.tx_hz 限速
+  //   收：ec_to_vision（弹速/热量/拨弹状态），收到弹速就实时覆盖配置里的 v0
+  std::thread th_io([&]() {
+    umt::Subscriber<rm::TargetCmd> sub("cmd", 1);   // P7：收 MPC 之后的指令
+    uint64_t last_print = 0;
+    rm::tx::VisionToEc v;
+    const rm::tx::Schema* v2e = schemas.count("vision_to_ec") ? &schemas["vision_to_ec"] : nullptr;
+    const rm::tx::Schema* e2v = schemas.count("ec_to_vision") ? &schemas["ec_to_vision"] : nullptr;
+    const rm::tx::Schema* ast = schemas.count("assist_to_ec") ? &schemas["assist_to_ec"] : nullptr;
+    uint16_t seq = 0;
+    uint16_t aseq = 0;
+    double next_assist_ms = 0.0;   // 下次允许发提示帧的时刻（累加，保证频率准）
+    while (g_running) {
+      // 1) 先收电控的回复（不阻塞）
+      if (ec_ch && e2v) {
+        uint8_t c = 0;
+        rm::tx::Payload p(e2v);
+        if (ec_ch->recv(&c, &p, 0) && c == e2v->cmd()) {
+          rm::tx::EcToVision msg;
+          rm::tx::decode_e2v(*e2v, p, &msg);
+          if (msg.v0 > 1.0f) g_v0_override.store(msg.v0);
+          g_ec_mode.store(msg.mode);
+          // 相机自运动量：电控给什么就用什么（相机系 m/s）
+          g_chassis_vx.store(msg.chassis_vx);
+          g_chassis_vy.store(msg.chassis_vy);
+          g_chassis_vz.store(msg.chassis_vz);
+          g_chassis_yaw_rate_deg_s.store(msg.chassis_yaw_rate_deg_s);
+          // 摩擦轮实测角速度 → 视觉端换算弹速
+          g_friction_omega.store(msg.friction_omega_rad_s);
+          g_ec_data_valid.store(true);
+          last_ec_rx_ms = now_ms();
+        }
+      }
+      // 2) 等云台指令
+      rm::TargetCmd cmd;
+      try {
+        cmd = sub.pop_for(20);
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      } catch (const umt::MessageError_Timeout&) {
+        continue;
+      } catch (const rm::TargetCmd&) {
+        continue;
+      } catch (const std::exception& e) {
+        std::cerr << "[io] 退出：" << e.what() << std::endl;
+        break;
+      }
+      if (st_io.count == 0) st_io.t_first_ms = now_ms();
+      st_io.t_last_ms = now_ms();
+      ++st_io.count;
+      // 3) 组帧发送
+      if (ec_ch && v2e && ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
+        // 位置环 / 速度环：只填要用的那一组，另一组按协议约定置 0 ——
+        // 这样电控那边"收到什么就按什么执行"，不需要自己猜是哪一种。
+        const bool pos_mode = (ec_lc.output_mode == rm::tx::OutputMode::kPosition);
+        v.yaw_deg = pos_mode ? cmd.yaw : 0.f;
+        v.pitch_deg = pos_mode ? cmd.pitch : 0.f;
+        v.yaw_rate_deg_s = pos_mode ? 0.f : cmd.yaw_rate_deg;
+        v.pitch_rate_deg_s = pos_mode ? 0.f : cmd.pitch_rate_deg;
+        v.distance = cmd.distance;
+        v.omega_deg_s = cmd.omega_deg;
+        v.valid = (cmd.distance > 0.1f) ? 1 : 0;
+        // fire_ready = 几何上现在能不能打（距离带 / 转速收敛 / 非外推帧）。
+        // ⚠ 这是**许可**不是命令：最终开火由 C 板裁决（它还要看扳机、热量、拨弹、
+        //   以及它自己算的瞄准误差）。视觉不知道热量和卡弹，别替人扣扳机。
+        v.fire_ready = cmd.shoot_flag ? 1 : 0;
+        v.mode = cmd.shoot_flag ? 1 : 0;      // 0=MANUAL 1=ASSIST（只是建议档位）
+        v.target_id = cmd.target_id;
+        v.flags = cmd.gray_flag ? 1 : 0;
+        v.seq = ++seq;
+        v.ts_ms = static_cast<uint32_t>(cmd.ts);
+        ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+      }
+
+      // 4) 操作手提示帧（cmd 3）：给 C 板转发到图传链路，让操作手看到标记
+      //    官方 0x0310 上限 50 Hz，这里按 transport.ec.assist_hz 限速
+      if (ec_ch && ast && ec_lc.assist_hz > 0) {
+        const double tnow = now_ms();
+        // 和 Channel::should_send 一样用**累加**：生产者 86 fps、要求 25 Hz 时，
+        // "距上次 ≥40 ms"只能落在 4~5 拍上，实际变成 21.6 Hz。
+        const double step = 1000.0 / ec_lc.assist_hz;
+        if (next_assist_ms == 0.0) next_assist_ms = tnow;
+        if (tnow >= next_assist_ms) {
+          next_assist_ms += step;
+          if (tnow > next_assist_ms + step) next_assist_ms = tnow + step;
+          rm::tx::AssistToEc a;
+          a.seq = ++aseq;
+          a.ts_ms = static_cast<uint32_t>(cmd.ts);
+          // valid 要求"有目标"且"标记算出来了" —— 否则坐标是上次的残留或 0
+          a.valid = (cmd.distance > 0.1f && g_marks_valid.load()) ? 1 : 0;
+          a.target_id = cmd.target_id;
+          a.dist_m = cmd.distance;
+          a.flight_ms = g_last_flight_ms.load();
+          a.yaw_deg = cmd.yaw;
+          a.pitch_deg = cmd.pitch;
+          // 用实际帧尺寸（离线视频不等于配置里的分辨率）
+          a.img_w = static_cast<uint16_t>(g_frame_w.load() > 0 ? g_frame_w.load() : cam_w);
+          a.img_h = static_cast<uint16_t>(g_frame_h.load() > 0 ? g_frame_h.load() : cam_h);
+          a.aim_px[0] = g_mark_aim[0].load();
+          a.aim_px[1] = g_mark_aim[1].load();
+          a.drop_px[0] = g_mark_drop[0].load();
+          a.drop_px[1] = g_mark_drop[1].load();
+          a.target_px[0] = g_mark_tgt[0].load();
+          a.target_px[1] = g_mark_tgt[1].load();
+          // 坐标在视觉相机系里（1440×1080）。
+          // 等做完「视觉相机→图传相机」的双目外参标定，就能把 3D 点投影到
+          // 图传相机（720P）再发，这里改成 1、img_w/h 换成图传分辨率。
+          a.px_frame = 0;
+          ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a));
+        }
+      }
+      if (st_io.count - last_print >= 30) {
+        last_print = st_io.count;
+        if (cmd.shoot_flag) {
+          std::printf("[io] TargetCmd  yaw %+7.2f°  pitch %+6.2f°  dist %.2f m  开火\n",
+                      cmd.yaw, cmd.pitch, cmd.distance);
+        }
+      }
+    }
+  });
+
+  // ---- 线程 7（P9）：调试通道 → PC ----
+  //   只发数据不发图像：云台角、目标距离、预测点像素、逐个检测框。
+  std::thread th_dbg([&]() {
+    if (!db_ch) return;
+    const rm::tx::Schema* dbs = schemas.count("debug_frame") ? &schemas["debug_frame"] : nullptr;
+    const rm::tx::Schema* rec = schemas.count("det") ? &schemas["det"] : nullptr;
+    if (!dbs || !rec) return;
+    umt::Subscriber<rm::DetsMsg> sub("dets", 1);
+    umt::Subscriber<rm::AssistMsg> sub_assist("assist", 1);
+    umt::Subscriber<rm::TargetCmd> sub_cmd("cmd", 1);
+    rm::AssistMsg am;
+    rm::TargetCmd cur;
+    bool have_assist = false, have_cmd = false;
+    uint16_t seq = 0;
+    // ⚠ 内参每帧现拿（第一帧可能因为输入尺寸不一致被缩放，见 overlay 线程的注释）
+    // 投影用的小工具：内参每帧现拿（见上面的注释）
+    auto dbg_proj = [&](const double pc[3], double* px, double* py) {
+      const rm::AimerConfig& c = aimer.config();
+      const double kd[5] = {c.k1, c.k2, c.p1, c.p2, c.k3};
+      return rm::project_to_pixel(c.fx, c.fy, c.cx, c.cy, kd, pc, px, py);
+    };
+    while (g_running) {
+      rm::DetsMsg dm;
+      try {
+        dm = sub.pop_for(200);
+      } catch (const std::exception&) {
+        continue;
+      }
+      try { am = sub_assist.pop_for(5); have_assist = true; } catch (const std::exception&) {}
+      try { cur = sub_cmd.pop_for(5); have_cmd = true; } catch (const std::exception&) {}
+      if (!db_ch->should_send(static_cast<uint64_t>(now_ms()))) continue;
+
+      rm::tx::DebugFrame f;
+      f.seq = ++seq;
+      f.ts_ms = static_cast<uint32_t>(dm.ts_ms);
+      f.valid = (cur.distance > 0.1f) ? 1 : 0;
+      f.mode = static_cast<uint8_t>(g_ec_mode.load());
+      // 视觉认为现在能不能打。⚠ 只是给操作手/PC 看的提示，C 板不拿它裁决开火。
+      f.fire_ready = cur.shoot_flag ? 1 : 0;
+      f.yaw_deg = cur.yaw;
+      f.pitch_deg = cur.pitch;
+      f.distance = cur.distance;
+      f.omega_deg_s = cur.omega_deg;
+      if (have_assist && have_cmd && am.valid) {
+        f.armor_cam[0] = am.tgt_cam[0];
+        f.armor_cam[1] = am.tgt_cam[1];
+        f.armor_cam[2] = am.tgt_cam[2];
+        const auto marks = rm::compute_marks(cur.yaw * 0.01745329, cur.pitch * 0.01745329,
+                                             am.sol_yaw, am.sol_pitch, am.tgt_cam, scfg.ball);
+        double px = 0, py = 0;
+        if (marks.has_cross &&
+            dbg_proj(marks.cross_p, &px, &py)) {
+          f.drop_px[0] = static_cast<float>(px);
+          f.drop_px[1] = static_cast<float>(py);
+        }
+        if (marks.has_ring &&
+            dbg_proj(marks.ring_p, &px, &py)) {
+          f.aim_px[0] = static_cast<float>(px);
+          f.aim_px[1] = static_cast<float>(py);
+        }
+        f.flight_ms = static_cast<float>(marks.flight_s * 1000.0);
+        if (dbg_proj(am.tgt_cam, &px, &py)) {
+          f.target_px[0] = static_cast<float>(px);
+          f.target_px[1] = static_cast<float>(py);
+        }
+      }
+      if (db_lc.send_detections) {
+        for (const auto& d : dm.dets) {
+          rm::tx::DebugDet det;
+          det.x1 = d.pts[0].x; det.y1 = d.pts[0].y;
+          det.x2 = d.pts[1].x; det.y2 = d.pts[1].y;
+          det.x3 = d.pts[2].x; det.y3 = d.pts[2].y;
+          det.x4 = d.pts[3].x; det.y4 = d.pts[3].y;
+          det.conf = d.conf;
+          det.class_id = d.class_id;
+          f.dets.push_back(det);
+        }
+        f.n_det = static_cast<uint16_t>(f.dets.size());
+      }
+      db_ch->send(dbs->cmd(), rm::tx::encode_debug(*dbs, *rec, f));
+    }
+  });
+
+  // ---- 线程 8（监看/调试模式）：合成画面 → PC ----
+  //   把 overlay 画好的整幅图编码成 JPEG 发出去，PC 端直接看图。
+  //   ★ 只在 stream/test 模式、且 transport.debug.send_images 打开时才有意义；
+  //     比赛模式强制关（官方图传是另一台相机，画面对不上）。
+  //   这条链路和给 C 板发帧那条**各走各的**：C 板那条一个字都没改，
+  //   所以开着监看不影响自瞄。带宽走网口，别挂在串口上。
+  std::thread th_img([&]() {
+    if (!db_ch || !send_images_now) return;
+    const rm::tx::Schema* dbi = schemas.count("debug_image") ? &schemas["debug_image"] : nullptr;
+    if (!dbi) return;
+    umt::Subscriber<rm::CanvasMsg> sub("canvas", 1);
+    const double period_ms = (db_lc.image_fps > 0.1) ? 1000.0 / db_lc.image_fps : 200.0;
+    double last_ms = 0.0;
+    uint16_t seq = 0;
+    std::vector<int> param = {cv::IMWRITE_JPEG_QUALITY, db_lc.image_quality};
+    while (g_running) {
+      rm::CanvasMsg cm;
+      try {
+        cm = sub.pop_for(200);
+      } catch (const std::exception&) {
+        continue;
+      }
+      if (!cm.img || cm.img->empty()) continue;
+      const double tnow = now_ms();
+      if (tnow - last_ms < period_ms) continue;    // 限速
+      last_ms = tnow;
+
+      cv::Mat out = *cm.img;
+      // 太宽就等比缩，省带宽（1440 → 720 刚好一半）
+      if (db_lc.image_max_width > 0 && out.cols > db_lc.image_max_width) {
+        const double s = static_cast<double>(db_lc.image_max_width) / out.cols;
+        cv::Mat small;
+        cv::resize(out, small, cv::Size(), s, s, cv::INTER_AREA);
+        out = small;
+      }
+      std::vector<uchar> buf;
+      if (!cv::imencode(".jpg", out, buf, param)) continue;
+
+      rm::tx::DebugImage di;
+      di.seq = ++seq;
+      di.ts_ms = static_cast<uint32_t>(cm.ts_ms);
+      di.width = static_cast<uint16_t>(out.cols);
+      di.height = static_cast<uint16_t>(out.rows);
+      di.jpeg = buf;
+      db_ch->send(dbi->cmd(), rm::tx::encode_image(*dbi, di));
+    }
+  });
+
+  std::printf("[pipeline] 跑 %.1f 秒...\n", seconds);
+  std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(seconds * 1000)));
+  g_running = false;
+  th_sens.join();
+  th_det.join();
+  th_ovl.join();
+  th_pred.join();
+  th_ctrl.join();
+  th_io.join();
+  th_dbg.join();
+  th_img.join();
+
+  if (ec_ch) {
+    const auto& st = ec_ch->stats();
+    std::printf("\n===== 电控链路 =====\n");
+    std::printf("  发 %llu 帧 / %llu 字节   收 %llu 帧 / %llu 字节\n",
+                (unsigned long long)st.tx_frames, (unsigned long long)st.tx_bytes,
+                (unsigned long long)st.rx_frames, (unsigned long long)st.rx_bytes);
+    std::printf("  CRC 错 %llu   重同步 %llu   发送失败 %llu\n",
+                (unsigned long long)st.crc_errors, (unsigned long long)st.resyncs,
+                (unsigned long long)st.tx_fail);
+  }
+  if (db_ch) {
+    const auto& st = db_ch->stats();
+    std::printf("\n===== 调试链路 =====\n  发 %llu 帧 / %llu 字节\n",
+                (unsigned long long)st.tx_frames, (unsigned long long)st.tx_bytes);
+  }
+
+  std::printf("\n===== 线程统计 =====\n");
+  std::printf("  sensors    帧 %6llu   %.1f fps   丢 %llu\n",
+              (unsigned long long)st_sens.count, st_sens.fps(),
+              (unsigned long long)st_sens.drop);
+  std::printf("  detection  帧 %6llu   %.1f fps\n",
+              (unsigned long long)st_det.count, st_det.fps());
+  std::printf("  overlay    帧 %6llu   %.1f fps\n",
+              (unsigned long long)st_ovl.count, st_ovl.fps());
+  std::printf("  predict    帧 %6llu   %.1f fps   有效目标 %d 帧\n",
+              (unsigned long long)st_pred.count, st_pred.fps(), n_valid_target.load());
+  std::printf("  control    帧 %6llu   %.1f fps\n",
+              (unsigned long long)st_ctrl.count, st_ctrl.fps());
+  std::printf("  io         帧 %6llu   %.1f fps\n",
+              (unsigned long long)st_io.count, st_io.fps());
+  if (n_valid_target.load() > 0) {
+    std::printf("  平均目标距离 %.2f m\n", sum_distance / n_valid_target.load());
+  }
+  std::printf("  端到端（采集→检测完成）：\n");
+  lat_grab.summary("取帧耗时");
+  lat_infer.summary("推理耗时");
+  lat_e2e.summary("检测线程处理耗时");
+  lat_predict.summary("预测线程处理耗时");
+  return 0;
+}
