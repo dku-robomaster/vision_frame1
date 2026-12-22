@@ -24,7 +24,7 @@
 namespace rm {
 
 struct AimerConfig {
-  // 相机内参（与 camera\camera-param.yml 保持一致）
+  // 相机内参（与 pc\camera\camera-param.yml 保持一致）
   double fx = 2518.2860, fy = 2333.8585, cx = 429.7546, cy = 831.3437;
   double k1 = 0.11806, k2 = -0.54834, p1 = 0.05290, p2 = -0.05489, k3 = 1.23564;
   // 物点（米）：132 × 54 mm 灯条矩形

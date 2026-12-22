@@ -4,8 +4,8 @@
 #
 #  这份文件同时被三方读，改一处三边同时生效：
 #    · Jetson  ：jetson/src/transport.cpp   读它建编码器/解码器
-#    · C 板侧 ：tools/gen_c_header.py 读它生成 dvc_manifold_proto.h
-#    · 文档   ：tools/gen_protocol_doc.py 从它生成 docs\07-接口文档.md §9 的字段表
+#    · C 板侧 ：pc/protocol/gen_c_header.py 读它生成 dvc_manifold_proto.h
+#    · 文档   ：pc/protocol/gen_protocol_doc.py 从它生成 pc\protocol\docs\07-接口文档.md §9 的字段表
 #
 #  ⚠ 为什么不用 C 结构体（#pragma pack 那种）：
 #    结构体只能解决"我这台机器怎么摆"，解决不了"以后要加一个字段怎么办"。
@@ -49,11 +49,11 @@
 #          desc: 这个字段是什么意思
 #   ② 把这一帧的 ver 加 1（比如 1 → 2）
 #   ③ PC 工具和文档自动跟上（不用改代码），跑一遍检查：
-#        python tools\gen_protocol_doc.py --check        先查自洽性
-#        python tools\gen_protocol_doc.py --out out\protocol.md   重新生成字段表
+#        python pc\protocol\gen_protocol_doc.py --check        先查自洽性
+#        python pc\protocol\gen_protocol_doc.py --out pc\out\protocol.md   重新生成字段表
 #   ④ 测一遍：
 #        Jetson: cd ~/rm_vision/jetson && ./build/rm_transport_test config/rm_config.yaml config/protocol.yaml
-#        PC    : python tools\proto.py --selftest
+#        PC    : python pc\protocol\proto.py --selftest
 #   ⑤ 告诉电控组"加了什么、什么类型、什么单位、ver 变成几"
 #
 #   为什么安全：接收端先读 LEN 把整条载荷取走，再按字段表解析。
@@ -387,7 +387,7 @@ frames:
   # 通常是网口 UDP），C 板既不知道也不需要知道它存在。所以它开着不影响给 C 板发帧。
   #
   # 用途只有一个：在 PC 上看到工业相机画面 + 我们叠上去的框/车心/红十字/绿环。
-  # 用 `python tools\viewer.py --udp 5600` 收。
+  # 用 `python pc\monitor\viewer.py --udp 5600` 收。
   #
   # ⚠ 2026-11-13 曾经把这两条帧删掉（当时调试改走 C 板 serial plot + 板子接显示器）；
   #   2026-11-20 加回来，因为"在 PC 上看叠加画面"没有别的替代方案：

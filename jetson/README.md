@@ -1,7 +1,7 @@
 # jetson/ —— P4：Jetson 上的 C++ 推理骨架
 
 PC 上写代码，**在板子上编译运行**。`.engine` 与芯片型号 + TensorRT 版本绑定，
-不能从 PC 拷过去，只能在 Jetson 上就地编（见 `tools\build_engine_jetson.py`）。
+不能从 PC 拷过去，只能在 Jetson 上就地编（见 `pc\deploy\build_engine_jetson.py`）。
 
 ## 现在有什么
 
@@ -9,7 +9,7 @@ PC 上写代码，**在板子上编译运行**。`.engine` 与芯片型号 + Ten
 jetson/
 ├── CMakeLists.txt          # g++17 + OpenCV 4.8 + libnvinfer + cudart；检测到 MVS SDK 才编相机层
 ├── include/
-│   ├── types.h             # Detection / Armor / TargetCmd + TeamColor（与 pc\vision_types.py 对应）
+│   ├── types.h             # Detection / Armor / TargetCmd + TeamColor（与 pc\vision\vision_types.py 对应）
 │   ├── trt_module.h        # TrtModule 接口（engine 加载 / detect）
 │   └── camera.hpp          # Camera 抽象：open/grab/close，上层只认 BGR 帧
 └── src/
@@ -88,8 +88,8 @@ OpenCV/MVS，根本编不出能跑的东西）。三种工作方式，按场景�
 
 ```powershell
 # ① PC 上写代码 → 一条命令上传 + 编译 + 跑（平时用这个）
-python tools\deploy_jetson.py
-python tools\deploy_jetson.py --clean --frames 30 --conf 0.3 --our-color blue
+python pc\deploy\deploy_jetson.py
+python pc\deploy\deploy_jetson.py --clean --frames 30 --conf 0.3 --our-color blue
 ```
 
 ```bash
@@ -117,7 +117,7 @@ cd ~/rm_vision/jetson
                  --seconds 4 --our-color red \
                  --config config/rm_config.yaml --protocol config/protocol.yaml \
                  --save-dir /tmp/assist_out --save-every 8
-# 监看模式：给 C 板的帧照发，同时把叠加画面推给 PC（PC 上 python tools\viewer.py --udp 5600）
+# 监看模式：给 C 板的帧照发，同时把叠加画面推给 PC（PC 上 python pc\monitor\viewer.py --udp 5600）
 ./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
                  --camera --mode stream --pc-ip 192.168.1.23
 # P8 验收（几何/投影，六项判据）

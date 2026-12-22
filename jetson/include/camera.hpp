@@ -1,4 +1,4 @@
-// camera.hpp —— 采集层抽象（与 PC 端 camera\camera_capture.py 的语义对齐）
+// camera.hpp —— 采集层抽象（与 PC 端 pc\camera\camera_capture.py 的语义对齐）
 //
 // 设计要点：上层只认 Camera 接口，拿到的永远是 BGR 三通道图。
 // 换相机（海康 USB3 / GigE / 离线图片）不动上层一行。

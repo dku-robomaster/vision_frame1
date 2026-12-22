@@ -79,7 +79,7 @@ add_executable(rm_transport_test src/transport_test.cpp src/transport.cpp src/me
 # 配置体检：缺键 / 多余键 / 逐键对账（不依赖 OpenCV、TensorRT，板子上也能单跑）
 add_executable(rm_config_check src/config_check.cpp src/config.cpp)
 # 尺寸过滤器自测（**不依赖 OpenCV/TensorRT** → PC 上也能编能跑：
-#   g++ -std=c++17 -O2 -I jetson/include jetson/src/armor_filter_test.cpp -o out/bin/armor_filter_test）
+#   g++ -std=c++17 -O2 -I jetson/include jetson/src/armor_filter_test.cpp -o pc/out/bin/armor_filter_test）
 add_executable(rm_armor_filter_test src/armor_filter_test.cpp)
 
 foreach(tgt ${TARGETS})

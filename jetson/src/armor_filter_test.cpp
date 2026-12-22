@@ -1,6 +1,6 @@
 // armor_filter_test.cpp —— 尺寸过滤器的自测（**不引 OpenCV**，PC 上就能编能跑）
 //
-//   g++ -std=c++17 -O2 -I jetson/include jetson/src/armor_filter_test.cpp -o out/bin/armor_filter_test
+//   g++ -std=c++17 -O2 -I jetson/include jetson/src/armor_filter_test.cpp -o pc/out/bin/armor_filter_test
 //   ./out/bin/armor_filter_test
 //
 // 测两类东西：

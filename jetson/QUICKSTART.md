@@ -82,6 +82,6 @@ vim src/aimer.cpp          # 或者 nano / vi / code
 PC 上的 `E:\robomaster\视觉框架\jetson` 是主副本，板子上的 `~/rm_vision/jetson` 是上传过去的。
 两边**不会自动同步**：
 
-- PC 改了想在板子上生效 → 在 PC 上跑 `python tools\deploy_jetson.py --no-run`（只上传+编译）
+- PC 改了想在板子上生效 → 在 PC 上跑 `python pc\deploy\deploy_jetson.py --no-run`（只上传+编译）
 - 板子上改了想回 PC → 从 PC 拉回来：`scp -r robomaster@10.203.22.175:~/rm_vision/jetson/src .`
 - 或者干脆只用一边改，别两边都改
