@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, "pc", "camera"))
 
 import camera_capture as cc  # noqa: E402
 
-CALIB_IMG = os.path.join(ROOT, "pc", "calib", "images")
+CALIB_IMG = os.path.join(ROOT, "pc", "calib", "captures")
 RM_CONFIG = cc.RM_CONFIG_PATH            # 参数总源：jetson/config/rm_config.yaml
 
 
@@ -101,9 +101,9 @@ def main():
     K, D = load_calib()
     print("[ok] 内参 fx=%.1f fy=%.1f cx=%.1f cy=%.1f" % (K[0, 0], K[1, 1], K[0, 2], K[1, 2]))
 
-    npz_files = sorted(glob.glob(os.path.join(args.dir, "*.npz")))
+    npz_files = sorted(glob.glob(os.path.join(args.dir, "**", "*.npz"), recursive=True))
     if not npz_files:
-        print("[error] %s 下没有 .npz（先跑 pc\\calib\\02_capture_calib.py）" % args.dir)
+        print("[error] %s 下没有 .npz（先跑 pc\\calib\\scripts\\02_capture_calib.py）" % args.dir)
         return 1
 
     obj_all = board_object_points(args.cols, args.rows, args.square, args.square_y)

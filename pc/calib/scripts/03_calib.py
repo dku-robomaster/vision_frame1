@@ -5,12 +5,12 @@
 用法：
 
     conda activate tts0
-    python 03_calib.py                                  # 默认读 pc/calib/images，针孔模型
-    python 03_calib.py --model fisheye                  # 鱼眼镜头（短焦、广角）
-    python 03_calib.py --cols 9 --rows 6 --square 25.0
-    python 03_calib.py --images pc/calib/images --out-yaml jetson/config/rm_config.yaml
+    python pc/calib/scripts/03_calib.py                 # 默认读 pc/calib/captures 下所有批次，针孔模型
+    python pc/calib/scripts/03_calib.py --model fisheye # 鱼眼镜头（短焦、广角）
+    python pc/calib/scripts/03_calib.py --cols 9 --rows 6 --square 25.0
+    python pc/calib/scripts/03_calib.py --images pc/calib/captures/session_<时间> --out-yaml jetson/config/rm_config.yaml
 
-做���：
+做法：
     1. 读采集好的棋盘格图，找角点（优先用 02 存下来的 npz，找不到再重新检测）
     2. 标定（针孔 / 鱼眼两种模型）
     3. 统计每张图的重投影误差，输出总 RMS
@@ -35,9 +35,12 @@ import sys
 import cv2
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))          # 视觉框架\pc\calib
-ROOT = os.path.dirname(os.path.dirname(HERE))              # 视觉框架
+HERE = os.path.dirname(os.path.abspath(__file__))          # 视觉框架\pc\calib\scripts
+CALIB_DIR = os.path.dirname(HERE)                          # 视觉框架\pc\calib
+ROOT = os.path.dirname(os.path.dirname(CALIB_DIR))         # 视觉框架
 CAM_DIR = os.path.join(ROOT, "pc", "camera")
+CAPTURES_DIR = os.path.join(CALIB_DIR, "captures")
+RESULTS_DIR = os.path.join(CALIB_DIR, "results")
 if CAM_DIR not in sys.path:
     sys.path.insert(0, CAM_DIR)
 
@@ -71,7 +74,7 @@ def load_dataset(img_dir, cols, rows, dx=1.0, dy=1.0):
     dx / dy 是相邻角点在棋盘格坐标系里的间距（通常都等于格边长 mm）。
     打印被拉伸、格子不是正方时，dx 和 dy 可以不一样。
     """
-    paths = sorted(glob.glob(os.path.join(img_dir, "*.png")))
+    paths = sorted(glob.glob(os.path.join(img_dir, "**", "*.png"), recursive=True))
     paths = [p for p in paths if "reproj" not in os.path.basename(p)]
     objs, imgs, used, sizes = [], [], [], []
     for p in paths:
@@ -225,7 +228,8 @@ def _ensure_target(path):
 
 def main():
     ap = argparse.ArgumentParser(description="相机标定计算")
-    ap.add_argument("--images", default=os.path.join(HERE, "images"), help="采集图目录")
+    ap.add_argument("--images", default=CAPTURES_DIR,
+                    help="采集图目录；默认递归读取 pc\\calib\\captures 下所有批次，也可只给某一个 session 目录")
     d_cols, d_rows, d_square, d_square_y = cc.chessboard_defaults(CAM_DIR)
     ap.add_argument("--cols", type=int, default=d_cols, help="横向内角点数（默认 %d）" % d_cols)
     ap.add_argument("--rows", type=int, default=d_rows, help="纵向内角点数（默认 %d）" % d_rows)
@@ -239,14 +243,16 @@ def main():
     ap.add_argument("--out-yaml", default=cc.RM_CONFIG_PATH,
                     help="写回这个配置文件的 intrinsics 段"
                          "（默认 jetson/config/rm_config.yaml）")
-    ap.add_argument("--out-json", default=os.path.join(HERE, "calib_result.json"))
+    ap.add_argument("--out-json", default=os.path.join(RESULTS_DIR, "calib_result.json"))
+    ap.add_argument("--vis-dir", default=os.path.join(RESULTS_DIR, "重投影检测"),
+                    help="重投影对比图输出目录（默认 pc\\calib\\results\\重投影检测）")
     ap.add_argument("--min-images", type=int, default=8, help="少于这个数就拒绝标定")
     args = ap.parse_args()
 
     img_dir = os.path.abspath(args.images)
     if not os.path.isdir(img_dir):
         log("[error] 找不到目录：%s" % img_dir)
-        log("       先跑 python 02_capture_calib.py 采图")
+        log("       先跑 python pc/calib/scripts/02_capture_calib.py 采图")
         return 1
 
     log("===== 读取数据集 =====")
@@ -283,7 +289,7 @@ def main():
     log("姿态最大偏转：%.1f°（太小说明板子几乎都正对相机，外参会不稳，建议 15° 以上）" % ang_spread)
     log("距离跨度：%.0f mm" % dist_spread)
 
-    # ---- 三条合格判据（详见 pc/calib/采图指南.md §7）----
+    # ---- 三条合格判据（详见 pc/calib/docs/采图指南.md §7）----
     fx_v, fy_v = float(K[0][0]), float(K[1][1])
     cx_v, cy_v = float(K[0][2]), float(K[1][2])
     w_half, h_half = size[0] / 2.0, size[1] / 2.0
@@ -300,7 +306,7 @@ def main():
     if abs(cx_v - w_half) > 30 or abs(cy_v - h_half) > 30:
         bad.append("主点偏离画面中心超过 30 px")
         log("  [warn] 主点偏差过大。八成是标定板没铺满画幅（板子一直在画面同一侧）。"
-            "见 pc/calib/采图指南.md §3.1")
+            "见 pc/calib/docs/采图指南.md §3.1")
     if abs(ratio - 1.0) > 0.02:
         bad.append("fx/fy 差超过 2%")
         log("  [warn] fx/fy 偏差过大。像素是正方形，理论上两者应该相等。"
@@ -319,7 +325,7 @@ def main():
         log("  ⚠ 注意：RMS 小不代表内参对（过拟合也能小），主点和 fx/fy 才是硬指标。")
 
     # 重投影对比图
-    vis_dir = os.path.join(os.path.dirname(img_dir), "reproj")
+    vis_dir = os.path.abspath(args.vis_dir)
     os.makedirs(vis_dir, exist_ok=True)
     worst = int(np.argmax(errs))
     for k, p in enumerate(used):
@@ -372,7 +378,7 @@ def main():
                    "square_mm": args.square, "square_y_mm": dy},
                   args.model, size, rms, len(used)):
         log("[yml]  %s 的 intrinsics 段已更新" % args.out_yaml)
-    log("\n下一步：把标定出来的 K/D 用到 PnP 里解算装甲板位置（pc/docs/05-实施步骤总览.md 的 P2）。")
+    log("\n下一步：把标定出来的 K/D 用到 PnP 里解算装甲板位置（pc/docs/构建大纲.md 的 P2）。")
     return 0
 
 

@@ -1,7 +1,7 @@
 # ---- 本地大体积数据（放在这里，不进 Git）----
 /pc/data/
 /pc/out/
-/pc/calib/images/
+/pc/calib/captures/
 
 # ---- Python / Blender / 编译缓存 ----
 __pycache__/

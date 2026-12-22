@@ -15,7 +15,7 @@
 
 | 工具 | 做什么 / 怎么用 |
 | --- | --- |
-| `tools\validate_pnp_chessboard.py` | 用已采的棋盘格 `.npz` 当已知尺寸目标：49 点基准对比 4 点 PnP 的距离误差，验证算法和标定内参。默认 `pc\calib\images`。 |
+| `tools\validate_pnp_chessboard.py` | 用已采的棋盘格 `.npz` 当已知尺寸目标：49 点基准对比 4 点 PnP 的距离误差，验证算法和标定内参。默认递归读取 `pc\calib\captures`。 |
 | `tools\make_light_bar_pattern.py` | 生成 1:1 的 132×54 mm 灯条纸样 PNG/PDF 到 `pc\out\pattern\`；实测校验尺后加 `--ruler-measured L` 重出补偿版。配合 `06_pnp.py --pattern-board` / `--pattern-pair`。 |
 | `tools\selftest_board_ruler.py` | 合成「棋盘格 + 纸样同框」验证 `06_pnp.py` 的 measure_pattern_on_board，能不用打印机先验方法。会把场景图写到 `pc\out\board_ruler_selftest\`。 |
 | `tools\selftest_pattern_mode.py` | 按 1～5 m、多方位合成纸样，验证 `06_pnp.py` 的纸样识别与 PnP 距离误差；需要 cv2/numpy 和可读的标定参数。 |

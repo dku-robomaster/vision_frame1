@@ -117,12 +117,13 @@ def synth_case(out_dir, dx, dy, seed=11, n=40):
 
 def run_calib(out_dir, dx, dy):
     """调真正的 03_calib.py，返回 (退出码, 输出文本)。"""
-    cmd = [sys.executable, os.path.join(ROOT, "pc", "calib", "03_calib.py"),
+    cmd = [sys.executable, os.path.join(ROOT, "pc", "calib", "scripts", "03_calib.py"),
            "--images", out_dir,
            "--cols", str(COLS), "--rows", str(ROWS),
            "--square", "%.6f" % dx,
            "--out-yaml", os.path.join(out_dir, "_param.yml"),
            "--out-json", os.path.join(out_dir, "_result.json"),
+           "--vis-dir", os.path.join(os.path.dirname(out_dir), "重投影检测"),
            "--min-images", "8"]
     if abs(dx - dy) > 1e-9:
         cmd += ["--square-y", "%.6f" % dy]
@@ -136,7 +137,7 @@ def case(title, dx, dy):
     print("用例：%s" % title)
     print("  格边 dx=%.4f mm，dy=%.4f mm" % (dx, dy))
     work = os.path.join(ROOT, "pc", "calib", "_selftest")
-    out = os.path.join(work, "images")      # 03_calib 把 reproj 写在 images 的兄弟目录，统一收在 work 下
+    out = os.path.join(work, "images")      # 03_calib 把重投影检测图写在 images 的兄弟目录，统一收在 work 下
     n_ok = synth_case(out, dx, dy)
     print("  合成并检出 %d 张" % n_ok)
     if n_ok < 8:
@@ -165,7 +166,7 @@ def check_draw_call():
     print("用例：drawChessboardCorners 调用形式")
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "cap02", os.path.join(ROOT, "pc", "calib", "02_capture_calib.py"))
+        "cap02", os.path.join(ROOT, "pc", "calib", "scripts", "02_capture_calib.py"))
     cap02 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cap02)
 

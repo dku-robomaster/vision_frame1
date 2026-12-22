@@ -5,11 +5,11 @@
 不够就再拍，不够的地方它会直接告诉你缺多少。
 
 用法：
-    python pc\\calib\\tools\\check_calib_coverage.py                      # 默认看 pc\\calib\\images
+    python pc\\calib\\tools\\check_calib_coverage.py                      # 默认递归看 pc\\calib\\captures
     python pc\\calib\\tools\\check_calib_coverage.py --dir D:\\某目录       # 看别的目录
     python pc\\calib\\tools\\check_calib_coverage.py --min-tilt 20         # 要求大倾角至少多少度
 
-判据（照 pc\\calib\\采图指南.md）：
+判据（照 pc\\calib\\docs\\采图指南.md）：
     位置覆盖：九宫格不许有空格
     距离覆盖：远(板子像素宽<120) 至少 5 张、中等至少 15 张
     倾角覆盖：>15° 的至少 10 张、>25° 的至少 5 张、>35° 的至少 3 张
@@ -30,7 +30,7 @@ W, H = 1440, 1080
 def load_corners(d):
     """读目录下所有 npz 的角点（capture 脚本存的结构）"""
     out = []
-    for f in sorted(glob.glob(os.path.join(d, "*.npz"))):
+    for f in sorted(glob.glob(os.path.join(d, "**", "*.npz"), recursive=True)):
         try:
             z = np.load(f)
             c = z["corners"]
@@ -72,8 +72,9 @@ def tilt_of(c, K=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="检查标定采图的位姿覆盖")
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    ap.add_argument("--dir", default=os.path.join(root, "pc", "calib", "images"), help="采图目录")
+    calib_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--dir", default=os.path.join(calib_dir, "captures"),
+                    help="采集数据目录；默认递归读取该目录下所有 session 的 npz")
     ap.add_argument("--min-tilt", type=float, default=25.0, help="要求的大倾角阈值（度）")
     args = ap.parse_args(argv)
 
@@ -150,7 +151,7 @@ def main(argv=None):
     if problems:
         for p in problems:
             print("  ⚠ %s" % p)
-        print("\n  建议再补这些（照着 pc\\calib\\采图指南.md §3.2 / §3.3）：")
+        print("\n  建议再补这些（照着 pc/calib/docs/采图指南.md §3.2 / §3.3）：")
         if empty:
             print("    · 九宫格空格对应的位置，各补 2 张")
         if far < 5:
@@ -161,7 +162,7 @@ def main(argv=None):
             print("      —— 板子要**整个在画面里**，四角离边 ≥10 px")
     else:
         print("  ✓ 覆盖够，可以直接标定：")
-        print("    python pc\\calib\\03_calib.py --images %s" % args.dir)
+    print("    python pc\\calib\\scripts\\03_calib.py --images %s" % args.dir)
     return 0
 
 

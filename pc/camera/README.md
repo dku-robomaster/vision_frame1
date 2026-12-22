@@ -150,7 +150,7 @@ MPEG-4 Part 2 的 timebase 分母上限 65535，84 fps 会报
 **自动调亮**：现在由 `rm_config.yaml` 的 `camera.exposure.auto_bright / target_bright / min_fps / max_gain`
 驱动，`open()` 里就完成，详见下面「画面亮度」一节（§6）。要点是**先加曝光、后加增益**，
 曝光上限由帧率下限换算（`1e6/min_fps` us）；到顶了它会明说「亮度只能到 X」，
-而不是假装调好了。`pc\calib\02_capture_calib.py` 不再有自己的自动调亮，跟着 yml 走。
+而不是假装调好了。`pc\calib\scripts\02_capture_calib.py` 不再有自己的自动调亮，跟着 yml 走。
 
 ## 3. 用法
 
@@ -175,7 +175,7 @@ python camera_capture.py --photo --photo-prefix armor --exposure 2000
 ```
 
 画面上会显示已拍张数；照片按 `前缀_序号_时间戳.png` 命名存到 `--photo-dir`（默认 `pc\out\photos`）。
-这是标定采图和"随手拍一张装甲板"都用的入口，标定的专用版本见 `..\calib\02_capture_calib.py`（会自动检测棋盘格，废图不存）。
+这是标定采图和"随手拍一张装甲板"都用的入口，标定的专用版本见 `..\calib\scripts\02_capture_calib.py`（会自动检测棋盘格，废图不存）。
 
 常用参数：
 
@@ -319,4 +319,4 @@ python camera_capture.py --save-exposure          # 把这次定下来的档写�
 - Jetson 端的采集层要写成和 `Camera` 抽象接口一致的 C++ 实现，SDK 调用换成 MVS 的 C++ API
 - 训练用的推理分辨率必须和标定分辨率一致（若用 ROI 裁剪，标定也要在同样的 ROI 下做）
 
-相关文档：`..\docs\05-实施步骤总览.md`（P1 相机与标定 / P2 Python 最小验证）、`docs\相机手册-获取说明.md`
+相关文档：`..\docs\构建大纲.md`（P1 相机与标定 / P2 Python 最小验证）、`docs\相机手册-获取说明.md`

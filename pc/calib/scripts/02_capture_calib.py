@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""02_capture_calib.py —— 棋盘格标定图像采集
+r"""02_capture_calib.py —— 棋盘格标定图像采集
 
 用法（相机接在 PC 上时）：
 
     conda activate tts0
-    python 02_capture_calib.py                     # 默认值从 jetson/config/rm_config.yaml 读
-    python 02_capture_calib.py --cols 9 --rows 6 --square 25.0
-    python 02_capture_calib.py --exposure 2000 --gain 0
+    python pc\calib\scripts\02_capture_calib.py                     # 默认值从 jetson/config/rm_config.yaml 读
+    python pc\calib\scripts\02_capture_calib.py --cols 9 --rows 6 --square 25.0
+    python pc\calib\scripts\02_capture_calib.py --exposure 2000 --gain 0
 
 操作：
     空格 = 拍照（只有检测到棋盘格才存，废图不落盘）
@@ -23,10 +23,11 @@
     * 同一个位置别连着拍太多张，姿态重复对标定没有帮助
 
 产出：
-    pc/calib/images/calib_000_<时间戳>.png     原始图（不含画点）
-    pc/calib/images/calib_000_<时间戳>.npz     该图对应的角点
-    pc/calib/images/calib_000_<时间戳>.json    该图的元信息
-    pc/calib/session.json                      本次采集的汇总
+    pc/calib/captures/session_<开始时间>/calib_000_<时间戳>.png     原始图（不含画点）
+    pc/calib/captures/session_<开始时间>/calib_000_<时间戳>.npz     该图对应的角点
+    pc/calib/captures/session_<开始时间>/calib_000_<时间戳>.json    该图的元信息
+    pc/calib/captures/session_<开始时间>/session.json               本次采集的汇总
+    不传 --out 时，每次启动自动新建一个 session_<开始时间> 子目录，批次互不混放。
 """
 
 import argparse
@@ -38,8 +39,9 @@ import time
 import cv2
 import numpy as np
 
-HERE = os.path.dirname(os.path.abspath(__file__))          # 视觉框架\pc\calib
-ROOT = os.path.dirname(os.path.dirname(HERE))              # 视觉框架
+HERE = os.path.dirname(os.path.abspath(__file__))          # 视觉框架\pc\calib\scripts
+CALIB_DIR = os.path.dirname(HERE)                          # 视觉框架\pc\calib
+ROOT = os.path.dirname(os.path.dirname(CALIB_DIR))         # 视觉框架
 CAM_DIR = os.path.join(ROOT, "pc", "camera")
 if CAM_DIR not in sys.path:
     sys.path.insert(0, CAM_DIR)
@@ -82,7 +84,8 @@ def main():
                     help="格边长 mm（默认 %.1f，取自 jetson/config/rm_config.yaml）" % d_square)
     ap.add_argument("--square-y", type=float, default=d_square_y,
                     help="纵向格边长 mm，0 = 与 --square 相同（打印被拉伸时才需要）")
-    ap.add_argument("--out", default=os.path.join(HERE, "images"), help="存图目录")
+    ap.add_argument("--out", default="",
+                    help="存图目录；不传则自动新建 pc\\calib\\captures\\session_<开始时间>")
     ap.add_argument("--device", type=int, default=0, help="相机序号")
     ap.add_argument("--backend", default="auto", choices=["auto", "mvs", "cv"])
     ap.add_argument("--exposure", type=float, default=0, help="曝光 us，0 = 不改（覆盖自动调亮的结果）")
@@ -93,7 +96,9 @@ def main():
     ap.add_argument("--min-images", type=int, default=12, help="建议的最少有效张数")
     args = ap.parse_args()
 
-    out_dir = os.path.abspath(args.out)
+    session_stamp = cc.now_str()
+    out_dir = (os.path.abspath(args.out) if args.out else
+               os.path.join(CALIB_DIR, "captures", "session_" + session_stamp))
     os.makedirs(out_dir, exist_ok=True)
 
     if not cc.gui_available():
@@ -259,7 +264,7 @@ def main():
                "count": len(saved), "rejected": rejected,
                "images": [os.path.basename(p) for p, _, _ in saved],
                "time": cc.now_str()}
-    with open(os.path.join(HERE, "session.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(out_dir, "session.json"), "w", encoding="utf-8") as f:
         json.dump(session, f, indent=2, ensure_ascii=False)
 
     log("\n===== 采集结束 =====")
@@ -268,7 +273,7 @@ def main():
     if len(saved) < args.min_images:
         log("[warn] 建议至少 %d 张（姿态多样的才有用），现在只有 %d 张，可能标不准"
             % (args.min_images, len(saved)))
-    log("下一步：python 03_calib.py")
+    log("下一步：python pc/calib/scripts/03_calib.py")
     return 0
 
 
