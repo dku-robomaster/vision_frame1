@@ -23,6 +23,8 @@
     RMS < 1.0 px      可用（项目要求）
     RMS 1~2 px        凑合，检查是不是板子不平 / 角点检测偏
     RMS > 2 px        重拍：板子要平、光要匀、姿态要多样
+    姿态角散布         参考 15°~90°：太小姿态单一，太大先怀疑有图位姿算错
+    距离散布           参考 ≤ 500 mm：正常距离手举板子，正常应在几十厘米内
 """
 
 import argparse
@@ -41,6 +43,9 @@ ROOT = os.path.dirname(os.path.dirname(CALIB_DIR))         # 视觉框架
 CAM_DIR = os.path.join(ROOT, "pc", "camera")
 CAPTURES_DIR = os.path.join(CALIB_DIR, "captures")
 RESULTS_DIR = os.path.join(CALIB_DIR, "results")
+# 工程参考范围，不是数学定律：用来把“拟合残差小”但位姿离谱的标定拦下来。
+POSE_ANGLE_REF_DEG = (15.0, 90.0)
+POSE_DIST_SPREAD_REF_MM = 500.0
 if CAM_DIR not in sys.path:
     sys.path.insert(0, CAM_DIR)
 
@@ -146,8 +151,10 @@ def check_pose_spread(objs, rvecs, tvecs):
     """看拍摄姿态够不够多样。
 
     板子始终朝着相机，所以位置跨度小是正常的；
-    真正决定外参稳不稳的是**角度**变化，所以这里算欧拉角的最大偏转。
-    返回 (角偏转度, 位置跨度mm)。
+    真正决定外参稳不稳的是角度变化，所以这里算欧拉角的最大偏转。
+    返回 (角度散布°, 距离散布mm)：
+      角度散布 = 三轴欧拉角各自(最大-最小)中的最大值；
+      距离散布 = 相机在棋盘坐标系里的位置包围盒对角线长度。
     """
     angles, centers = [], []
     for rvec, tvec in zip(rvecs, tvecs):
@@ -280,16 +287,18 @@ def main():
     errs = per_view_errors(objs, imgs, K, D, rvecs, tvecs, fisheye=(args.model == "fisheye"))
     ang_spread, dist_spread = check_pose_spread(objs, rvecs, tvecs)
 
-    log("RMS 重投影误差：%.4f px" % rms)
+    log("RMS 重投影误差：%.4f px    [参考：< 1.0 px 可用；< 0.5 px 很好]" % rms)
     log("单图误差：最好 %.3f / 最差 %.3f px" % (min(errs), max(errs)))
     log("内参 K：")
     for row in K:
         log("    %12.6f %12.6f %12.6f" % tuple(row))
     log("畸变 D：%s" % np.asarray(D).ravel().round(6).tolist())
-    log("姿态最大偏转：%.1f°（太小说明板子几乎都正对相机，外参会不稳，建议 15° 以上）" % ang_spread)
-    log("距离跨度：%.0f mm" % dist_spread)
+    ang_lo, ang_hi = POSE_ANGLE_REF_DEG
+    log("姿态角散布 pose_angle_spread_deg：%.2f°    [参考：%.0f°~%.0f°]" % (ang_spread, ang_lo, ang_hi))
+    log("距离散布 pose_distance_spread_mm：%.1f mm（%.2f m）    [参考：≤ %.0f mm]"
+        % (dist_spread, dist_spread / 1000.0, POSE_DIST_SPREAD_REF_MM))
 
-    # ---- 三条合格判据（详见 pc/calib/docs/采图指南.md §7）----
+    # ---- 合格判据（详见 pc/calib/docs/采图指南.md「结果检查」）----
     fx_v, fy_v = float(K[0][0]), float(K[1][1])
     cx_v, cy_v = float(K[0][2]), float(K[1][2])
     w_half, h_half = size[0] / 2.0, size[1] / 2.0
@@ -297,32 +306,44 @@ def main():
 
     log("")
     log("== 合格判据 ==")
-    log("  主点   (%.1f, %.1f)  期望 (%.1f, %.1f)  偏差 (%+.1f, %+.1f) px"
+    log("  主点   (%.1f, %.1f)  期望 (%.1f, %.1f)  偏差(实测-期望) (%+.1f, %+.1f) px    [参考：各轴 |偏差| ≤ 30 px]"
         % (cx_v, cy_v, w_half, h_half, cx_v - w_half, cy_v - h_half))
-    log("  fx/fy  = %.4f  期望 1.0000（差 %+.2f%%）" % (ratio, (ratio - 1.0) * 100.0))
-    log("  RMS    = %.4f px" % rms)
+    log("  fx/fy  = %.4f  期望 1.0000（相对 1 的偏差 %+.2f%%）    [参考：|偏差| ≤ 2%%]"
+        % (ratio, (ratio - 1.0) * 100.0))
+    log("  RMS    = %.4f px    [参考：< 1.0 px]" % rms)
+    log("  姿态角散布 pose_angle_spread_deg = %.2f°    参考 %.0f°~%.0f°" % (ang_spread, ang_lo, ang_hi))
+    log("  距离散布   pose_distance_spread_mm = %.1f mm    参考 ≤ %.0f mm"
+        % (dist_spread, POSE_DIST_SPREAD_REF_MM))
 
     bad = []
     if abs(cx_v - w_half) > 30 or abs(cy_v - h_half) > 30:
         bad.append("主点偏离画面中心超过 30 px")
         log("  [warn] 主点偏差过大。八成是标定板没铺满画幅（板子一直在画面同一侧）。"
-            "见 pc/calib/docs/采图指南.md §3.1")
+            "见 pc/calib/docs/采图指南.md「怎么拍？」的位置覆盖")
     if abs(ratio - 1.0) > 0.02:
         bad.append("fx/fy 差超过 2%")
         log("  [warn] fx/fy 偏差过大。像素是正方形，理论上两者应该相等。"
             "最常见原因是**方格横竖尺寸填错**（square_mm / square_y_mm），"
-            "其次是板子不平。用卡尺量跨 7 格的总长除以 7，见采图指南 §1.1")
+            "其次是板子不平。用卡尺量跨 7 格的总长除以 7，见采图指南「开始拍前必做」")
     if rms > 1.0:
         bad.append("RMS 超过 1 px")
         log("  [warn] RMS 超过 1 px。建议：板子压平、光照均匀、角点清晰、姿态更多样。")
-    if ang_spread < 15:
-        bad.append("姿态偏转不足 15°")
-        log("  [warn] 拍摄姿态偏单一，重拍一些斜着看的图会明显更准（采图指南 §3.3）。")
+    if ang_spread < ang_lo:
+        bad.append("姿态角散布不足 %.0f°" % ang_lo)
+        log("  [warn] 拍摄姿态偏单一，重拍一些斜着看的图会明显更准（采图指南「怎么拍？」的倾角覆盖）。")
+    elif ang_spread > ang_hi:
+        bad.append("姿态角散布超过 %.0f°" % ang_hi)
+        log("  [warn] 姿态角散布异常偏大。不要当成覆盖广：先怀疑部分图的位姿不可信"
+            "（过远、过斜、模糊或误检），检查离群视图后重拍。")
+    if dist_spread > POSE_DIST_SPREAD_REF_MM:
+        bad.append("距离散布超过 %.0f mm" % POSE_DIST_SPREAD_REF_MM)
+        log("  [warn] 距离散布超过参考上限 500 mm（0.5 m）。正常距离手举板子时不应出现米级散布；"
+            "先删掉位姿离谱的图再重标。")
     if not bad:
-        log("  [ok] 三项全过，这组内参可以用。")
+        log("  [ok] 以上判据全过，这组内参可以用。")
     else:
         log("  ⚠ %d 项不达标：%s" % (len(bad), "；".join(bad)))
-        log("  ⚠ 注意：RMS 小不代表内参对（过拟合也能小），主点和 fx/fy 才是硬指标。")
+        log("  ⚠ 注意：RMS 小不代表内参对（过拟合也能小），主点、fx/fy 和位姿散布都要看。")
 
     # 重投影对比图
     vis_dir = os.path.abspath(args.vis_dir)

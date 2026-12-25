@@ -151,7 +151,7 @@ def main(argv=None):
     if problems:
         for p in problems:
             print("  ⚠ %s" % p)
-        print("\n  建议再补这些（照着 pc/calib/docs/采图指南.md §3.2 / §3.3）：")
+        print("\n  建议再补这些（照着 pc/calib/docs/采图指南.md「怎么拍？」）：")
         if empty:
             print("    · 九宫格空格对应的位置，各补 2 张")
         if far < 5:
