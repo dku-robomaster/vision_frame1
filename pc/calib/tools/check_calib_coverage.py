@@ -162,7 +162,7 @@ def main(argv=None):
             print("      —— 板子要**整个在画面里**，四角离边 ≥10 px")
     else:
         print("  ✓ 覆盖够，可以直接标定：")
-    print("    python pc\\calib\\scripts\\03_calib.py --images %s" % args.dir)
+    print("    python pc\\calib\\scripts\\calib.py --images %s" % args.dir)
     return 0
 
 

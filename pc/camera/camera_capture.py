@@ -1055,7 +1055,7 @@ def rm_config_set(section, values, path=None):
 def chessboard_defaults(cam_dir=None):
     """从参数总源的 camera.chessboard 段读标定板规格。
 
-    返回 (cols, rows, square_mm, square_y_mm)——02/03 两个脚本都拿它当默认值，
+    返回 (cols, rows, square_mm, square_y_mm)——capture_calib.py 和 calib.py 都拿它当默认值，
     这样「格边多长」只需要在一个地方填一次。
     square_y_mm 为 0 或空表示与 square_mm 相同（正方格）。
     """

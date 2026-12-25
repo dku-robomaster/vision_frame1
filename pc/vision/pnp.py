@@ -1,4 +1,4 @@
-r"""06_pnp.py —— 灯条四角 → PnP → 装甲板位置/偏航 → TargetCmd。
+r"""pnp.py —— 灯条四角 → PnP → 装甲板位置/偏航 → TargetCmd。
 
 物点（灯条四角，单位米）：
     小装甲（S 类）：132 × 54 mm   →  {(-0.066, 0.027), (-0.066, -0.027),
@@ -13,9 +13,9 @@ r"""06_pnp.py —— 灯条四角 → PnP → 装甲板位置/偏航 → TargetC
 （针孔模型，本机 RMS 0.5627 px）。
 
 用法（在仓库根执行）：
-    python pc\vision\06_pnp.py --synthetic                 # 合成数据自检（不需要真实装甲板）
-    python pc\vision\06_pnp.py --image 图.jpg --vis         # 真图：检测 → PnP → 打印
-    python pc\vision\06_pnp.py --camera --limit 100         # 相机实时跑
+    python pc\vision\pnp.py --synthetic                 # 合成数据自检（不需要真实装甲板）
+    python pc\vision\pnp.py --image 图.jpg --vis         # 真图：检测 → PnP → 打印
+    python pc\vision\pnp.py --camera --limit 100         # 相机实时跑
 """
 
 import argparse
@@ -38,7 +38,7 @@ CAM_PARAM = cc.RM_CONFIG_PATH      # 参数总源：jetson/config/rm_config.yaml
 
 # 灯条矩形尺寸（米）。顺序：左上 → 左下 → 右下 → 右上。
 #
-# 【实测依据】(05_corner_check.py + 数据集几何统计, 800 张图 / 1512 个配对)
+# 【实测依据】(corner_check.py + 数据集几何统计, 800 张图 / 1512 个配对)
 #   灯条跨距 / 板宽 : 中位 0.928, p90 0.988   （小装甲理论 132/135 = 0.978 ✓）
 #   灯条长 / 板高   : 中位 0.526                （理论 54/130 = 0.415，透视偏差）
 #   灯条矩形长宽比  : 正面样本中位 2.31          （理论 132/54 = 2.44 ✓）
@@ -77,7 +77,7 @@ def load_calib(path=CAM_PARAM):
         fx = float(ins["fx"]); fy = float(ins["fy"])
         cx = float(ins["cx"]); cy = float(ins["cy"])
     except (KeyError, TypeError, ValueError):
-        raise SystemExit("[error] %s 的 intrinsics 段里没有 fx/fy/cx/cy，先跑 03_calib.py"
+        raise SystemExit("[error] %s 的 intrinsics 段里没有 fx/fy/cx/cy，先跑 calib.py"
                          % path)
     K = np.array([[fx, 0.0, cx],
                   [0.0, fy, cy],

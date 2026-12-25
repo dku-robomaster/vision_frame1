@@ -1,13 +1,13 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-r"""02_capture_calib.py —— 棋盘格标定图像采集
+r"""capture_calib.py —— 棋盘格标定图像采集
 
 用法（相机接在 PC 上时）：
 
     conda activate tts0
-    python pc\calib\scripts\02_capture_calib.py                     # 默认值从 jetson/config/rm_config.yaml 读
-    python pc\calib\scripts\02_capture_calib.py --cols 9 --rows 6 --square 25.0
-    python pc\calib\scripts\02_capture_calib.py --exposure 2000 --gain 0
+    python pc\calib\scripts\capture_calib.py                     # 默认值从 jetson/config/rm_config.yaml 读
+    python pc\calib\scripts\capture_calib.py --cols 9 --rows 6 --square 25.0
+    python pc\calib\scripts\capture_calib.py --exposure 2000 --gain 0
 
 操作：
     空格 = 拍照（只有检测到棋盘格才存，废图不落盘）
@@ -273,7 +273,7 @@ def main():
     if len(saved) < args.min_images:
         log("[warn] 建议至少 %d 张（姿态多样的才有用），现在只有 %d 张，可能标不准"
             % (args.min_images, len(saved)))
-    log("下一步：python pc/calib/scripts/03_calib.py")
+    log("下一步：python pc/calib/scripts/calib.py")
     return 0
 
 

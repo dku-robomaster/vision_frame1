@@ -45,7 +45,7 @@ def load_calib(path=RM_CONFIG):
         fx = float(ins["fx"]); fy = float(ins["fy"])
         cx = float(ins["cx"]); cy = float(ins["cy"])
     except (KeyError, TypeError, ValueError):
-        raise SystemExit("[error] %s 的 intrinsics 段里没有 fx/fy/cx/cy，先跑 03_calib.py"
+        raise SystemExit("[error] %s 的 intrinsics 段里没有 fx/fy/cx/cy，先跑 calib.py"
                          % path)
     K = np.array([[fx, 0.0, cx],
                   [0.0, fy, cy],
@@ -103,7 +103,7 @@ def main():
 
     npz_files = sorted(glob.glob(os.path.join(args.dir, "**", "*.npz"), recursive=True))
     if not npz_files:
-        print("[error] %s 下没有 .npz（先跑 pc\\calib\\scripts\\02_capture_calib.py）" % args.dir)
+        print("[error] %s 下没有 .npz（先跑 pc\\calib\\scripts\\capture_calib.py）" % args.dir)
         return 1
 
     obj_all = board_object_points(args.cols, args.rows, args.square, args.square_y)

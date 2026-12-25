@@ -4,7 +4,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `best.pt` | 原始训练权重（22,889,031 字节，SHA-256 `01A36D8E…B0FCD8`）。YOLO26n-pose，4 关键点、14 类，类别含蓝/红方 B/R、1～5、O、S；模型实际不输出 S 类，当前 1v1 小装甲链路不依赖它。`04_infer.py`、`05_corner_check.py`、`06_pnp.py` 和仿真默认读这里。 |
+| `best.pt` | 原始训练权重（22,889,031 字节，SHA-256 `01A36D8E…B0FCD8`）。YOLO26n-pose，4 关键点、14 类，类别含蓝/红方 B/R、1～5、O、S；模型实际不输出 S 类，当前 1v1 小装甲链路不依赖它。`infer.py`、`corner_check.py`、`pnp.py` 和仿真默认读这里。 |
 | `best.onnx` | 由 `export_onnx.py` 从 `best.pt` 导出的中间格式，供 ONNX Runtime 在 PC 上推理/对拍，也是上板编 TensorRT engine 的上游输入。 |
 | `export_onnx.py` | 把 `best.pt` 导出成 `best.onnx`（batch=1、imgsz=640、opset=12），打印张量名与形状，并用同一张图比较 PyTorch 与 ONNX 输出。默认在 `pc\data\XJTLU_2023_Detection_ALL\images` 取 4 张核对。需要 ultralytics、torch、onnx、onnxruntime；当前 `tts0` 缺 ultralytics。 |
 

@@ -150,7 +150,7 @@ MPEG-4 Part 2 的 timebase 分母上限 65535，84 fps 会报
 **自动调亮**：现在由 `rm_config.yaml` 的 `camera.exposure.auto_bright / target_bright / min_fps / max_gain`
 驱动，`open()` 里就完成，详见下面「画面亮度」一节（§6）。要点是**先加曝光、后加增益**，
 曝光上限由帧率下限换算（`1e6/min_fps` us）；到顶了它会明说「亮度只能到 X」，
-而不是假装调好了。`pc\calib\scripts\02_capture_calib.py` 不再有自己的自动调亮，跟着 yml 走。
+而不是假装调好了。`pc\calib\scripts\capture_calib.py` 不再有自己的自动调亮，跟着 yml 走。
 
 ## 3. 用法
 
@@ -175,7 +175,7 @@ python camera_capture.py --photo --photo-prefix armor --exposure 2000
 ```
 
 画面上会显示已拍张数；照片按 `前缀_序号_时间戳.png` 命名存到 `--photo-dir`（默认 `pc\out\photos`）。
-这是标定采图和"随手拍一张装甲板"都用的入口，标定的专用版本见 `..\calib\scripts\02_capture_calib.py`（会自动检测棋盘格，废图不存）。
+这是标定采图和"随手拍一张装甲板"都用的入口，标定的专用版本见 `..\calib\scripts\capture_calib.py`（会自动检测棋盘格，废图不存）。
 
 常用参数：
 
@@ -225,8 +225,8 @@ python camera_capture.py --photo --photo-prefix armor --exposure 2000
 **现在默认自动调亮，不用再手猜。**
 
 `MvsBackend.open()` 取流起来之后会自己扫一遍：量当前亮度 → 按「目标/实测」的比例调 →
-收敛到目标带 `45~70` 才停。所有经 `camera_capture` 打开相机的脚本（含 `pc\vision\04_infer.py`、
-`pc\vision\06_pnp.py`）都自动带上，日志长这样：
+收敛到目标带 `45~70` 才停。所有经 `camera_capture` 打开相机的脚本（含 `pc\vision\infer.py`、
+`pc\vision\pnp.py`）都自动带上，日志长这样：
 
 ```
 [auto] 起始：曝光 3000 us、增益 3.0 dB → 亮度 2.6（目标 45~70，帧率下限 60 fps，曝光上限 16667 us）

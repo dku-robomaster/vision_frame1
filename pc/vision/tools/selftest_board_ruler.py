@@ -1,7 +1,7 @@
-"""selftest_board_ruler.py —— 「棋盘格当尺子量纸样」这个方法的自检。
+r"""selftest_board_ruler.py —— 「棋盘格当尺子量纸样」这个方法的自检。
 
 不需要相机、不需要打印机：把一块 7×7 棋盘格和一张 132×54 mm 纸样**放在同一个
-物理平面上**，按已知位姿投影成合成照片，再走 pc\vision\06_pnp.py 的 measure_pattern_on_board，
+物理平面上**，按已知位姿投影成合成照片，再走 pc\vision\pnp.py 的 measure_pattern_on_board，
 看能不能把纸样的 132 × 54 mm 量回来。
 
 这个方法的意义：它绕开了「光心在哪量不到」的问题——尺子就是同一张图里的棋盘格。
@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(ROOT, "pc", "camera"))
 import camera_capture as cc  # noqa: E402
 import importlib.util
 
-spec = importlib.util.spec_from_file_location("pnp", os.path.join(ROOT, "pc", "vision", "06_pnp.py"))
+spec = importlib.util.spec_from_file_location("pnp", os.path.join(ROOT, "pc", "vision", "pnp.py"))
 pnp = importlib.util.module_from_spec(spec)
 sys.modules["pnp"] = pnp
 spec.loader.exec_module(pnp)

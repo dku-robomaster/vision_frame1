@@ -1,17 +1,17 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""03_calib.py —— 相机标定计算
+"""calib.py —— 相机标定计算
 
 用法：
 
     conda activate tts0
-    python pc/calib/scripts/03_calib.py                 # 默认读 pc/calib/captures 下所有批次，针孔模型
-    python pc/calib/scripts/03_calib.py --model fisheye # 鱼眼镜头（短焦、广角）
-    python pc/calib/scripts/03_calib.py --cols 9 --rows 6 --square 25.0
-    python pc/calib/scripts/03_calib.py --images pc/calib/captures/session_<时间> --out-yaml jetson/config/rm_config.yaml
+    python pc/calib/scripts/calib.py                 # 默认读 pc/calib/captures 下所有批次，针孔模型
+    python pc/calib/scripts/calib.py --model fisheye # 鱼眼镜头（短焦、广角）
+    python pc/calib/scripts/calib.py --cols 9 --rows 6 --square 25.0
+    python pc/calib/scripts/calib.py --images pc/calib/captures/session_<时间> --out-yaml jetson/config/rm_config.yaml
 
 做法：
-    1. 读采集好的棋盘格图，找角点（优先用 02 存下来的 npz，找不到再重新检测）
+    1. 读采集好的棋盘格图，找角点（优先用 capture_calib.py 存下来的 npz，找不到再重新检测）
     2. 标定（针孔 / 鱼眼两种模型）
     3. 统计每张图的重投影误差，输出总 RMS
     4. 画一张重投影对比图，肉眼确认
@@ -252,7 +252,7 @@ def main():
     img_dir = os.path.abspath(args.images)
     if not os.path.isdir(img_dir):
         log("[error] 找不到目录：%s" % img_dir)
-        log("       先跑 python pc/calib/scripts/02_capture_calib.py 采图")
+        log("       先跑 python pc/calib/scripts/capture_calib.py 采图")
         return 1
 
     log("===== 读取数据集 =====")

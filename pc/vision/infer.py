@@ -1,15 +1,15 @@
-"""04_infer.py —— YOLO26-pose-4kpt 推理：框 + 4 灯条角点 + 类别 + 置信度。
+r"""infer.py —— YOLO26-pose-4kpt 推理：框 + 4 灯条角点 + 类别 + 置信度。
 
 模型：YOLO26n-pose，nc=14（蓝/红 × 编号 1-5 + O + S），kpt_shape=[4,3]。
 关键点顺序：**左上 → 左下 → 右下 → 右上**（与 types.py 冻结的顺序一致）。
 
 用法：
-    python pc\vision\04_infer.py --image 某张图.jpg                 # 单图
-    python pc\vision\04_infer.py --images E:\\某目录                  # 整个目录
-    python pc\vision\04_infer.py --images ... --limit 50 --vis        # 抽 50 张并画图
-    python pc\vision\04_infer.py --video pc\\out\\xxx.avi                 # 视频逐帧
-    python pc\vision\04_infer.py --camera                            # 直接读我们的相机
-    python pc\vision\04_infer.py --images ... --out-json dets.json   # 结果落盘
+    python pc\vision\infer.py --image 某张图.jpg                 # 单图
+    python pc\vision\infer.py --images E:\\某目录                  # 整个目录
+    python pc\vision\infer.py --images ... --limit 50 --vis        # 抽 50 张并画图
+    python pc\vision\infer.py --video pc\\out\\xxx.avi                 # 视频逐帧
+    python pc\vision\infer.py --camera                            # 直接读我们的相机
+    python pc\vision\infer.py --images ... --out-json dets.json   # 结果落盘
 """
 
 import argparse

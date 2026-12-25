@@ -1,6 +1,6 @@
-"""selftest_pattern_mode.py —— 纸样识别模式的自检（不需要相机、不需要打印机）。
+r"""selftest_pattern_mode.py —— 纸样识别模式的自检（不需要相机、不需要打印机）。
 
-做法：把 132×54 mm 纸样按**已知距离**投影成一张合成「照片」，再走 pc\vision\06_pnp.py 的
+做法：把 132×54 mm 纸样按**已知距离**投影成一张合成「照片」，再走 pc\vision\pnp.py 的
 纸样识别 + PnP，看解出的距离是否等于设定距离。这样在没有实物纸样的时候也能验证代码。
 
 用法： python pc/vision/tools/selftest_pattern_mode.py
@@ -13,7 +13,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "pc", "camera"))
 import camera_capture as cc
 import importlib.util
-spec = importlib.util.spec_from_file_location("pnp", os.path.join(ROOT, "pc", "vision", "06_pnp.py"))
+spec = importlib.util.spec_from_file_location("pnp", os.path.join(ROOT, "pc", "vision", "pnp.py"))
 pnp = importlib.util.module_from_spec(spec); sys.modules["pnp"] = pnp
 spec.loader.exec_module(pnp)
 

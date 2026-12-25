@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""自检：按针孔相机模型物理一致地合成棋盘格图，验证 03_calib.py 的精度。
+"""自检：按针孔相机模型物理一致地合成棋盘格图，验证 calib.py 的精度。
 
 原理：给定真实内参 K 和随机位姿 (R,t)，棋盘格平面到像面的映射就是一个单应矩阵
       p_img ~ K [r1 r2 t] p_board
@@ -10,7 +10,7 @@
   1) 正方格（dx = dy）          —— 普通情况
   2) 非正方格（dx != dy）        —— 打印被拉伸时的情况，验证 --square-y 通路
 
-用途：没有相机、或者改完 03_calib.py 之后想确认标定链路还是好的，就跑这个。
+用途：没有相机、或者改完 calib.py 之后想确认标定链路还是好的，就跑这个。
 输出目录：pc/calib/_selftest（跑完自动清理）。
 
 用法：
@@ -107,7 +107,7 @@ def synth_case(out_dir, dx, dy, seed=11, n=40):
         retval, c = cv2.findChessboardCornersSB(gray, (COLS, ROWS), flags)
         if retval:
             n_ok += 1
-            # 同时写出 npz，走 02_capture_calib.py 的存图格式
+            # 同时写出 npz，走 capture_calib.py 的存图格式
             np.savez(os.path.splitext(p)[0] + ".npz", corners=np.asarray(c, np.float32),
                      image_size=np.array([W, H], np.int32))
         else:
@@ -116,8 +116,8 @@ def synth_case(out_dir, dx, dy, seed=11, n=40):
 
 
 def run_calib(out_dir, dx, dy):
-    """调真正的 03_calib.py，返回 (退出码, 输出文本)。"""
-    cmd = [sys.executable, os.path.join(ROOT, "pc", "calib", "scripts", "03_calib.py"),
+    """调真正的 calib.py，返回 (退出码, 输出文本)。"""
+    cmd = [sys.executable, os.path.join(ROOT, "pc", "calib", "scripts", "calib.py"),
            "--images", out_dir,
            "--cols", str(COLS), "--rows", str(ROWS),
            "--square", "%.6f" % dx,
@@ -137,7 +137,7 @@ def case(title, dx, dy):
     print("用例：%s" % title)
     print("  格边 dx=%.4f mm，dy=%.4f mm" % (dx, dy))
     work = os.path.join(ROOT, "pc", "calib", "_selftest")
-    out = os.path.join(work, "images")      # 03_calib 把重投影检测图写在 images 的兄弟目录，统一收在 work 下
+    out = os.path.join(work, "images")      # calib 把重投影检测图写在 images 的兄弟目录，统一收在 work 下
     n_ok = synth_case(out, dx, dy)
     print("  合成并检出 %d 张" % n_ok)
     if n_ok < 8:
@@ -156,7 +156,7 @@ def case(title, dx, dy):
 
 
 def check_draw_call():
-    """复现 02_capture_calib.py 画角点的那一行调用。
+    """复现 capture_calib.py 画角点的那一行调用。
 
     坑：OpenCV 4.13 的 drawChessboardCorners 第 4 个参数名是 patternWasFound，
     必须位置传参。写成 found=True 会被当成「没传」，直接抛
@@ -166,7 +166,7 @@ def check_draw_call():
     print("用例：drawChessboardCorners 调用形式")
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "cap02", os.path.join(ROOT, "pc", "calib", "scripts", "02_capture_calib.py"))
+        "cap02", os.path.join(ROOT, "pc", "calib", "scripts", "capture_calib.py"))
     cap02 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cap02)
 

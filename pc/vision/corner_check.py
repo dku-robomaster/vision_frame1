@@ -1,4 +1,4 @@
-"""05_corner_check.py —— 角点顺序一致性检查。
+r"""corner_check.py —— 角点顺序一致性检查。
 
 要回答的问题：**模型输出的 4 个关键点，顺序是不是稳定的「左上→左下→右下→右上」？**
 
@@ -11,7 +11,7 @@
      （竖边 = 灯条长度 54/58 mm，横边 = 灯条间距 132/230 mm）
 
 用法：
-    python pc\vision\05_corner_check.py --images E:\\...\\images --limit 200 --sheet
+    python pc\vision\corner_check.py --images E:\\...\\images --limit 200 --sheet
 """
 
 import argparse

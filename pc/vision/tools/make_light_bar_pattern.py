@@ -1,10 +1,10 @@
-"""make_light_bar_pattern.py —— 生成 1:1 的灯条纸样（验物点绝对尺寸用）。
+r"""make_light_bar_pattern.py —— 生成 1:1 的灯条纸样（验物点绝对尺寸用）。
 
 为什么要这张纸：
     物点 132 × 54 mm 是从官方图纸量出来的，还差最后一环——绝对尺寸的实测校验。
     而 PnP 解的是**光心**到目标平面的距离，光心在镜头内部量不到，所以不能用
     「卷尺量镜头到纸面」。这张纸只提供「一个已知尺寸的平面靶标」，配合
-    pc\vision\06_pnp.py 的 --pattern-board（棋盘格当尺子）或 --pattern-pair（差分法）使用。
+    pc\vision\pnp.py 的 --pattern-board（棋盘格当尺子）或 --pattern-pair（差分法）使用。
 
 ★ 打印补偿：
     很多打印机默认「适应页面 / 缩放以适合」，会把整页缩小几个到十几个百分点。
@@ -113,11 +113,11 @@ def main():
     notes = [
         "1) 打印务必选「实际大小 / 100%」，不要勾选适应页面、不要缩放",
         "2) 打印后用直尺量下方校验尺。不是 100.0 mm 也没关系：把实测值 L 记下，",
-        "   跑 pc\vision\06_pnp.py --pattern-board 图.jpg --ruler-measured L 即可剔除打印缩放的干扰",
+        "   跑 pc/vision/pnp.py --pattern-board 图.jpg --ruler-measured L 即可剔除打印缩放的干扰",
         "3) 方法一（推荐）：把这张纸和棋盘格贴在同一块硬板上（同一平面、间隔 10 cm 以上）拍一张，",
-        "   跑 python pc\vision\06_pnp.py --pattern-board 那张图.jpg —— 棋盘格当尺子量出纸样真实尺寸",
+        "   跑 python pc/vision/pnp.py --pattern-board 那张图.jpg —— 棋盘格当尺子量出纸样真实尺寸",
         "4) 方法二：只有纸样也行。沿直线把纸样挪一段，量「移动的位移」（不必量到镜头的距离），",
-        "   两个位置各拍一张：python pc\vision\06_pnp.py --pattern-pair A.jpg B.jpg --delta 0.5",
+        "   两个位置各拍一张：python pc/vision/pnp.py --pattern-pair A.jpg B.jpg --delta 0.5",
         "5) 不要用卷尺量「镜头到纸面」：PnP 要的是光心距离，光心在镜头内部，量不到",
     ]
     if f == 1.0:      # 只有正常版才提示「怎么出补偿版」
