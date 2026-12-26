@@ -1,6 +1,6 @@
 # pc\calib —— 相机标定
 **标定跟着采图指南走**
-目标：算出相机内参 `K` 和畸变 `D`，写回 `jetson\config\rm_config.yaml` 的 `intrinsics` 段，供 PnP 解算装甲板位置。相机是海康 MV-CS016-10UC，分辨率 1440×1080；标定板是 8×8 方格、7×7 内角点。
+目标：算出相机内参 `K` 和畸变 `D`，写回 `jetson\config\rm_config.yaml` 的 `intrinsics` 段，供 PnP 解算装甲板位置。相机是海康 MV-CS016-10UC，分辨率 1440×1080，配套镜头为海康 MVL-HF0824M-10MP（8 mm 定焦、C-Mount）；标定板是 8×8 方格、7×7 内角点。现有标定数据是换镜头前拍的，装上新镜头后必须重新标定。
 
 ## 目录
 
