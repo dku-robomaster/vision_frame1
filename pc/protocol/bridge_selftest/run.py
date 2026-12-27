@@ -157,8 +157,7 @@ def build_case(proto):
                  ("enemy_hp", 600), ("shoot_count", 1234),
                  ("gun_yaw_deg", 12.5), ("gun_pitch_deg", -3.25), ("ts_ms", 600000),
                  # VER 3 新增：相机自运动补偿 + 摩擦轮转速
-                 ("chassis_vx", 1.5), ("chassis_vy", -0.5), ("chassis_vz", 3.0),
-                 ("chassis_yaw_rate_deg_s", 90.0), ("friction_omega_rad_s", 700.0)):
+                 ("chassis_vx", 1.5), ("chassis_vy", -0.5), ("chassis_vz", 3.0)):
         p.set(k, v)
     exp["TX_HEX"] = encode_frame(e2v.cmd, p).hex().upper()
 

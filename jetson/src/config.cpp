@@ -518,10 +518,8 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"extrinsics.pitch_off_deg", "枪口俯仰偏置 deg", true},
       {"extrinsics.yaw_off_deg", "枪口偏航偏置 deg", true},
       // ---- 弹道 ----
-      {"ballistics.v0", "初速 m/s", true},
+      {"ballistics.v0", "初速 m/s（裁判系统没给弹速时的默认值 22）", true},
       {"ballistics.k1", "阻力系数 1/m", true},
-      {"ballistics.friction_wheel_radius_m", "摩擦轮半径 m", true},
-      {"ballistics.friction_slip_factor", "滑动效率 v0/(ω·r)", true},
       {"ballistics.gravity", "重力 m/s²", true},
       {"ballistics.min_pitch_deg", "俯仰下限 deg", true},
       {"ballistics.max_pitch_deg", "俯仰上限 deg", true},
@@ -574,7 +572,6 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"chassis.vel_x", "兜底：相机平动速度 x（相机系 m/s）", true},
       {"chassis.vel_y", "兜底：相机平动速度 y（相机系 m/s）", true},
       {"chassis.vel_z", "兜底：相机平动速度 z（相机系 m/s）", true},
-      {"chassis.yaw_rate", "兜底：底盘角速度 rad/s", true},
       // ---- 运行模式 ----
       {"runtime.mode", "test/competition/bench", true},
       // ---- 管线 ----

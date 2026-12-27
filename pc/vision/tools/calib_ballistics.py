@@ -184,7 +184,7 @@ def selftest():
     print("  ⚠ 这不是 bug：v0 与 k1 在落点数据里强相关、**不可辨识**。")
     print("    同时放开两个参数，残差都能压到 0，解会沿一条曲线漂走（k1 偏了 %.0f%%）。"
           % (abs(k1_2 - k1_true) / k1_true * 100))
-    print("    → 必须独立测 v0（测速仪 / 固定参考距离），再用 --v0 固定后只解 k1。")
+    print("    → v0 要先定下来（裁判系统弹速或 --v0 指定），固定后再只解 k1。")
 
     ok = abs(med - k1_true) / k1_true < 0.01 and abs(k1_g - k1_true) / k1_true < 0.01
     print("  → %s（判据：v0 已知时 k1 恢复误差 < 1%%）" % ("通过" if ok else "不通过"))
@@ -197,7 +197,7 @@ def main():
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--records", help="CSV：dist_m,pitch_deg,impact_h_m")
     ball = cc.rm_config_section("ballistics")
-    d_v0 = float(ball.get("v0") or 15.0)
+    d_v0 = float(ball.get("v0") or 22.0)
     ap.add_argument("--v0", type=float, default=d_v0,
                     help="已知初速 m/s（默认 %.3f，取自参数总源）" % d_v0)
     ap.add_argument("--solve-v0", action="store_true", help="同时反解 v0")

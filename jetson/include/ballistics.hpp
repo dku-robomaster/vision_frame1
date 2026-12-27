@@ -15,7 +15,7 @@
 namespace rm {
 
 struct BallisticsConfig {
-  double v0 = 15.0;              // 弹丸初速 m/s（17mm 摩擦轮，实测标定）
+  double v0 = 22.0;              // 弹丸初速 m/s；裁判系统没给时用 22
   double k1 = 3.0e-4;            // 二次阻力系数 1/m（理论值量级 1e-4~1e-3，必须实测）
   double gravity = 9.81;
   double min_pitch_deg = -8.0;   // 云台俯仰下限
@@ -23,13 +23,6 @@ struct BallisticsConfig {
   double shoot_delay_ms = 15.0;  // 拨盘/摩擦轮到出膛
   double comm_delay_ms = 20.0;   // 通信 + 电控响应
   double vision_delay_ms = 30.0; // 采集到解算完成（含曝光）
-  // ── 摩擦轮 → 弹速的换算常数 ────────────────────────────────────────
-  // 电控只回传摩擦轮的**实测角速度**，v0 由这边算：
-  //     v0 = ω × friction_wheel_radius_m × friction_slip_factor
-  // 放在视觉这边是因为弹道模型（v0/k1）本来就在这边，
-  // 换弹道/换弹药只改一份配置，不用两个工程各维护一套常数。
-  double friction_wheel_radius_m = 0.022;  // 摩擦轮半径（米），★ 用卡尺量
-  double friction_slip_factor = 0.92;      // 滑动效率：v0 / (ω × r)
 };
 
 struct ShotResult {

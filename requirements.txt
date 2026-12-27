@@ -23,6 +23,7 @@ paramiko>=5.1                   # pc/deploy 下 SSH/SFTP 部署、探测、传�
 
 # 非 pip 第三方组件（需单独安装）：
 # 1. 海康 MVS SDK：相机驱动、GenICam/MVS 运行时、Python 封装 MvCameraControl_class。
+#    本机位置：E:\Hikrobot_MVS_client\MVS（Python 绑定在 Development\Samples\Python\MvImport\MvCameraControl_class.py）
 #    官网下载：https://www.hikrobotics.com/cn/machinevision/service/download/?module=0
 # 2. Blender：pc/simulation/scene.py 在 Blender 内置 Python 中运行，bpy、bpy_extras、mathutils 随 Blender 提供。
 # 3. Jetson 端 C++：编译需要 g++（C++17）、CMake、CUDA Toolkit/cudart、TensorRT（libnvinfer）、OpenCV；使用真实相机还装 Linux aarch64 版 MVS SDK。

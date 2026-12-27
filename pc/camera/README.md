@@ -8,7 +8,7 @@
 | [用户手册/MVS工业相机客户端_用户手册_V5.1.0.pdf](用户手册/MVS工业相机客户端_用户手册_V5.1.0.pdf) | MVS 客户端与 SDK 中文手册 |
 | [用户手册/MVL-HF0824M-10MP_20240118.pdf](用户手册/MVL-HF0824M-10MP_20240118.pdf) | 本镜头规格书 |
 | [用户手册/MVL-KF0814M-12MPE_20221022.pdf](用户手册/MVL-KF0814M-12MPE_20221022.pdf) | 另一型号镜头规格书 |
-MVS SDK 下载：https://www.hikrobotics.com/cn/machinevision/service/download/?module=0
+本机 MVS SDK：`E:\Hikrobot_MVS_client\MVS`，Python 绑定在 `Development\Samples\Python\MvImport\MvCameraControl_class.py`，`camera_capture.py` 会自动查找；装在别处时设环境变量 `MVS_ROOT`。下载：https://www.hikrobotics.com/cn/machinevision/service/download/?module=0
 ## 1. 已验证可用
 | 项 | 结果 |
 | --- | --- |

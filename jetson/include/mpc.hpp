@@ -67,13 +67,6 @@ struct MpcOutput {
   bool saturated = false;  // 是否有量被限幅
 };
 
-// 底盘状态（反陀螺用）：相机装在云台上时不需要，装在底盘上时要把底盘偏航加进参考
-struct ChassisState {
-  double yaw = 0.0;    // 底盘偏航 rad
-  double yaw_rate = 0.0;  // 底盘角速度 rad/s
-  bool valid = false;     // 有没有 IMU/里程计数据
-};
-
 class MpcController {
  public:
   explicit MpcController(const MpcConfig& cfg);
@@ -87,12 +80,10 @@ class MpcController {
   // 外部反馈（有电控位置回传时用；否则内部自积分，属于开环）
   void set_state(double yaw, double pitch, double yaw_rate, double pitch_rate);
 
-  // 走一步：ref 是**相机/车体系**下的瞄准角（rad），rate_ref 是目标的角速度（rad/s）
-  //   相机装在云台上 → 直接就是云台参考
-  //   相机装在底盘上 → 需要把底盘偏航加进来（chassis.valid 时自动处理）
+  // 走一步：ref 是云台要瞄准的绝对角（rad），rate_ref 是目标的角速度（rad/s）
+  //   云台自己负责抵消底盘转动，视觉只给目标方向，不再叠加底盘角速度
   MpcOutput step(double ref_yaw, double ref_pitch, double ref_yaw_rate = 0.0,
-                 double ref_pitch_rate = 0.0, const ChassisState& chassis = {},
-                 double dt_actual = 0.0);   // 0 = 用 cfg.dt
+                 double ref_pitch_rate = 0.0, double dt_actual = 0.0);   // 0 = 用 cfg.dt
 
   const MpcConfig& config() const { return cfg_; }
   void set_config(const MpcConfig& cfg) { cfg_ = cfg; build_gain(); }

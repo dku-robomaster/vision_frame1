@@ -1,7 +1,7 @@
-"""gen_protocol_doc.py —— 从 protocol.yaml 生成 Markdown 字段表
+"""gen_protocol_doc.py —— 从 protocol.yaml 生成独立的 Markdown 字段表
 
-pc/protocol/docs/07-接口文档.md 里的那张表就是它生成的。字段定义改了以后重跑一次，
-文档自动跟上，不会出现"代码改了文档没改"。
+输出的是字段表本身，不改写接口文档。接口文档从 pc/protocol/docs/07-接口文档.md 进入，
+§9 的字段在 pc/protocol/docs/07-03-传输帧格式.md；改完 protocol.yaml 后可导出本表来核对。
 
 用法：
     python pc/protocol/gen_protocol_doc.py                 # 打到 stdout
@@ -16,7 +16,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proto  # noqa: E402
 
-FRAME_ORDER = ["vision_to_ec", "ec_to_vision", "debug_frame"]
+FRAME_ORDER = ["vision_to_ec", "ec_to_vision", "assist_to_ec", "debug_frame", "debug_image"]
 
 
 def frame_block(schema, prot, out):

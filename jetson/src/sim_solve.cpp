@@ -8,7 +8,7 @@
 // 用法（从 stdin 读 JSON，往 stdout 写 JSON）：
 //   rm_sim_solve --config rm_config.yaml
 //   {"target":[0.1,-0.2,3.0], "cur_yaw_deg":0.0, "cur_pitch_deg":0.0,
-//    "v0":25.0, "traj_n":32}
+//    "v0":22.0, "traj_n":32}
 //
 // 输出：
 //   {"ok":true,"sol_yaw_deg":..,"sol_pitch_deg":..,"dist_m":..,"flight_ms":..,

@@ -193,24 +193,13 @@ double MpcController::clampd(double v, double lo, double hi) const {
 }
 
 MpcOutput MpcController::step(double ref_yaw, double ref_pitch, double ref_yaw_rate,
-                              double ref_pitch_rate, const ChassisState& chassis,
-                              double dt_actual) {
+                              double ref_pitch_rate, double dt_actual) {
   MpcOutput out;
   if (!ready_) build_gain();
 
-  // ---- 参考生成（含反陀螺）----
-  // 相机装在云台上：参考就是 PnP 给的角，底盘自旋由云台编码器天然隔离。
-  // 相机装在底盘上：必须加上底盘偏航，否则云台会跟着底盘一起转（这就是"甩陀螺"）。
-  double r_yaw = ref_yaw, r_pitch = ref_pitch;
-  double r_yaw_rate = ref_yaw_rate, r_pitch_rate = ref_pitch_rate;
-  if (chassis.valid) {
-    r_yaw += chassis.yaw;
-    r_yaw_rate += chassis.yaw_rate;
-  }
-
   // 误差 e0 = x − ref0
-  const double e[4] = {x_[0] - r_yaw, x_[1] - r_pitch, x_[2] - r_yaw_rate,
-                       x_[3] - r_pitch_rate};
+  const double e[4] = {x_[0] - ref_yaw, x_[1] - ref_pitch, x_[2] - ref_yaw_rate,
+                       x_[3] - ref_pitch_rate};
 
   // u = K e0（2N 个，取前两组控制量）
   const int Uc = N_ * kNu;

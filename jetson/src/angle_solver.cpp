@@ -29,11 +29,6 @@ bool AngleSolver::load(const cfg::Config& c) {
   cfg_.ball.vision_delay_ms = c.get_double("ballistics.delays_ms.vision", cfg_.ball.vision_delay_ms);
   cfg_.ball.comm_delay_ms = c.get_double("ballistics.delays_ms.comm", cfg_.ball.comm_delay_ms);
   cfg_.ball.shoot_delay_ms = c.get_double("ballistics.delays_ms.shoot", cfg_.ball.shoot_delay_ms);
-  // 摩擦轮 → 弹速的换算常数
-  cfg_.ball.friction_wheel_radius_m =
-      c.get_double("ballistics.friction_wheel_radius_m", cfg_.ball.friction_wheel_radius_m);
-  cfg_.ball.friction_slip_factor =
-      c.get_double("ballistics.friction_slip_factor", cfg_.ball.friction_slip_factor);
   // 外参（extrinsics 段）
   cfg_.x_off = c.get_double("extrinsics.x_off", cfg_.x_off);
   cfg_.y_off = c.get_double("extrinsics.y_off", cfg_.y_off);

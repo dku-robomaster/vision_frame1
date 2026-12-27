@@ -867,23 +867,23 @@ def selftest(protocol_path: Optional[str] = None) -> int:
 
     # ⑥ ec_to_vision 往返
     #     VER 4 起没有 heat / enemy_hp（血量和热量由 C 板直接发给操作手端）
+    #     VER 5 起没有 chassis_yaw_rate_deg_s（视觉不用底盘角速度）
+    #     VER 6 起没有 friction_omega_rad_s（弹速改用裁判系统 0x0207 的初速度）
     e2v = {"v0": 15.0, "dial_ready": 1, "mode": 2,
            "shoot_count": 1234, "gun_yaw_deg": 12.5, "gun_pitch_deg": -3.25,
            "ts_ms": 555555,
            # VER 3 新增：相机自运动补偿 + 摩擦轮转速
-           "chassis_vx": 1.5, "chassis_vy": -0.5, "chassis_vz": 3.0,
-           "chassis_yaw_rate_deg_s": 90.0,
-           "friction_omega_rad_s": 700.0}
+           "chassis_vx": 1.5, "chassis_vy": -0.5, "chassis_vz": 3.0}
     ef = encode_ec_to_vision(e2v, proto)
     eres = decode_ec_to_vision(ef, 0, proto)
     ok6 = eres is not None and abs(eres[0].get("v0", 0) - 15.0) < 1e-6 \
         and eres[0].get("mode") == 2 and eres[0].get("shoot_count") == 1234
     check("ec_to_vision 往返一致", ok6)
 
-    # ⑥c VER 3 的相机自运动补偿 + 摩擦轮转速
+    # ⑥c VER 3 的相机自运动补偿（VER 5/6 分别删了底盘角速度和摩擦轮转速）
     e2v_schema = proto.schema("ec_to_vision")
-    check("ec_to_vision 固定区 40 字节（VER 4 删了 heat/enemy_hp）",
-          e2v_schema.size == 40, "实测 %d" % e2v_schema.size)
+    check("ec_to_vision 固定区 32 字节（VER 6 删了 friction_omega_rad_s）",
+          e2v_schema.size == 32, "实测 %d" % e2v_schema.size)
     if eres is not None:
         got = eres[0]
         check("ec_to_vision 相机平动速度往返一致（相机系 x/y/z）",
@@ -892,17 +892,15 @@ def selftest(protocol_path: Optional[str] = None) -> int:
               and abs(float(got.get("chassis_vz", 0)) - 3.0) < 1e-6,
               "实测 x=%r y=%r z=%r" % (got.get("chassis_vx"), got.get("chassis_vy"),
                                       got.get("chassis_vz")))
-        check("ec_to_vision 底盘角速度往返一致",
-              abs(float(got.get("chassis_yaw_rate_deg_s", 0)) - 90.0) < 1e-4,
-              "实测 %r" % got.get("chassis_yaw_rate_deg_s"))
-        check("ec_to_vision 摩擦轮转速往返一致",
-              abs(float(got.get("friction_omega_rad_s", 0)) - 700.0) < 1e-3,
-              "实测 %r" % got.get("friction_omega_rad_s"))
 
-    # ⑥b VER 4 删掉的两个字段不能再回来：它们归 C 板直接发给操作手端，
-    #     视觉既不用也不转手，留着只会让两端各维护一份还可能对不上。
-    missing_ok = all(e2v_schema.index_of(k) < 0 for k in ("heat", "enemy_hp"))
-    check("ec_to_vision 里没有 heat / enemy_hp（VER 4 已删）", missing_ok)
+    # ⑥b 删掉的字段不能再回来：heat/enemy_hp 归 C 板直接发给操作手端；
+    #     chassis_yaw_rate_deg_s 视觉不用，云台自己反向抵消底盘转动；
+    #     friction_omega_rad_s 不用了，弹速改由裁判系统 0x0207 转发。
+    missing_ok = all(e2v_schema.index_of(k) < 0
+                     for k in ("heat", "enemy_hp", "chassis_yaw_rate_deg_s",
+                               "friction_omega_rad_s"))
+    check("ec_to_vision 里没有 heat / enemy_hp / chassis_yaw_rate_deg_s / friction_omega_rad_s",
+          missing_ok)
 
     # ⑦ 跨批次拼接（半帧 + 后半帧）
     dec = Decoder(proto)

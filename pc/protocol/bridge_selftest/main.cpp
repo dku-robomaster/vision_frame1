@@ -227,11 +227,9 @@ int main(int argc, char **argv)
     manifold.Set_Gun_Yaw(12.5f);
     manifold.Set_Gun_Pitch(-3.25f);
     // VER 3 新增：相机自运动补偿 + 摩擦轮转速
-    manifold.Set_Chassis_Yaw_Rate(90.0f);
     manifold.Set_Chassis_Velocity_X(1.5f);
     manifold.Set_Chassis_Velocity_Y(-0.5f);
     manifold.Set_Chassis_Velocity_Z(3.0f);
-    manifold.Set_Friction_Omega(700.0f);
     g_tick = 600000;
     g_tx_count = 0;
     manifold.TIM_10ms_Send_PeriodElapsedCallback();

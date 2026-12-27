@@ -31,11 +31,78 @@ import numpy as np  # noqa: E402
 import proto  # noqa: E402
 
 
+class VideoRecorder:
+    """把收到的叠加画面按帧时间戳写成视频，时间戳间隔不均匀时补重复帧保持时长。"""
+
+    def __init__(self, path, fps=20.0):
+        self.path = path
+        self.fps = max(1.0, float(fps))
+        self.vw = None
+        self.size = None
+        self.t0 = None
+        self.last_t = None
+        self.last_img = None
+        self.written = 0
+        self.frames_in = 0
+        self.failed = False
+
+    def add(self, img, ts_ms=None):
+        if img is None or self.failed:
+            return
+        h, w = img.shape[:2]
+        now = float(ts_ms) if ts_ms else time.monotonic() * 1000.0
+        if self.vw is None:
+            d = os.path.dirname(self.path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            fourcc = cv2.VideoWriter_fourcc(*("MJPG" if self.path.lower().endswith(".avi") else "mp4v"))
+            vw = cv2.VideoWriter(self.path, fourcc, self.fps, (w, h))
+            if not vw.isOpened():
+                self.failed = True
+                print("[viewer] 录像失败：打不开输出文件或编码器（%s）" % self.path)
+                return
+            self.vw = vw
+            self.size = (w, h)
+            self.t0 = now
+            self.last_t = now
+            self.last_img = img
+            self.vw.write(img)
+            self.written = 1
+            self.frames_in = 1
+            return
+        if (w, h) != self.size:
+            img = cv2.resize(img, self.size, interpolation=cv2.INTER_AREA)
+        t = now
+        if t < self.last_t:
+            t = self.last_t + 1000.0 / self.fps
+        target = int(round((t - self.t0) * self.fps / 1000.0))
+        # 超过 2 秒没有新画面就重新对时，避免卡顿或暂停后补出成百上千张重复帧
+        if target - self.written > int(self.fps * 2):
+            self.t0 = t - self.written * 1000.0 / self.fps
+            target = self.written
+        while self.written < target:
+            self.vw.write(self.last_img)
+            self.written += 1
+        self.vw.write(img)
+        self.written += 1
+        self.last_img = img
+        self.last_t = t
+        self.frames_in += 1
+
+    def close(self):
+        if self.vw is not None:
+            self.vw.release()
+            self.vw = None
+            print("[viewer] 录像已保存：%s（收到 %d 帧画面，写入 %d 帧，%.1f fps）"
+                  % (self.path, self.frames_in, self.written, self.fps))
+
+
 class Viewer:
-    def __init__(self, prot, win="RM vision", scale=1.0):
+    def __init__(self, prot, win="RM vision", scale=1.0, record_path="", record_fps=20.0):
         self.prot = prot
         self.win = win
         self.scale = scale
+        self.recorder = VideoRecorder(record_path, record_fps) if record_path else None
         self.decoder = proto.Decoder(prot)
         self.paused = False
         self.last_img = None
@@ -56,6 +123,7 @@ class Viewer:
             schema = self.prot.frame_by_cmd(cmd)
             name = schema.name if schema else ""
             if name == "debug_image":
+                meta = payload.as_dict()
                 jpeg = bytes(payload.buf[schema.size:])
                 n = int(payload.get("jpeg_len") or 0)
                 if 0 < n <= len(jpeg):
@@ -64,6 +132,8 @@ class Viewer:
                 if img is not None:
                     self.last_img = img
                     self.n_img += 1
+                    if self.recorder is not None:
+                        self.recorder.add(img, meta.get("ts_ms"))
                     need_draw = True
             elif name == "debug_frame":
                 v = payload.as_dict()
@@ -129,6 +199,10 @@ class Viewer:
             self.scale = max(0.25, self.scale / 1.25)
         return True
 
+    def close(self):
+        if self.recorder is not None:
+            self.recorder.close()
+
 
 def run_udp(v, port, bind="0.0.0.0"):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -180,10 +254,21 @@ def main(argv=None):
     ap.add_argument("--baud", type=int, default=460800, help="串口波特率")
     ap.add_argument("--protocol", default=None, help="协议文件，默认 jetson/config/protocol.yaml")
     ap.add_argument("--scale", type=float, default=1.0, help="初始缩放（0.5 = 一半）")
+    ap.add_argument("--record", nargs="?", const="AUTO", default="", metavar="FILE",
+                    help="把收到的叠加画面录成视频；不写文件名时存到 pc\\out\\viewer\\video_时间.mp4")
+    ap.add_argument("--record-fps", type=float, default=20.0,
+                    help="录像文件的帧率，默认 20（按帧时间戳补帧保持真实时长）")
     args = ap.parse_args(argv)
 
     prot = proto.load_protocol(args.protocol)
-    v = Viewer(prot, scale=args.scale)
+    record_path = ""
+    if args.record:
+        record_path = args.record
+        if record_path == "AUTO":
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            record_path = os.path.join(SAVE_DIR, "video_%s.mp4" % time.strftime("%Y%m%d_%H%M%S"))
+        print("[viewer] 录像到 %s" % record_path)
+    v = Viewer(prot, scale=args.scale, record_path=record_path, record_fps=args.record_fps)
     print("[viewer] 协议：%s" % prot.path)
     try:
         if args.udp:
@@ -197,6 +282,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
+        v.close()
         cv2.destroyAllWindows()
         print("[viewer] 图 %d 帧 / 数据 %d 帧" % (v.n_img, v.n_data))
     return 0

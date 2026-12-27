@@ -60,11 +60,9 @@ Payload encode_e2v(const Schema& s, const EcToVision& v) {
   p.set("gun_yaw_deg", v.gun_yaw_deg);
   p.set("gun_pitch_deg", v.gun_pitch_deg);
   p.set("ts_ms", v.ts_ms);
-  p.set("chassis_yaw_rate_deg_s", v.chassis_yaw_rate_deg_s);
   p.set("chassis_vx", v.chassis_vx);
   p.set("chassis_vy", v.chassis_vy);
   p.set("chassis_vz", v.chassis_vz);
-  p.set("friction_omega_rad_s", v.friction_omega_rad_s);
   return p;
 }
 
@@ -78,13 +76,11 @@ bool decode_e2v(const Schema& s, const Payload& p, EcToVision* v) {
   p.get("gun_yaw_deg", &d); v->gun_yaw_deg = static_cast<float>(d);
   p.get("gun_pitch_deg", &d); v->gun_pitch_deg = static_cast<float>(d);
   p.get("ts_ms", &d); v->ts_ms = static_cast<uint32_t>(d);
-  // 相机自运动补偿 + 摩擦轮转速（VER 3 新增）。老版本 C 板发的帧里没有这些字段，
-  // p.get 失败时 d 保持 0 → 等于"相机不动""摩擦轮没转"，是安全的降级。
-  p.get("chassis_yaw_rate_deg_s", &d); v->chassis_yaw_rate_deg_s = static_cast<float>(d);
+  // 相机自运动补偿（VER 3 新增）。老版本 C 板发的帧里没有这些字段，
+  // p.get 失败时 d 保持 0 → 等于"相机不动"，是安全的降级。
   p.get("chassis_vx", &d); v->chassis_vx = static_cast<float>(d);
   p.get("chassis_vy", &d); v->chassis_vy = static_cast<float>(d);
   p.get("chassis_vz", &d); v->chassis_vz = static_cast<float>(d);
-  p.get("friction_omega_rad_s", &d); v->friction_omega_rad_s = static_cast<float>(d);
   (void)s;
   return true;
 }

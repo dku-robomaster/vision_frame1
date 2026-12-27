@@ -241,8 +241,85 @@ def check_f(images, outdir):
     return ok
 
 
+def load_overlay_frames(paths):
+    """从监看字节流里解出所有 debug_image 帧，返回 [(meta, img), ...]。"""
+    import cv2
+
+    prot = proto.load_protocol()
+    dec = proto.Decoder(prot)
+    for p in paths:
+        dec.feed(open(p, "rb").read())
+    out = []
+    while True:
+        got = dec.next_frame()
+        if got is None:
+            break
+        cmd, payload, _ = got
+        sc = prot.frame_by_cmd(cmd)
+        if not sc or sc.name != "debug_image":
+            continue
+        meta = payload.as_dict()
+        n = int(meta.get("jpeg_len") or 0)
+        jpeg = bytes(payload.buf[sc.size:])
+        if 0 < n <= len(jpeg):
+            jpeg = jpeg[:n]
+        im = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if im is not None:
+            out.append((meta, im))
+    return out
+
+
+def make_overlay_video(paths, out_path, fps=0.0):
+    """把 bin 里的 debug_image 帧按时间戳合成视频，成功返回 True。"""
+    frames = load_overlay_frames(paths)
+    if not frames:
+        print("没找到 debug_image 帧")
+        return False
+    import cv2
+
+    print("解出 %d 帧，尺寸 %dx%d" % (len(frames), frames[0][1].shape[1], frames[0][1].shape[0]))
+    ts = np.array([int(m["ts_ms"]) for m, _ in frames], dtype=np.int64)
+    span = (ts[-1] - ts[0]) / 1000.0
+    out_fps = fps if fps > 0 else (len(frames) - 1) / span if span > 0 else 25.0
+    print("时间跨度 %.2f s → %.1f fps" % (span, out_fps))
+    h, w = frames[0][1].shape[:2]
+    fourcc = cv2.VideoWriter_fourcc(*("MJPG" if str(out_path).lower().endswith(".avi") else "mp4v"))
+    vw = cv2.VideoWriter(out_path, fourcc, out_fps, (w, h))
+    if not vw.isOpened():
+        print("打不开 VideoWriter：检查输出目录是否存在、格式是否支持（默认 mp4）")
+        return False
+    for _, im in frames:
+        vw.write(im if im.shape[:2] == (h, w) else cv2.resize(im, (w, h)))
+    vw.release()
+    print("写到 %s（%.1f MB）" % (out_path, os.path.getsize(out_path) / 1e6))
+    return True
+
+
+def run_make_video(args):
+    """--make-video 模式：只把已有 bin 合成视频，不连 Jetson。"""
+    if args.bin:
+        paths = [args.bin]
+    else:
+        if not os.path.isdir(args.dir):
+            print("目录不存在：%s" % args.dir)
+            return 1
+        found = sorted(
+            (os.path.join(args.dir, f) for f in os.listdir(args.dir) if f.endswith(".bin")),
+            key=os.path.getmtime)
+        paths = found[-2:] if len(found) >= 2 else found
+    if not paths:
+        print("没找到 .bin 文件：%s" % args.dir)
+        return 1
+    for p in paths:
+        if not os.path.isfile(p):
+            print("文件不存在：%s" % p)
+            return 1
+        print("读取：%s" % p)
+    return 0 if make_overlay_video(paths, args.out, args.fps) else 1
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="拿视频跑一遍管线，做功能验收")
+    ap = argparse.ArgumentParser(description="拿视频跑一遍管线做功能验收；--make-video 只把已有 bin 合成视频")
     ap.add_argument("--host", default=os.environ.get("RM_JETSON_HOST", "10.203.55.231"))
     ap.add_argument("--video", default="3_5m58-6m10.mp4", help="板子 ~/rm_vision/test/ 下的文件名")
     ap.add_argument("--seconds", type=float, default=12.0)
@@ -250,25 +327,44 @@ def main(argv=None):
     ap.add_argument("--skip-run", action="store_true", help="不跑管线，只分析已有文件")
     ap.add_argument("--image-hz", type=float, default=5.0, help="配置里 image_fps 的值")
     ap.add_argument("--assist-hz", type=float, default=25.0, help="配置里 assist_hz 的值")
+    ap.add_argument("--make-video", action="store_true",
+                    help="不连 Jetson，只把已有 debug 字节流合成视频")
+    ap.add_argument("--dir", default=os.path.join(ROOT, "pc", "out", "functional_test"),
+                    help="--make-video 时从这个目录找 *.bin（取最新两个）")
+    ap.add_argument("--bin", default=None, help="--make-video 时只读指定的 bin 文件")
+    ap.add_argument("--out", default=os.path.join(ROOT, "pc", "out", "overlay.mp4"),
+                    help="--make-video 输出视频路径，默认 pc\\out\\overlay.mp4")
+    ap.add_argument("--fps", type=float, default=0.0,
+                    help="--make-video 输出帧率，0 = 按帧时间戳自动算")
     args = ap.parse_args(argv)
 
-    if not PASSWORD:
-        ap.error("未设置环境变量 RM_JETSON_PASSWORD（Jetson 登录密码）")
-
-    import paramiko
-
-    cli = paramiko.SSHClient()
-    cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    cli.connect(args.host, username=USER, password=PASSWORD, timeout=20)
-    sftp = cli.open_sftp()
-    print("连上 %s" % args.host)
+    if args.make_video:
+        return run_make_video(args)
 
     outdir = os.path.join(ROOT, "pc", "out", "functional_test")
     os.makedirs(outdir, exist_ok=True)
     ec_local = os.path.join(outdir, "ec.bin")
     dbg_local = os.path.join(outdir, "dbg.bin")
+    cli = None
+    sftp = None
 
-    if not args.skip_run:
+    if args.skip_run:
+        for p in (ec_local, dbg_local):
+            if not os.path.isfile(p):
+                print("缺少已有文件：%s（先去掉 --skip-run 跑一次验收）" % p)
+                return 1
+    else:
+        if not PASSWORD:
+            ap.error("未设置环境变量 RM_JETSON_PASSWORD（Jetson 登录密码）")
+        import paramiko
+
+        cli = paramiko.SSHClient()
+        cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        cli.connect(args.host, username=USER, password=PASSWORD, timeout=20)
+        sftp = cli.open_sftp()
+        print("连上 %s" % args.host)
+
+    if not args.skip_run and sftp is not None:
         # 1) 生成"两条链路都写文件"的配置
         mk = os.path.join(HERE, "_ft_mk_cfg.py")
         with open(mk, "w", encoding="utf-8") as f:
@@ -354,8 +450,10 @@ def main(argv=None):
     for name, ok in results:
         print("  %-12s %s" % (name, "✓ 通过" if ok else "✗ 有问题"))
     bad = [n for n, ok in results if not ok]
-    sftp.close()
-    cli.close()
+    if sftp is not None:
+        sftp.close()
+    if cli is not None:
+        cli.close()
     return 0 if not bad else 2
 
 

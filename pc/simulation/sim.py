@@ -431,7 +431,7 @@ def main():
     ap.add_argument("--our-color", default=None, choices=["red", "blue"])
     ap.add_argument("--cmd", default="__ours__",
                     help="外部视觉框架命令；默认用我们自己的 YOLO；传 \"\" 关掉检测")
-    ap.add_argument("--v0", type=float, default=25.0)
+    ap.add_argument("--v0", type=float, default=22.0)
     ap.add_argument("--no-shot", action="store_true")
     ap.add_argument("--no-aim", action="store_true",
                     help="不用框架的 EKF（弹点退化成当前检测位置）")

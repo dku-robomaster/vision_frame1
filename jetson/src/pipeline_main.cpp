@@ -55,8 +55,8 @@ double now_ms() {
 }
 
 std::atomic<bool> g_running{true};
-// 电控实测弹速（收到 ec_to_vision 就实时覆盖配置里的 v0）
-std::atomic<float> g_v0_override{-1.0f};
+// 裁判系统弹速（由 C 板转发；0 = 没有有效值，用配置里的默认 22 m/s）
+std::atomic<float> g_v0_override{0.0f};
 std::atomic<int> g_ec_mode{0};       // C 板回传的档位（0=MANUAL 1=ASSIST 2=AUTO）
 // C 板回传的相机自运动量（相机自运动补偿用）。
 // 视觉只能测目标在**相机系**里的运动，相机自己动的那一份只能靠电控给：
@@ -65,8 +65,6 @@ std::atomic<int> g_ec_mode{0};       // C 板回传的档位（0=MANUAL 1=ASSIST
 std::atomic<float> g_chassis_vx{0.f};   // 相机平动速度（相机系，m/s）
 std::atomic<float> g_chassis_vy{0.f};
 std::atomic<float> g_chassis_vz{0.f};
-std::atomic<float> g_chassis_yaw_rate_deg_s{0.f};  // 底盘自转角速度（度/秒）
-std::atomic<float> g_friction_omega{0.f};          // 摩擦轮实测角速度（rad/s）
 // 收到过有效的电控数据没有
 std::atomic<bool> g_ec_data_valid{false};
 // 辅助瞄准标记的像素坐标（overlay 线程算完写、io 线程读）
@@ -82,7 +80,6 @@ std::atomic<bool> g_marks_valid{false};
 // 注意用**实际帧**的尺寸，不是配置里的 camera.width——离线视频可能不是 1440×1080。
 std::atomic<int> g_frame_w{0};
 std::atomic<int> g_frame_h{0};
-double last_ec_rx_ms = 0.0;
 
 // 简单的延迟直方（只记 ms，取 p50/p95）
 class Latency {
@@ -224,11 +221,6 @@ int main(int argc, char** argv) {
   // io 线程收到电控的帧后更新 g_chassis_*，解算线程在这里读。
   // 电控还没回传时，就用配置里的兜底值（默认 0 = 当作"相机不动"）。
   const bool chassis_cfg_valid = rcfg.get_bool("chassis.valid", false);
-  const double chassis_fallback_rate = rcfg.get_double("chassis.yaw_rate", 0.0);
-  rm::ChassisState chassis;
-  chassis.valid = chassis_cfg_valid;
-  chassis.yaw = 0.0;              // 相机装在云台上，不需要底盘绝对朝向
-  chassis.yaw_rate = chassis_fallback_rate;
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
   auto module = std::make_shared<rm::TrtModule>();
@@ -635,6 +627,7 @@ int main(int argc, char** argv) {
   // ---- 线程 4（P5）：目标状态估计 → TargetCmd ----
   std::thread th_pred([&]() {
     umt::Subscriber<rm::DetsMsg> sub("dets", 1);
+    const float default_v0 = static_cast<float>(solver.config().ball.v0);
     while (g_running) {
       rm::DetsMsg dm;
       try {
@@ -651,19 +644,10 @@ int main(int argc, char** argv) {
         break;
       }
       const double t0 = now_ms();
-      // 弹速：优先级 —— ① 摩擦轮实测转速换算出来的 ② 电控直接给的 ③ 配置里的占位值
-      //   摩擦轮换算：v0 = ω × 半径 × 滑动系数（两个常数都在 ballistics 段）
-      {
-        const double omega = g_friction_omega.load();
-        if (omega > 1.0) {
-          const double r = solver.config().ball.friction_wheel_radius_m;
-          const double eta = solver.config().ball.friction_slip_factor;
-          solver.config().ball.v0 = static_cast<float>(omega * r * eta);
-        } else {
-          const float v0 = g_v0_override.load();
-          if (v0 > 1.0f) solver.config().ball.v0 = v0;
-        }
-      }
+      // 弹速：用 C 板转发的裁判系统 0x0207 初速度；没有有效值（裁判系统离线/还没收到）
+      // 就回到配置里的默认 22 m/s
+      const float v0 = g_v0_override.load();
+      solver.config().ball.v0 = (v0 > 1.0f) ? v0 : default_v0;
       // 相机自运动补偿：把电控回传的相机速度填进解算器（相机系 m/s）
       if (chassis_cfg_valid && g_ec_data_valid.load()) {
         solver.config().cam_vel_x = g_chassis_vx.load();
@@ -758,18 +742,9 @@ int main(int argc, char** argv) {
       const bool has_target = cmd.distance > 0.1f;
       const double ref_yaw = has_target ? cmd.yaw * 0.01745329 : 0.0;
       const double ref_pitch = has_target ? cmd.pitch * 0.01745329 : 0.0;
-      // 底盘自转角速度：优先用 C 板回传的真值，没收到就用配置里的兜底值。
-      // 电控给的是**度/秒**，MPC 内部用弧度。
-      chassis.valid = chassis_cfg_valid && g_ec_data_valid.load();
-      if (chassis.valid) {
-        chassis.yaw_rate = g_chassis_yaw_rate_deg_s.load() * 0.01745329;
-      } else {
-        chassis.yaw_rate = chassis_fallback_rate;
-      }
       const auto out = mpc.step(ref_yaw, ref_pitch,
                                 has_target ? rate_yaw * 0.01745329 : 0.0,
-                                has_target ? rate_pitch * 0.01745329 : 0.0,
-                                chassis, dt);
+                                has_target ? rate_pitch * 0.01745329 : 0.0, dt);
       rm::TargetCmd c2 = cmd;
       c2.yaw = static_cast<float>(out.yaw * 57.29578);
       c2.pitch = static_cast<float>(out.pitch * 57.29578);
@@ -804,17 +779,14 @@ int main(int argc, char** argv) {
         if (ec_ch->recv(&c, &p, 0) && c == e2v->cmd()) {
           rm::tx::EcToVision msg;
           rm::tx::decode_e2v(*e2v, p, &msg);
-          if (msg.v0 > 1.0f) g_v0_override.store(msg.v0);
+          // v0 ≤ 1.0（含 0）视为裁判系统没有可用弹速，清掉旧值并回到默认 22 m/s
+          g_v0_override.store(msg.v0 > 1.0f ? msg.v0 : 0.0f);
           g_ec_mode.store(msg.mode);
           // 相机自运动量：电控给什么就用什么（相机系 m/s）
           g_chassis_vx.store(msg.chassis_vx);
           g_chassis_vy.store(msg.chassis_vy);
           g_chassis_vz.store(msg.chassis_vz);
-          g_chassis_yaw_rate_deg_s.store(msg.chassis_yaw_rate_deg_s);
-          // 摩擦轮实测角速度 → 视觉端换算弹速
-          g_friction_omega.store(msg.friction_omega_rad_s);
           g_ec_data_valid.store(true);
-          last_ec_rx_ms = now_ms();
         }
       }
       // 2) 等云台指令

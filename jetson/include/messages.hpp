@@ -56,11 +56,6 @@ struct EcToVision {
   float chassis_vx = 0.f;
   float chassis_vy = 0.f;
   float chassis_vz = 0.f;
-  // 底盘自转角速度（度/秒）。用途：把 EKF 的相机系目标转速换算成世界系。
-  float chassis_yaw_rate_deg_s = 0.f;
-  // 摩擦轮实测角速度（弧度/秒）。弹速 v0 由视觉端算：
-  //   v0 = ω × 摩擦轮半径 × 滑动系数（两个常数都在 rm_config.yaml 的 ballistics 段）
-  float friction_omega_rad_s = 0.f;
 };
 
 // ---------------------------------------------------------------- 操作手提示 → C 板

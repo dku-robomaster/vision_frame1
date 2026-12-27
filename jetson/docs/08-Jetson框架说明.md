@@ -72,7 +72,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 给操作手的提示可以慢一点、内容也不一样（52 字节，带像素坐标）。混在一帧里会让
 电控被迫解析自己用不上的字段，也让"操作手那侧改布局"牵动云台链路。
 
-`assist_to_ec` 的来龙去脉见 `pc/protocol/docs/07-接口文档.md` §12.2：官方图传发送端自带相机，
+`assist_to_ec` 的来龙去脉见 `pc/protocol/docs/07-04-通道运行时与画面图传.md` §12.2：官方图传发送端自带相机，
 我们的图像送不进去，所以只能把"标记在哪"当数据送过去，由 C 板包成官方的 0x0310 帧。
 
 ### 2.4 UMT 的两个坑（都踩过）
@@ -174,7 +174,7 @@ CRC16 是 CCITT-FALSE（poly 0x1021 / init 0xFFFF / 不反射 / xorout 0x0000）
 
 三帧走 C 板那条链路：`vision_to_ec`(cmd 1) / `ec_to_vision`(cmd 2) / `assist_to_ec`(cmd 3)。
 另外两帧走监看链路（`transport.debug`，和 C 板无关）：`debug_frame`(cmd 16) / `debug_image`(cmd 17)。
-字段表见 `pc/protocol/docs/07-接口文档.md` §9。
+字段表见 `pc/protocol/docs/07-03-传输帧格式.md` §9。
 
 **怎么改**：`protocol.yaml` 文件头有五种操作的逐步说明（加字段 / 删字段 / 改类型 /
 加新帧 / 加变长记录），每种都写了改哪里、跑什么测试、要通知谁。
