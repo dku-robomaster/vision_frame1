@@ -1,28 +1,61 @@
 # 08 · Jetson 视觉框架说明
-
-> 这份文档讲 `jetson/` 下面那套 C++ 到底是怎么组织的：有哪些线程、数据怎么流、
-> 每个文件负责什么、参数和协议从哪来、怎么跑、怎么排错。
-
----
-
-## 0. 一句话概括
-
+踩坑记录和故障排错单列在 [08-Jetson踩坑与排错.md](08-Jetson踩坑与排错.md)。
 Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 「检测 → 预测 → 控制」三级流水线走一遍，最后变成给 C 板的串口帧。
 所有参数从一个 YAML 读，所有帧格式从一个 YAML 读。
 
-```
 相机 ──► 检测 ──► 预测 ──► 控制 ──► 串口帧 ──► C 板
          (YOLO)   (PnP+EKF+弹道) (MPC)
-```
+## src 文件速查
+源码按类别分在 `src/` 的子目录里；内部消息层没有 `.cpp`，是 `include/umt/`（UMT 总线）和 `include/pipeline_msgs.hpp`（线程间消息结构）；对外发送/接收在 `src/comm/`。
+### app/ · 入口与运行
+| 文件 | 干什么 |
+| --- | --- |
+| `pipeline_main.cpp` | `rm_pipeline` 主入口：多线程管线编排、运行模式、发帧/显示/存图 |
+| `main.cpp` | `rm_infer` 入口：取一帧 → TensorRT 推理 → 按阵营过滤 → 打印/画图 |
+### algorithms/ · 算法
+| 子目录 | 文件 | 干什么 |
+| --- | --- | --- |
+| `detection/` | `trt_module.cpp` | 目标检测：TensorRT 10 推理 + YOLO26-pose 解码、NMS |
+| `pnp/` | `aimer.cpp` | PnP 解算、装甲板选择、切板策略 |
+| `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
+| `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
+| `control/` | `mpc.cpp` | MPC 增益求解和每步控制输出（平滑、限幅） |
+| `assist/` | `assist.cpp` | 辅助瞄准标记（红十字、绿环）计算和投影 |
+### capture/ · 采集
+| 文件 | 干什么 |
+| --- | --- |
+| `camera.cpp` | 相机配置读取和 `Camera` 抽象基类 |
+| `mvs_camera.cpp` | 海康 MVS 真实相机接入（需要 MVS SDK，CMake 检测到才编） |
+| `file_camera.cpp` | 离线相机：图片目录或视频循环出帧 |
+### comm/ · 对外发送和接收
+| 文件 | 干什么 |
+| --- | --- |
+| `transport.cpp` | 传输通道：串口 / UDP / 文件、CRC16、拆帧和重同步 |
+| `messages.cpp` | 对外帧编解码和链路配置：云台指令、C 板回传、辅助提示、调试帧 |
+### system/ · 配置与模式
+| 文件 | 干什么 |
+| --- | --- |
+| `config.cpp` | `rm_config.yaml` 的 YAML 子集解析和缺键/多余键诊断 |
+| `runtime.cpp` | 运行模式 `test`、`stream`、`competition`、`bench` 的开关解析和启动横幅 |
+### tools/ · 工具
+| 文件 | 干什么 |
+| --- | --- |
+| `config_check.cpp` | 配置体检：列缺键、多余键、逐键对账 |
+| `sim_aim.cpp` | 给仿真台编 `sim_aim.exe` 的 EKF 命令行（链接 `algorithms/prediction/predictor.cpp`） |
+| `sim_solve.cpp` | 给仿真台编 `sim_solve.exe` 的弹道命令行（链接 `algorithms/ballistics/`） |
+### tests/ · 测试程序
+| 文件 | 干什么 |
+| --- | --- |
+| `armor_filter_test.cpp` | 装甲板尺寸过滤器自测（不需要 OpenCV） |
+| `assist_test.cpp` | 辅助瞄准标记验收 |
+| `ballistics_test.cpp` | 弹道解算和延迟补偿验收 |
+| `mpc_test.cpp` | MPC 平滑性、限幅、滞后和抖动验收 |
+| `predictor_test.cpp` | EKF 合成目标序列收敛验收 |
+| `selector_test.cpp` | PnP + EKF + 选板 + 切换全链路验收 |
+| `transport_test.cpp` | 配置解析 + CRC + 组帧拆帧 + 重同步验收 |
 
----
-
-## 1. 管线总图
-
----
-
-## 2. 八个线程
+## 1. 八个线程
 
 八个线程共享一份推理器和一份相机，用 **UMT 消息总线**互相传消息。
 
@@ -58,9 +91,6 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | `cmd` | `TargetCmd` | 控制 | 通信、叠加、调试 | MPC 之后最终要发的云台指令 |
 | `assist` | `AssistMsg` | 预测 | 叠加、调试 | 红十字/绿环要用的数据 |
 
-**用总线而不是函数调用的理由**：预测线程算完的东西，通信线程要用、叠加线程也要用。
-如果用函数返回，得同时返回给两个人；用总线，谁需要谁订阅。
-
 ### 2.3 为什么要发两条帧给 C 板
 
 | 帧 | cmd | 频率 | 给谁 | 干什么 |
@@ -72,20 +102,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 给操作手的提示可以慢一点、内容也不一样（52 字节，带像素坐标）。混在一帧里会让
 电控被迫解析自己用不上的字段，也让"操作手那侧改布局"牵动云台链路。
 
-`assist_to_ec` 的来龙去脉见 `pc/protocol/docs/07-04-通道运行时与画面图传.md` §12.2：官方图传发送端自带相机，
-我们的图像送不进去，所以只能把"标记在哪"当数据送过去，由 C 板包成官方的 0x0310 帧。
-
-### 2.4 UMT 的两个坑（都踩过）
-
-1. **Publisher 必须在 `main()` 里、起线程之前创建**。
-   Subscriber 在绑定那一刻如果看不到 publisher，`pop_for` 会抛
-   `MessageError_Stopped`（"no publisher on this message"）。
-   第一次写成 `catch(...) { break; }`，结果检测线程在第一帧之前就退出了 ——
-   现象是「采集 127 帧、检测 0 帧」。
-
-2. **`pop_for` 要分开 catch 三种异常**：
-   `MessageError_Timeout`（超时，正常）、`MessageError_Stopped`（还没就绪，sleep 5 ms 重试）、
-   `MessageError_Empty`（空队列）。写成一个 `catch(...) { break; }` 就把线程干掉了。
+### 2.4 UMT 消息总线
+消息总线（话题和收发）见 §2.2；UMT 容易踩的两个坑见 [08-Jetson踩坑与排错.md](08-Jetson踩坑与排错.md)「UMT 消息总线的两个坑」。
 
 ---
 
@@ -192,80 +210,13 @@ CRC16 是 CCITT-FALSE（poly 0x1021 / init 0xFFFF / 不反射 / xorout 0x0000）
 | `stream` | 按配置（**照发**） | **强制开** | **强制开** | **强制关** | **强制关** | 调枪、调弹道时**边打边看画面** |
 | `competition` | **开** | **强制关** | **强制关** | **强制关** | **强制关** | 比赛 |
 | `bench` | **关** | **强制关** | **强制关** | 按配置 | **强制关** | 标定、测帧率、验证相机 |
-
-**stream（监看）模式到底干什么**：
-
-| 项 | stream | 说明 |
-|---|---|---|
-| 相机采集 / 推理 / 预测 / MPC | 开 | 和比赛时完全一样 |
-| 往 C 板发帧 | **照发**（`transport.ec.enabled` 怎么说就怎么做） | 所以在车上开着它，自瞄照常工作 |
-| 往 PC 发数值帧（cmd 16） | 开 | 云台角、距离、飞行时间、绿环/红十字像素、逐框四角点 |
-| 往 PC 发画面（cmd 17） | 开 | 叠加后的整幅图，720 宽 JPEG，默认 10 fps |
-| 存合成画面 | **强制关** | 这个模式的画面是给 PC 看的，不往 SD 卡写 |
-| 开板子上的窗口 | **强制关** | SSH 无头跑，`imshow` 会报错 |
-
-用法就两条命令：
-
-```bash
-# Jetson（PC 的 IP 用 ipconfig 查；不想查就留配置里的广播地址）
-./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --camera --mode stream --pc-ip 192.168.1.23
-```
-
-```powershell
-# PC
-python pc\monitor\viewer.py --udp 5600
-```
-
-⚠ 监看通道走的是 `transport.debug` 段，和 C 板那条链路**完全不相干**：
-独立的 socket、独立的帧，所以它开不开都不影响自瞄。它也**不能挂在串口上**——
-720 宽的 JPEG 一帧约 40 KB，10 fps 就是 400 KB/s，串口 460800 也带不动。
-
-**bench（台架）模式到底干什么**：
-
-| 项 | bench | 说明 |
-|---|---|---|
-| 相机采集 | 开 | 走真实相机（`--camera`）或离线视频（`--source`） |
-| 推理 + 检测 + EKF + 弹道 | 开 | 整条算法链照跑，结果和比赛时完全一样 |
-| 往 C 板发帧 | **关** | 电控板可能还连着，乱发帧会干扰对方；台架阶段也常常还没接电控 |
-| 往 PC 发调试帧 | **关** | 同上 |
-| 存合成画面 | 按配置 | 标定和调参时 `save_dir` 给个路径，就能看到带红十字绿环的图 |
-| 开窗口显示 | **强制关** | 台架模式是给无头环境用的（SSH、后台跑） |
-
-所以 bench = "**自己算，不吭声**"：跑完整条管线但不往外发任何东西，
-适合标定（要存图看）、测帧率（要排除串口和存图的干扰）、验证相机（曝光、亮度）。
-
-⚠ 注意 bench 模式**强制**关窗口显示（不像 test 那样读配置），
-所以要开着窗口看画面就用 test 模式。
-
-`competition` 和 `bench` 的区别就一条：**比赛模式要跟 C 板说话，台架模式不说话**。
-
-几个设计上的取舍：
-
-- **比赛模式是「强制关」不是「读配置」**。配置文件里 `transport.debug.enabled: true`
-  是为了平时开发方便留的，比赛时不该被它带偏 —— 所以比赛模式直接压死。
-- **比赛模式不往硬盘写图**。赛场上 SD 卡被写坏是常事，而且存图没有任何价值。
-- **台架模式不往外发**。标定、测帧率的时候电控板可能还连着，
-  乱发帧会干扰对方，所以连 C 板也不发。
-
-启动时会打一行横幅，不用猜「到底发不发、发不发图」：
-
-```
-[mode] competition（比赛模式：只和 C 板通信）
-        往 C 板发帧：是    往 PC 发调试帧：否    存合成画面：否    开窗口显示：否
-        参数来自 config/rm_config.yaml（模式在 runtime.mode，命令行 --mode 可临时覆盖）
-```
-
-**模式只决定「要不要做」，不决定「怎么做」** —— 帧格式、算法、参数一概不变。
-所以比赛模式不会因为切了模式就少算一步或者换个参数。
-
 ---
 
 ## 7. 怎么跑
 
 ### 7.0 板子地址
 
-板子的 IP 由 DHCP 分配，**会变**。工具都支持用环境变量指定，不用改代码：
+板子的 IP 由 DHCP 分配，**会变**。工具都支持用环境变量指定：
 
 ```powershell
 $env:RM_JETSON_HOST = '10.203.55.231'      # 板子当前地址
@@ -287,24 +238,12 @@ python pc\deploy\jetson_run.py "uname -a"
 
 对应设备节点 **`/dev/ttyTHS1`**（设备树 `serial@3100000` = UARTA；pinmux 里那组引脚叫 `UART1_TX_PR2/UART1_RX_PR3`）。
 `/dev/ttyTHS2`（`serial@3140000` = UARTE）不是排针上那个，别选错。
-
-⚠ 两个方向是**交叉**的：Jetson 的 TX 要接 C 板的 RX，不是 TX 接 TX。
-
 跑之前确认串口权限（`/dev/ttyTHS1` 是 `root:dialout 660`）：
 
 ```bash
 sudo usermod -aG dialout robomaster   # 加完要重新登录才生效
 python3 jetson/tools/uart_probe.py            # 只读不写，直接告诉你哪个口在收帧
 ```
-
-实测结果（50 Hz、53 字节/帧、CRC 全过）：
-```
-[serial] /dev/ttyTHS1 已打开，115200 bps 8N1
-===== 电控链路 =====
-  发 120 帧 / 5965 字节   收 150 帧 / 7950 字节
-  CRC 错 0   重同步 0   发送失败 0
-```
-
 ### 7.1 编译
 
 ```powershell
@@ -340,52 +279,14 @@ cd ~/rm_vision/jetson
                  --camera --mode bench --save-dir /tmp/bench
 ```
 
-### 7.2b 拿一段别人的视频跑（分辨率不一致会怎样）
-
-管线启动后第一帧会检查输入尺寸和标定尺寸是否一致，不一致就**按比例缩放内参**
-并打警告：
-
-`
-[aimer] 输入尺寸和标定尺寸不一致，内参按 0.4444 缩放：fx=1068.1 fy=1055.4 cx=308.1 cy=218.0
-[aimer] ⚠ 输入是 640×480，标定是 1440×1080。几何已按比例对齐，但如果这不是同一颗镜头，
-        绝对距离不可信（只适合功能验证）。
-`
-
-⚠ **这个缩放只解决几何自洽，不解决测得准**：
-
-- 同一颗镜头换分辨率（1440 → 720）→ 缩放是对的，距离准
-- 换成**别的相机**（视角不同）→ 缩放只能让 PnP 不报错，**绝对距离会按焦距比失真**。
-  比如拿一段 640×480 的手机视频当输入，它的真实焦距可能只有 300~600，
-  而缩放后我们按 1068 算，距离会偏大 2~3 倍
-
-所以：**别人的视频只能验功能**（检测、跟踪、切板、弹道、串口整条链跑不跑得通），
-**自己录的视频才能验精度**（同一颗镜头 = 同一套 K）。
-
-自己录一段的命令：
-
-`powershell
-# PC 上（相机接在 PC）录一段，把打印好的灯条纸样放在 1/2/3 m 处来回晃
-python pc\camera\camera_capture.py --seconds 20 --name armortest
-python pc\deploy\jetson_fetch.py put <录好的文件路径> /home/robomaster/rm_vision/test/armortest.mp4
-`
-
-`ash
-cd ~/rm_vision/jetson
-./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --source ~/rm_vision/test/armortest.mp4 --seconds 20
-`
-
-这样解出来的距离就是真的，可以拿卷尺量着对。
+### 7.2b 用别人的视频跑
+分辨率不一致的注意事项和自己录视频的命令见 [08-Jetson踩坑与排错.md](08-Jetson踩坑与排错.md)「分辨率和镜头不一致」。
 
 ### 7.3 在 PC 上看叠加画面（监看模式）
-
-> **2026-11-20 改回来了。** 11-13 曾经把调试链路默认关掉、推荐"数值看 C 板 serial plot、
 > 画面给 Jetson 接显示器"。实践下来这条路对"边打边看"不管用：
 > 官方图传的相机不是这颗工业相机，操作手看到的画面里没有我们的框和红点；
 > 给 Jetson 接显示器只能在桌面旁边站着看，上车之后没法用。
 > 所以 CMD 16/17 接回来了，并且做成了独立的 `stream` 模式。
-
-三件事，按顺序：
 
 1. **Jetson 侧**开监看模式，告诉它 PC 在哪：
    ```bash
@@ -405,7 +306,7 @@ cd ~/rm_vision/jetson
    [dbg] 合成画面 → 255.255.255.255:5600，10.0 fps，最长边缩到 720 宽，JPEG 质量 75（约 400 KB/s）
    ```
 
-**带宽账**：720 宽 + 质量 75 的 JPEG 一帧约 40 KB，10 fps = 400 KB/s，网口随便吃。
+**带宽**：720 宽 + 质量 75 的 JPEG 一帧约 40 KB，10 fps = 400 KB/s
 无线丢包就把 `transport.debug.image_fps` 降到 5；要看清装甲板上的数字把 `image_quality` 提到 85。
 **串口带不动**：460800 bps 只有 46 KB/s，最多 1 fps、还得缩到 480 宽。
 
@@ -452,55 +353,3 @@ cd ~/rm_vision/jetson
 | `rm_assist_test` | 辅助瞄准：两个标记 + 投影回画面 |
 | `rm_transport_test config/rm_config.yaml config/protocol.yaml` | 配置解析 + CRC + 组帧拆帧 + 重同步 |
 | `rm_config_check config/rm_config.yaml` | 配置体检：缺键 / 多余键 / 逐键对账 |
-
----
-
-## 8. 排错
-
-| 症状 | 先看什么 |
-|---|---|
-| 一帧都收不到 | `camera.trigger_mode` 是不是 true（外触发模式下永远等不到帧） |
-| 画面全黑 | 镜头盖有没有开（这个坑踩过：不是参数问题） |
-| 亮度不对 | `camera.exposure.*`：曝光上限受 `min_fps` 约束，增益上限 `max_gain` |
-| 改了配置没反应 | 跑 `rm_config_check`；另外程序要重启才读新配置 |
-| 串口收不到数据 | 两边波特率（现在都是 **115200**）、帧格式（cmd 字、ver、字段偏移）必须一致；用 `protocol_dump.py` 解一下 |
-| 收到帧但数值是乱的 | C 板侧 `Get_Length_Mismatch_Count()` 不为 0 → 两边 protocol.yaml 没同步，跑 `python pc\protocol\gen_c_header.py --check` |
-| CRC 错一片 | 波特率不对，或者线没共地；`rm_transport_test` 能先自检本地帧格式 |
-| 串口一个字节都收不到 | 先跑 **`python3 jetson/tools/uart_probe.py`**（只读不写）：它会把 ttyTHS1/ttyTHS2 都听一遍，直接告诉你是哪个口在收帧 |
-| 帧率上不去 | 检测线程 p50/p95 在启动日志里；推理 8 ms 是主要开销 |
-| 距离系统性偏 | 内参要重标（主点偏 290 px、fx/fy 差 7.9%，见 `pc/calib/docs/采图指南.md`） |
-
-启动日志会打印各线程的帧数和延迟统计（取帧 / 推理 / 检测线程 / 预测线程），
-先看这几行，能立刻分出是相机慢、推理慢、还是算法慢。
-
----
-
-## 9. 文件清单
-
-```
-jetson/
-├── CMakeLists.txt              目标：rm_pipeline / rm_infer / 5 个验收程序 / rm_config_check
-├── build.sh                    板子上编译（--clean 干净重来）
-├── run_camera.sh               带 MVS 环境变量跑（用相机必须经它）
-├── README.md  QUICKSTART.md    快速上手
-├── config/
-│   ├── rm_config.yaml          ★ 参数总源（全项目唯一）
-│   └── protocol.yaml           ★ 帧格式唯一定义（三方共用）
-├── include/
-│   ├── types.h                 Detection / Armor / TargetCmd / TeamColor
-│   ├── pipeline_msgs.hpp       UMT 消息结构
-│   ├── camera.hpp  config.hpp  transport.hpp  messages.hpp  runtime.hpp
-│   ├── aimer.hpp  predictor.hpp  ballistics.hpp  angle_solver.hpp
-│   ├── mpc.hpp  assist.hpp  trt_module.h
-│   └── umt/                    消息总线（三个头文件）
-├── src/
-│   ├── pipeline_main.cpp       ★ 七线程编排
-│   ├── transport.cpp  messages.cpp   传输层
-│   ├── aimer.cpp  predictor.cpp  ballistics.cpp  angle_solver.cpp
-│   ├── mpc.cpp  assist.cpp     算法层
-│   ├── camera.cpp  mvs_camera.cpp  file_camera.cpp   采集层
-│   ├── trt_module.cpp          推理层
-│   ├── config.cpp  runtime.cpp 基础层
-│   └── *_test.cpp              验收程序
-└── build/                      编译产物
-```

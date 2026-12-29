@@ -567,11 +567,11 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"model.nms_iou", "NMS IoU", true},
       {"model.num_classes", "类别数", true},
       // ---- 底盘 / 相机自运动补偿 ----
-      {"chassis.valid", "有没有可信的底盘数据（真值从 C 板回传）", true},
-      {"chassis.self_motion_compensation", "要不要做相机自运动补偿", true},
-      {"chassis.vel_x", "兜底：相机平动速度 x（相机系 m/s）", true},
-      {"chassis.vel_y", "兜底：相机平动速度 y（相机系 m/s）", true},
-      {"chassis.vel_z", "兜底：相机平动速度 z（相机系 m/s）", true},
+      {"camera_motion.valid", "有没有可信的相机运动速度（真值从 C 板回传）", true},
+      {"camera_motion.self_motion_compensation", "要不要做相机自运动补偿", true},
+      {"camera_motion.vel_x", "兜底：相机平动速度 x（相机系 m/s）", true},
+      {"camera_motion.vel_y", "兜底：相机平动速度 y（相机系 m/s）", true},
+      {"camera_motion.vel_z", "兜底：相机平动速度 z（相机系 m/s）", true},
       // ---- 运行模式 ----
       {"runtime.mode", "test/competition/bench", true},
       // ---- 管线 ----

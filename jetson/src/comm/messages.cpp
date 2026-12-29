@@ -60,9 +60,9 @@ Payload encode_e2v(const Schema& s, const EcToVision& v) {
   p.set("gun_yaw_deg", v.gun_yaw_deg);
   p.set("gun_pitch_deg", v.gun_pitch_deg);
   p.set("ts_ms", v.ts_ms);
-  p.set("chassis_vx", v.chassis_vx);
-  p.set("chassis_vy", v.chassis_vy);
-  p.set("chassis_vz", v.chassis_vz);
+  p.set("cam_vx", v.cam_vx);
+  p.set("cam_vy", v.cam_vy);
+  p.set("cam_vz", v.cam_vz);
   return p;
 }
 
@@ -78,9 +78,9 @@ bool decode_e2v(const Schema& s, const Payload& p, EcToVision* v) {
   p.get("ts_ms", &d); v->ts_ms = static_cast<uint32_t>(d);
   // 相机自运动补偿（VER 3 新增）。老版本 C 板发的帧里没有这些字段，
   // p.get 失败时 d 保持 0 → 等于"相机不动"，是安全的降级。
-  p.get("chassis_vx", &d); v->chassis_vx = static_cast<float>(d);
-  p.get("chassis_vy", &d); v->chassis_vy = static_cast<float>(d);
-  p.get("chassis_vz", &d); v->chassis_vz = static_cast<float>(d);
+  p.get("cam_vx", &d); v->cam_vx = static_cast<float>(d);
+  p.get("cam_vy", &d); v->cam_vy = static_cast<float>(d);
+  p.get("cam_vz", &d); v->cam_vz = static_cast<float>(d);
   (void)s;
   return true;
 }

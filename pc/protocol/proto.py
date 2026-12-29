@@ -3,7 +3,7 @@
 """
 proto.py —— PC 端协议库（帧格式**只**由 jetson/config/protocol.yaml 驱动）
 
-和 Jetson 端 jetson/src/transport.cpp + jetson/src/messages.cpp 逐字节一致：
+和 Jetson 端 jetson/src/comm/transport.cpp + jetson/src/comm/messages.cpp 逐字节一致：
   · 帧结构：SOF(0xA5) | CMD(u8) | VER(u8) | LEN(u16 LE) | PAYLOAD(LEN) | CRC16(u16 LE)
   · CRC16 = CCITT-FALSE（poly 0x1021, init 0xFFFF, 不反射, xorout 0x0000）
   · CRC 覆盖 SOF 到 PAYLOAD 末尾（**不含 CRC 自身**）
@@ -96,7 +96,7 @@ INT_RANGES: Dict[str, Tuple[int, int]] = {
 def crc16_ccitt_false(data: bytes) -> int:
     """CRC16/CCITT-FALSE：poly 0x1021, init 0xFFFF, 不反射, xorout 0x0000。
 
-    和 jetson/src/transport.cpp 里的 rm::tx::crc16() 逐位一致。
+    和 jetson/src/comm/transport.cpp 里的 rm::tx::crc16() 逐位一致。
     标准校验值：crc16_ccitt_false(b"123456789") == 0x29B1
     """
     crc = 0xFFFF
@@ -412,7 +412,7 @@ def _find_next_valid_frame(data: bytes, start: int) -> Optional[int]:
       串口是有序字节流：真帧没收全时，它后面不可能先出现一个**完整**的帧。
       所以判据必须是"后面有没有一个完整且 CRC 正确的帧"。
 
-    （jetson/src/transport.cpp 的 decode_frame 用的是同一套判据，两边保持一致。）
+    （jetson/src/comm/transport.cpp 的 decode_frame 用的是同一套判据，两边保持一致。）
     """
     n = len(data)
     i = start
@@ -872,8 +872,8 @@ def selftest(protocol_path: Optional[str] = None) -> int:
     e2v = {"v0": 15.0, "dial_ready": 1, "mode": 2,
            "shoot_count": 1234, "gun_yaw_deg": 12.5, "gun_pitch_deg": -3.25,
            "ts_ms": 555555,
-           # VER 3 新增：相机自运动补偿 + 摩擦轮转速
-           "chassis_vx": 1.5, "chassis_vy": -0.5, "chassis_vz": 3.0}
+           # VER 3 新增相机自运动补偿；VER 7 字段改名 cam_vx/vy/vz
+           "cam_vx": 1.5, "cam_vy": -0.5, "cam_vz": 3.0}
     ef = encode_ec_to_vision(e2v, proto)
     eres = decode_ec_to_vision(ef, 0, proto)
     ok6 = eres is not None and abs(eres[0].get("v0", 0) - 15.0) < 1e-6 \
@@ -886,20 +886,21 @@ def selftest(protocol_path: Optional[str] = None) -> int:
           e2v_schema.size == 32, "实测 %d" % e2v_schema.size)
     if eres is not None:
         got = eres[0]
-        check("ec_to_vision 相机平动速度往返一致（相机系 x/y/z）",
-              abs(float(got.get("chassis_vx", 0)) - 1.5) < 1e-6
-              and abs(float(got.get("chassis_vy", 0)) + 0.5) < 1e-6
-              and abs(float(got.get("chassis_vz", 0)) - 3.0) < 1e-6,
-              "实测 x=%r y=%r z=%r" % (got.get("chassis_vx"), got.get("chassis_vy"),
-                                      got.get("chassis_vz")))
+        check("ec_to_vision 相机平动速度往返一致（cam_vx/vy/vz）",
+              abs(float(got.get("cam_vx", 0)) - 1.5) < 1e-6
+              and abs(float(got.get("cam_vy", 0)) + 0.5) < 1e-6
+              and abs(float(got.get("cam_vz", 0)) - 3.0) < 1e-6,
+              "实测 x=%r y=%r z=%r" % (got.get("cam_vx"), got.get("cam_vy"),
+                                      got.get("cam_vz")))
 
     # ⑥b 删掉的字段不能再回来：heat/enemy_hp 归 C 板直接发给操作手端；
     #     chassis_yaw_rate_deg_s 视觉不用，云台自己反向抵消底盘转动；
     #     friction_omega_rad_s 不用了，弹速改由裁判系统 0x0207 转发。
     missing_ok = all(e2v_schema.index_of(k) < 0
                      for k in ("heat", "enemy_hp", "chassis_yaw_rate_deg_s",
-                               "friction_omega_rad_s"))
-    check("ec_to_vision 里没有 heat / enemy_hp / chassis_yaw_rate_deg_s / friction_omega_rad_s",
+                               "friction_omega_rad_s", "chassis_vx", "chassis_vy",
+                               "chassis_vz"))
+    check("ec_to_vision 里没有已删或改名的旧字段",
           missing_ok)
 
     # ⑦ 跨批次拼接（半帧 + 后半帧）

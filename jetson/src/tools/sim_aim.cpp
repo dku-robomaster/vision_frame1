@@ -6,7 +6,7 @@
 //   方向的落点。于是 "MISS" 那个数字量的是"不提前量会差多少"，而不是
 //   "框架的预测准不准"。要验框架，就得用**框架自己的 EKF**（predictor.cpp）。
 //
-// 用的是 jetson/src/predictor.cpp 里那份 SpinningTargetEkf —— 同一份代码，
+// 用的是 jetson/src/algorithms/prediction/predictor.cpp 里那份 SpinningTargetEkf —— 同一份代码，
 // 同一份参数（rm_config.yaml 的 ekf 段）。不改算法，只是把它包成能跑的 CLI。
 //
 // 用法：stdin 一行一个 JSON，stdout 一行一个 JSON

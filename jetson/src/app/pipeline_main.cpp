@@ -62,9 +62,9 @@ std::atomic<int> g_ec_mode{0};       // C 板回传的档位（0=MANUAL 1=ASSIST
 // 视觉只能测目标在**相机系**里的运动，相机自己动的那一份只能靠电控给：
 //   瞄准方向 ∝ q(t_hit) + v_cam · t_flight
 // 收到 ec_to_vision 就更新；解算线程每次解算时读。
-std::atomic<float> g_chassis_vx{0.f};   // 相机平动速度（相机系，m/s）
-std::atomic<float> g_chassis_vy{0.f};
-std::atomic<float> g_chassis_vz{0.f};
+std::atomic<float> g_cam_vx{0.f};   // 相机/枪口实际平动速度（相机系，m/s）
+std::atomic<float> g_cam_vy{0.f};
+std::atomic<float> g_cam_vz{0.f};
 // 收到过有效的电控数据没有
 std::atomic<bool> g_ec_data_valid{false};
 // 辅助瞄准标记的像素坐标（overlay 线程算完写、io 线程读）
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
   // 相机自己的速度是运行时数据，配置里放的是"用不用它"的开关和兜底值。
   // io 线程收到电控的帧后更新 g_chassis_*，解算线程在这里读。
   // 电控还没回传时，就用配置里的兜底值（默认 0 = 当作"相机不动"）。
-  const bool chassis_cfg_valid = rcfg.get_bool("chassis.valid", false);
+  const bool cam_motion_valid = rcfg.get_bool("camera_motion.valid", false);
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
   auto module = std::make_shared<rm::TrtModule>();
@@ -649,10 +649,10 @@ int main(int argc, char** argv) {
       const float v0 = g_v0_override.load();
       solver.config().ball.v0 = (v0 > 1.0f) ? v0 : default_v0;
       // 相机自运动补偿：把电控回传的相机速度填进解算器（相机系 m/s）
-      if (chassis_cfg_valid && g_ec_data_valid.load()) {
-        solver.config().cam_vel_x = g_chassis_vx.load();
-        solver.config().cam_vel_y = g_chassis_vy.load();
-        solver.config().cam_vel_z = g_chassis_vz.load();
+      if (cam_motion_valid && g_ec_data_valid.load()) {
+        solver.config().cam_vel_x = g_cam_vx.load();
+        solver.config().cam_vel_y = g_cam_vy.load();
+        solver.config().cam_vel_z = g_cam_vz.load();
       }
       auto dec = aimer.step(dm.dets, dm.ts_ms);
 
@@ -783,9 +783,9 @@ int main(int argc, char** argv) {
           g_v0_override.store(msg.v0 > 1.0f ? msg.v0 : 0.0f);
           g_ec_mode.store(msg.mode);
           // 相机自运动量：电控给什么就用什么（相机系 m/s）
-          g_chassis_vx.store(msg.chassis_vx);
-          g_chassis_vy.store(msg.chassis_vy);
-          g_chassis_vz.store(msg.chassis_vz);
+          g_cam_vx.store(msg.cam_vx);
+          g_cam_vy.store(msg.cam_vy);
+          g_cam_vz.store(msg.cam_vz);
           g_ec_data_valid.store(true);
         }
       }

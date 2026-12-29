@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""弹道解算的薄封装 —— 调 jetson/src/sim_solve.cpp 编出来的程序。
+"""弹道解算的薄封装 —— 调 jetson/src/tools/sim_solve.cpp 编出来的程序。
 
 弹道**不是仿真写的**：sim_solve 直接链 ballistics.cpp / angle_solver.cpp，
 和板上跑的是同一份 ODE、同一份延迟模型、同一份外参。
 
 编译（PC 上要 MSYS2）：
     g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -I jetson/include ^
-        jetson/src/sim_solve.cpp jetson/src/ballistics.cpp ^
-        jetson/src/angle_solver.cpp jetson/src/config.cpp -o pc/out/bin/sim_solve.exe
+        jetson/src/tools/sim_solve.cpp jetson/src/algorithms/ballistics/ballistics.cpp ^
+        jetson/src/algorithms/ballistics/angle_solver.cpp jetson/src/system/config.cpp -o pc/out/bin/sim_solve.exe
 """
 import json
 import os
@@ -34,8 +34,8 @@ class Solver:
             raise RuntimeError(
                 "找不到 sim_solve。先在 PC 上编：\n"
                 "  g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -I jetson/include "
-                "jetson/src/sim_solve.cpp jetson/src/ballistics.cpp "
-                "jetson/src/angle_solver.cpp jetson/src/config.cpp -o pc/out/bin/sim_solve.exe\n"
+                "jetson/src/tools/sim_solve.cpp jetson/src/algorithms/ballistics/ballistics.cpp "
+                "jetson/src/algorithms/ballistics/angle_solver.cpp jetson/src/system/config.cpp -o pc/out/bin/sim_solve.exe\n"
                 "或者在板上（CMake 目标 rm_sim_solve）")
         self.exe = exe
         self.cwd = ROOT

@@ -8,7 +8,7 @@
 __pycache__/
 *.py[cod]
 *.blend1
-_armor_cache.blend
+/pc/simulation/_armor_cache*.blend
 /pc/protocol/bridge_selftest/build/
 /pc/calib/_selftest*/
 

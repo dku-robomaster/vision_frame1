@@ -806,7 +806,7 @@ def yaml_load(path):
 # 参数总源：jetson/config/rm_config.yaml
 #
 # PC 上的 Python 和 Jetson 上的 C++ 读的是**同一个文件**
-# （C++ 侧是 jetson/src/config.cpp 里那个 YAML 子集解析器）。
+# （C++ 侧是 jetson/src/system/config.cpp 里那个 YAML 子集解析器）。
 # 改参数只改那一个文件，这里只负责读、以及**按行替换**写回去。
 #
 # 为什么写回要「按行替换」而不是 yaml.safe_dump 整份重写：

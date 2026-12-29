@@ -44,12 +44,23 @@ if(NOT MVS_LIB_DIR)
   endforeach()
 endif()
 
-set(COMMON_SOURCES src/trt_module.cpp src/file_camera.cpp src/camera.cpp src/config.cpp src/runtime.cpp)
+set(SRC_DETECTION src/algorithms/detection/trt_module.cpp)
+set(SRC_PNP src/algorithms/pnp/aimer.cpp)
+set(SRC_PREDICTION src/algorithms/prediction/predictor.cpp)
+set(SRC_BALLISTICS src/algorithms/ballistics/ballistics.cpp
+                   src/algorithms/ballistics/angle_solver.cpp)
+set(SRC_CONTROL src/algorithms/control/mpc.cpp)
+set(SRC_ASSIST src/algorithms/assist/assist.cpp)
+set(SRC_CAPTURE src/capture/camera.cpp src/capture/file_camera.cpp)
+set(SRC_COMM src/comm/transport.cpp src/comm/messages.cpp)
+set(SRC_SYSTEM src/system/config.cpp src/system/runtime.cpp)
+set(COMMON_SOURCES ${SRC_DETECTION} ${SRC_CAPTURE} ${SRC_SYSTEM})
+
 set(TARGETS rm_infer rm_pipeline rm_predictor_test rm_selector_test rm_ballistics_test rm_mpc_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
 
 if(MVS_INCLUDE_DIR AND MVS_LIB_DIR)
   message(STATUS "找到 MVS SDK：include=${MVS_INCLUDE_DIR}  lib=${MVS_LIB_DIR} → 打开相机支持")
-  list(APPEND COMMON_SOURCES src/mvs_camera.cpp)
+  list(APPEND COMMON_SOURCES src/capture/mvs_camera.cpp)
   add_compile_definitions(RM_HAS_MVS)
 else()
   message(WARNING "没找到 MVS SDK（include=${MVS_INCLUDE_DIR} lib=${MVS_LIB_DIR}）→ "
@@ -59,28 +70,29 @@ endif()
 # rm_infer    : 单线程最小工具（读图/相机 → 推理 → 打印）
 # rm_pipeline : UMT 多线程管线（sensors / detection / predict / io / overlay）
 # rm_predictor_test : P5 验收——离线合成目标序列下 EKF 收敛性
-add_executable(rm_infer src/main.cpp ${COMMON_SOURCES})
-add_executable(rm_pipeline src/pipeline_main.cpp src/aimer.cpp src/predictor.cpp
-                          src/ballistics.cpp src/angle_solver.cpp src/mpc.cpp src/assist.cpp
-                          src/transport.cpp src/messages.cpp
+add_executable(rm_infer src/app/main.cpp ${COMMON_SOURCES})
+add_executable(rm_pipeline src/app/pipeline_main.cpp
+                          ${SRC_PNP} ${SRC_PREDICTION} ${SRC_BALLISTICS}
+                          ${SRC_CONTROL} ${SRC_ASSIST} ${SRC_COMM}
                           ${COMMON_SOURCES})
-add_executable(rm_predictor_test src/predictor_test.cpp src/predictor.cpp)
-add_executable(rm_selector_test src/selector_test.cpp src/aimer.cpp src/predictor.cpp src/config.cpp)
+add_executable(rm_predictor_test src/tests/predictor_test.cpp ${SRC_PREDICTION})
+add_executable(rm_selector_test src/tests/selector_test.cpp ${SRC_PNP} ${SRC_PREDICTION}
+                               src/system/config.cpp)
 # P6 验收：弹道逆解 + 延迟补偿
-add_executable(rm_ballistics_test src/ballistics_test.cpp src/ballistics.cpp
-                                src/angle_solver.cpp src/config.cpp)
+add_executable(rm_ballistics_test src/tests/ballistics_test.cpp ${SRC_BALLISTICS}
+                                 src/system/config.cpp)
 # P7 验收：MPC 输出平滑性
-add_executable(rm_mpc_test src/mpc_test.cpp src/mpc.cpp src/config.cpp)
+add_executable(rm_mpc_test src/tests/mpc_test.cpp ${SRC_CONTROL} src/system/config.cpp)
 # P8 验收：辅助瞄准标记
-add_executable(rm_assist_test src/assist_test.cpp src/assist.cpp src/ballistics.cpp)
+add_executable(rm_assist_test src/tests/assist_test.cpp ${SRC_ASSIST}
+                             src/algorithms/ballistics/ballistics.cpp)
 # P9 验收：配置解析 + 传输层（CRC、组帧拆帧、重同步）
-add_executable(rm_transport_test src/transport_test.cpp src/transport.cpp src/messages.cpp
-                                src/config.cpp)
+add_executable(rm_transport_test src/tests/transport_test.cpp ${SRC_COMM} src/system/config.cpp)
 # 配置体检：缺键 / 多余键 / 逐键对账（不依赖 OpenCV、TensorRT，板子上也能单跑）
-add_executable(rm_config_check src/config_check.cpp src/config.cpp)
+add_executable(rm_config_check src/tools/config_check.cpp src/system/config.cpp)
 # 尺寸过滤器自测（**不依赖 OpenCV/TensorRT** → PC 上也能编能跑：
-#   g++ -std=c++17 -O2 -I jetson/include jetson/src/armor_filter_test.cpp -o pc/out/bin/armor_filter_test）
-add_executable(rm_armor_filter_test src/armor_filter_test.cpp)
+#   g++ -std=c++17 -O2 -I jetson/include jetson/src/tests/armor_filter_test.cpp -o pc/out/bin/armor_filter_test）
+add_executable(rm_armor_filter_test src/tests/armor_filter_test.cpp)
 
 foreach(tgt ${TARGETS})
   target_include_directories(${tgt} PRIVATE include ${CUDA_HOME}/include ${TRT_INC})

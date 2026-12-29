@@ -72,13 +72,13 @@ def main():
         except IOError:
             sftp.mkdir(path)
 
-    print("[1/4] 上传源码")
+    print("[1/4] 上传 jetson 目录")
     ensure_dir(REMOTE_ROOT)
     ensure_dir("%s/jetson" % REMOTE_ROOT)
     n_files = 0
     for dirpath, _dirs, files in os.walk(LOCAL_SRC):
-        # jetson 下现在还有文档、板端模型和调试工具；它们不参与 CMake 构建，不上传
-        _dirs[:] = [d for d in _dirs if d not in ("docs", "models", "tools", "build", "__pycache__")]
+        # 除了板端编译产物和缓存，整个 jetson/ 都和 PC 保持同一套内容
+        _dirs[:] = [d for d in _dirs if d not in ("build", "__pycache__")]
         rel = os.path.relpath(dirpath, LOCAL_SRC).replace("\\", "/")
         remote_dir = "%s/jetson/%s" % (REMOTE_ROOT, rel) if rel != "." else "%s/jetson" % REMOTE_ROOT
         if rel != ".":

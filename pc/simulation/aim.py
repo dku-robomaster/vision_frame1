@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """框架自己的 EKF（目标状态估计）的桥 —— 和 shot.py 一个套路。
 
-`jetson/src/sim_aim.cpp` 链的是 `jetson/src/predictor.cpp` 里那份
+`jetson/src/tools/sim_aim.cpp` 链的是 `jetson/src/algorithms/prediction/predictor.cpp` 里那份
 SpinningTargetEkf，和板子上跑的是**同一份代码、同一份参数**
 （rm_config.yaml 的 ekf 段 + aimer.lead_ms）。
 
@@ -43,7 +43,7 @@ class Ekf:
             raise RuntimeError(
                 "找不到 sim_aim。先在 PC 上编：\n"
                 "  g++ -std=c++17 -O2 -D_USE_MATH_DEFINES -I jetson/include "
-                "jetson/src/sim_aim.cpp jetson/src/predictor.cpp jetson/src/config.cpp "
+                "jetson/src/tools/sim_aim.cpp jetson/src/algorithms/prediction/predictor.cpp jetson/src/system/config.cpp "
                 "-o pc/out/bin/sim_aim.exe")
         self.exe = exe
         self.cwd = ROOT

@@ -17,7 +17,7 @@
     python pc\\vision\\tools\\find_screen_quad.py --image 某张照片.jpg --draw pc\\out\\quad.jpg
 
 输出的四个角按模型约定的顺序：左上 → 左下 → 右下 → 右上
-（和 jetson/src/aimer.cpp 里物点顺序一致，可以直接喂 solvePnP）
+（和 jetson/src/algorithms/pnp/aimer.cpp 里物点顺序一致，可以直接喂 solvePnP）
 """
 import argparse
 import os

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """仿真场景：四个装甲板的步兵车，按我们的工业相机参数渲染。
 
-只用舰长给的那版模型（Text 脚本），不再有别的装甲。
+默认用 Text 脚本建四块装甲板；可以用 --armor-model 换 .blend 或建模脚本。
 两个运动模式：
     spin       小陀螺：整车绕竖直轴转，速度 deg/s
     translate  规则平动：整车左右走，速度 m/s
@@ -15,6 +15,7 @@
     <out>/ground_truth.json      每一帧、每一块装甲的真值（四个角的像素 + 相机系坐标）
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -54,6 +55,9 @@ ap.add_argument("--min-visible-px", type=float, default=4.0,
 ap.add_argument("--t0", type=float, default=0.0, help="起始时间秒（分批渲染时接着上一次）")
 ap.add_argument("--rebuild", action="store_true", help="忽略 .blend 缓存，重新建模")
 ap.add_argument("--save-cache", action="store_true", help="建好后存成 .blend 缓存")
+ap.add_argument("--armor-model", default="",
+                help="替换装甲板模型：.blend（含前/右/后/左装甲板四个对象）或建模脚本；默认内置 Text")
+ap.add_argument("--cache", default="", help="缓存 .blend 路径（通常由 sim.py 传）")
 ap.add_argument("--blur", type=float, default=0.5,
                 help="运动模糊的快门比例，0 = 关；0.5 就是半个帧周期")
 ap.add_argument("--light-hz", type=float, default=0.0,
@@ -87,9 +91,20 @@ CY = 490.470598 * H / REF_H
 os.makedirs(os.path.join(OUT, "frames"), exist_ok=True)
 os.makedirs(os.path.join(OUT, "gt"), exist_ok=True)
 
-# 场景缓存：舰长那版建模脚本跑一次要十几秒（建模+存盘+它自己渲一张）。
-# 把建好的场景存成 .blend，之后直接打开，启动就从 14 秒降到 1 秒左右。
-BLEND_CACHE = os.path.join(HERE, "_armor_cache.blend")
+# 场景缓存：建一次模型要十几秒，把建好的场景存成 .blend，之后直接打开加速启动。
+ARMOR_MODEL = os.path.abspath(a.armor_model) if a.armor_model else ""
+if ARMOR_MODEL and not os.path.isfile(ARMOR_MODEL):
+    raise RuntimeError("找不到装甲板模型：%s" % ARMOR_MODEL)
+if a.cache:
+    BLEND_CACHE = os.path.abspath(a.cache)
+elif ARMOR_MODEL:
+    _st = os.stat(ARMOR_MODEL)
+    _key = "%s|%d|%d" % (ARMOR_MODEL, _st.st_size, _st.st_mtime_ns)
+    _tag = hashlib.md5(_key.encode("utf-8")).hexdigest()[:10]
+    _stem = os.path.splitext(os.path.basename(ARMOR_MODEL))[0]
+    BLEND_CACHE = os.path.join(HERE, "_armor_cache_%s_%s.blend" % (_stem, _tag))
+else:
+    BLEND_CACHE = os.path.join(HERE, "_armor_cache.blend")
 if os.path.exists(BLEND_CACHE) and not a.rebuild:
     bpy.ops.wm.open_mainfile(filepath=BLEND_CACHE)
 os.makedirs(os.path.join(OUT, "gt"), exist_ok=True)
@@ -105,16 +120,26 @@ if CACHED:
         CACHED = False
 
 if not CACHED:
-    # 舰长的建模脚本自己会清场景、存盘、渲染。必须让它先跑完。
-    _ns = {"__name__": "__armor__"}
-    exec(compile(open(os.path.join(HERE, "Text"), encoding="utf-8").read(),
-                 "Text", "exec"), _ns)
+    if ARMOR_MODEL and ARMOR_MODEL.lower().endswith(".blend"):
+        bpy.ops.wm.open_mainfile(filepath=ARMOR_MODEL)
+    else:
+        # 建模脚本（默认 Text，或用户传的脚本）自己会建场景，必须让它先跑完。
+        _script = ARMOR_MODEL or os.path.join(HERE, "Text")
+        _ns = {"__name__": "__armor__"}
+        exec(compile(open(_script, encoding="utf-8").read(), _script, "exec"), _ns)
 
     PLATE_NAMES = ["前装甲板", "右装甲板", "后装甲板", "左装甲板"]
+    _missing = [n for n in PLATE_NAMES if bpy.data.objects.get(n) is None]
+    if _missing:
+        raise RuntimeError("装甲板模型缺少对象：%s（需要前/右/后/左装甲板四个对象）"
+                           % "、".join(_missing))
     plates = [bpy.data.objects.get(n) for n in PLATE_NAMES]
-    plates = [p for p in plates if p is not None]
-    if not plates:
-        raise RuntimeError("没找到四块装甲板")
+    for _p in plates:
+        _has_led = any(_o.type == "MESH" and "发光面" in _o.name
+                       for _o in [_p] + list(_p.children_recursive))
+        if not _has_led:
+            raise RuntimeError("装甲板 %s 下没有名字含“发光面”的网格；"
+                               "真值靠这些网格取灯条四角" % _p.name)
 
     keep = set()
     for p in plates:

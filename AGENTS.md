@@ -26,7 +26,7 @@ RoboMaster 步兵机器人的视觉代码，分为运行位置不同的两半。
 | --- | --- |
 | `jetson\` | 上板编译运行的 C++：相机取帧、模型推理、装甲板选择、EKF、弹道、MPC、通信。真正控制比赛机器人自瞄的是这里。 |
 | `pc\camera\` | 电脑连海康 MV-CS016-10UC 相机（配套镜头 MVL-HF0824M-10MP）：取流、调参、录像、拍照；也是参数读写工具。 |
-| `pc\calib\` | 相机标定：`scripts\` 采样和计算，`captures\` 原始数据，`results\` 报告和重投影图，`tools\` 检查与自检，`docs\` 采图指南，`assets\` 标定板。 |
+| `pc\calib\` | 相机标定：`scripts\` 采样和计算，`captures\` 原始数据，`results\` 报告和重投影图，`tools\` 检查与自检，`docs\` 内参/外参采图指南，`assets\` 标定板。 |
 | `pc\vision\` | 电脑上的推理、角点检查、PnP 解算和验证，不直接上车发指令。 |
 | `pc\models\` | PC 用权重 `best.pt`、`best.onnx` 和导出脚本；Jetson 的 `.engine` 在 `jetson\models\`。 |
 | `pc\simulation\` | Blender 仿真：渲染目标、调自己的检测与 EKF、输出真值。 |

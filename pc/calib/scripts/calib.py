@@ -177,7 +177,7 @@ def check_pose_spread(objs, rvecs, tvecs):
 def write_yaml(path, calib, model, size, rms, n_img):
     """把标定结果写回参数总源的 intrinsics 段。
 
-    按行替换，别的段和注释原样保留 —— C++ 端（jetson/src/config.cpp）读的是
+    按行替换，别的段和注释原样保留 —— C++ 端（jetson/src/system/config.cpp）读的是
     同一个文件，不能把它重排，也丢不起里面的注释。
     产出的写法限定在 C++ 解析器支持的子集：标量 + # 注释。
     """
@@ -298,7 +298,7 @@ def main():
     log("距离散布 pose_distance_spread_mm：%.1f mm（%.2f m）    [参考：≤ %.0f mm]"
         % (dist_spread, dist_spread / 1000.0, POSE_DIST_SPREAD_REF_MM))
 
-    # ---- 合格判据（详见 pc/calib/docs/采图指南.md「结果检查」）----
+    # ---- 合格判据（详见 pc/calib/docs/采图指南--内参.md「结果检查」）----
     fx_v, fy_v = float(K[0][0]), float(K[1][1])
     cx_v, cy_v = float(K[0][2]), float(K[1][2])
     w_half, h_half = size[0] / 2.0, size[1] / 2.0
@@ -319,18 +319,18 @@ def main():
     if abs(cx_v - w_half) > 30 or abs(cy_v - h_half) > 30:
         bad.append("主点偏离画面中心超过 30 px")
         log("  [warn] 主点偏差过大。八成是标定板没铺满画幅（板子一直在画面同一侧）。"
-            "见 pc/calib/docs/采图指南.md「怎么拍？」的位置覆盖")
+            "见 pc/calib/docs/采图指南--内参.md「怎么拍？」的位置覆盖")
     if abs(ratio - 1.0) > 0.02:
         bad.append("fx/fy 差超过 2%")
         log("  [warn] fx/fy 偏差过大。像素是正方形，理论上两者应该相等。"
             "最常见原因是**方格横竖尺寸填错**（square_mm / square_y_mm），"
-            "其次是板子不平。用卡尺量跨 7 格的总长除以 7，见采图指南「开始拍前必做」")
+            "其次是板子不平。用卡尺量跨 7 格的总长除以 7，见采图指南--内参「开始拍前必做」")
     if rms > 1.0:
         bad.append("RMS 超过 1 px")
         log("  [warn] RMS 超过 1 px。建议：板子压平、光照均匀、角点清晰、姿态更多样。")
     if ang_spread < ang_lo:
         bad.append("姿态角散布不足 %.0f°" % ang_lo)
-        log("  [warn] 拍摄姿态偏单一，重拍一些斜着看的图会明显更准（采图指南「怎么拍？」的倾角覆盖）。")
+        log("  [warn] 拍摄姿态偏单一，重拍一些斜着看的图会明显更准（采图指南--内参「怎么拍？」的倾角覆盖）。")
     elif ang_spread > ang_hi:
         bad.append("姿态角散布超过 %.0f°" % ang_hi)
         log("  [warn] 姿态角散布异常偏大。不要当成覆盖广：先怀疑部分图的位姿不可信"

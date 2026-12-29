@@ -36,11 +36,11 @@ bool AngleSolver::load(const cfg::Config& c) {
   cfg_.pitch_off_deg = c.get_double("extrinsics.pitch_off_deg", cfg_.pitch_off_deg);
   cfg_.yaw_off_deg = c.get_double("extrinsics.yaw_off_deg", cfg_.yaw_off_deg);
   cfg_.solve_delay_ms = c.get_double("ballistics.delays_ms.solve", cfg_.solve_delay_ms);
-  // 相机自运动补偿（chassis 段）：开关 + 兜底速度
-  cfg_.self_motion_enable = c.get_bool("chassis.self_motion_compensation", cfg_.self_motion_enable);
-  cfg_.cam_vel_x = c.get_double("chassis.vel_x", cfg_.cam_vel_x);
-  cfg_.cam_vel_y = c.get_double("chassis.vel_y", cfg_.cam_vel_y);
-  cfg_.cam_vel_z = c.get_double("chassis.vel_z", cfg_.cam_vel_z);
+  // 相机自运动补偿（camera_motion 段）：开关 + 兜底速度
+  cfg_.self_motion_enable = c.get_bool("camera_motion.self_motion_compensation", cfg_.self_motion_enable);
+  cfg_.cam_vel_x = c.get_double("camera_motion.vel_x", cfg_.cam_vel_x);
+  cfg_.cam_vel_y = c.get_double("camera_motion.vel_y", cfg_.cam_vel_y);
+  cfg_.cam_vel_z = c.get_double("camera_motion.vel_z", cfg_.cam_vel_z);
   std::printf("[solver] 弹道：v0=%.1f m/s, k1=%.2e /m, 延迟 v=%.0f c=%.0f s=%.0f solve=%.0f ms\n",
               cfg_.ball.v0, cfg_.ball.k1, cfg_.ball.vision_delay_ms, cfg_.ball.comm_delay_ms,
               cfg_.ball.shoot_delay_ms, cfg_.solve_delay_ms);

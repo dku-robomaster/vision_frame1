@@ -6,6 +6,8 @@
 窗口里**每一帧都是检测过的**，没有"只渲染不检测"的阶段。
 默认一直跑，按 ESC / Q 退出。
 
+换装甲板模型：--armor-model <文件.blend 或建模脚本>；换检测算法：--cmd "你的命令"。
+
 分辨率越低越流畅（Blender 在 640×480 能做 6~8 帧/秒，1440×1080 只有 0.5~1 帧/秒）：
 
     python pc\\simulation\\sim.py --fast          # 640×480，看流畅度用
@@ -13,6 +15,7 @@
 """
 import argparse
 import atexit
+import hashlib
 import json
 import math
 import os
@@ -157,6 +160,18 @@ def load_delays_ms(root):
         return 0.0
 
 
+def armor_cache_path(model):
+    """模型对应的缓存文件；换模型或模型文件更新后自动换缓存。"""
+    if not model:
+        return os.path.join(HERE, "_armor_cache.blend")
+    p = os.path.abspath(model)
+    st = os.stat(p)
+    key = "%s|%d|%d" % (p, st.st_size, st.st_mtime_ns)
+    tag = hashlib.md5(key.encode("utf-8")).hexdigest()[:10]
+    stem = os.path.splitext(os.path.basename(p))[0]
+    return os.path.join(HERE, "_armor_cache_%s_%s.blend" % (stem, tag))
+
+
 def rd(p):
     prev, stable = -1, 0
     for _ in range(200):
@@ -202,7 +217,7 @@ def order_quad(q):
 
 
 def solve_pnp(q, K, w, h):
-    """和 jetson/src/aimer.cpp 的 solve_armor_pnp 同一口径。
+    """和 jetson/src/algorithms/pnp/aimer.cpp 的 solve_armor_pnp 同一口径。
 
     平面 PnP 有两解（IPPE），其中一解是**背面**（法线背对相机）。
     我们只看得见发光面，所以优先取**正面朝相机**的那一解，
@@ -440,11 +455,18 @@ def main():
     ap.add_argument("--video", default=None)
     ap.add_argument("--blender", default=None)
     ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--armor-model", default="",
+                    help="替换装甲板模型：.blend（含前/右/后/左装甲板四个对象）或建模脚本；默认用内置 Text")
     a = ap.parse_args()
 
     if a.fast:
         a.width, a.height = 640, 480
 
+    if a.armor_model:
+        a.armor_model = os.path.abspath(a.armor_model)
+        if not os.path.isfile(a.armor_model):
+            print("找不到装甲板模型：%s" % a.armor_model)
+            return 1
     out = os.path.abspath(a.out or os.path.join(ROOT, "pc", "out", "run"))
     fdir, gdir = os.path.join(out, "frames"), os.path.join(out, "gt")
     for d in (fdir, gdir):
@@ -518,7 +540,7 @@ def main():
         except Exception as e:
             print("弹道不可用：" + str(e).splitlines()[0])
 
-    cache = os.path.join(HERE, "_armor_cache.blend")
+    cache = armor_cache_path(a.armor_model)
     save_cache = not os.path.exists(cache) or a.rebuild
 
     # 物点尺寸（必须和框架的 PnP 物点一致）+ 尺寸过滤容差 + 系统延迟
@@ -541,7 +563,7 @@ def main():
           % (armor_w * 1000, armor_h * 1000,
              "开" if filt_cfg.get("enabled") else "关", delays_ms))
 
-    # 框架自己的 EKF（jetson/src/predictor.cpp 那份）—— 预测弹点靠它
+    # 框架自己的 EKF（jetson/src/algorithms/prediction/predictor.cpp 那份）—— 预测弹点靠它
     ekf = None
     if not a.no_aim:
         try:
@@ -579,6 +601,9 @@ def main():
                "--t0", str(t0), "--out", out]
         if a.rebuild:
             cmd.append("--rebuild")
+        if a.armor_model:
+            cmd += ["--armor-model", a.armor_model]
+        cmd += ["--cache", cache]
         if save_cache:
             cmd.append("--save-cache")
         log = open(os.path.join(out, "render.log"), "wb")

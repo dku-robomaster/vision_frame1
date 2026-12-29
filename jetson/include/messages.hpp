@@ -53,9 +53,9 @@ struct EcToVision {
   // 用途：瞄准方向 ∝ q(t_hit) + v_cam · t_flight
   //   —— 子弹从发射时刻的枪口出发，目标在命中时刻的位置却相对命中时刻的相机，
   //   差的就是相机在弹丸飞行时间内的位移。视觉算不出这个量，只能电控给。
-  float chassis_vx = 0.f;
-  float chassis_vy = 0.f;
-  float chassis_vz = 0.f;
+  float cam_vx = 0.f;
+  float cam_vy = 0.f;
+  float cam_vz = 0.f;
 };
 
 // ---------------------------------------------------------------- 操作手提示 → C 板

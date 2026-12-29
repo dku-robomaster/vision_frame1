@@ -9,7 +9,7 @@
     python pc\\calib\\tools\\check_calib_coverage.py --dir D:\\某目录       # 看别的目录
     python pc\\calib\\tools\\check_calib_coverage.py --min-tilt 20         # 要求大倾角至少多少度
 
-判据（照 pc\\calib\\docs\\采图指南.md）：
+判据（照 pc\\calib\\docs\\采图指南--内参.md）：
     位置覆盖：九宫格不许有空格
     距离覆盖：远(板子像素宽<120) 至少 5 张、中等至少 15 张
     倾角覆盖：>15° 的至少 10 张、>25° 的至少 5 张、>35° 的至少 3 张
@@ -151,7 +151,7 @@ def main(argv=None):
     if problems:
         for p in problems:
             print("  ⚠ %s" % p)
-        print("\n  建议再补这些（照着 pc/calib/docs/采图指南.md「怎么拍？」）：")
+        print("\n  建议再补这些（照着 pc/calib/docs/采图指南--内参.md「怎么拍？」）：")
         if empty:
             print("    · 九宫格空格对应的位置，各补 2 张")
         if far < 5:

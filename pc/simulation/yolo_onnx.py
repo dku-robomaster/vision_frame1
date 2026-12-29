@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """用 ONNX Runtime 在电脑上跑我们自己的 YOLO（best.onnx）。
 
-**这是真检测**，不是仿真画的框。前处理/后处理和 jetson/src/trt_module.cpp 保持一致：
+**这是真检测**，不是仿真画的框。前处理/后处理和 jetson/src/algorithms/detection/trt_module.cpp 保持一致：
   · letterbox 到 640×640，等比缩放 + 居中填充
   · 输出 [1, 30, 8400]，按锚点取：4 个 bbox + 14 个类别 + 4×3 个关键点
   · 类别感知 NMS
