@@ -70,6 +70,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | ⑦ | `debug` 调试 | 组 `debug_frame` 发给 PC（只发数值不发图） | `transport.cpp`、`messages.cpp` |
 | ⑧ | `image` 图像 | **只在 stream / test 模式**：把叠加后的合成画面编码成 JPEG 发给 PC | `pipeline_main.cpp`、`messages.cpp` |
 
+电控回传的 `v0/cam_vx/cam_vy/cam_vz/mode` 等字段由 `io` 线程接收后，哪些进弹道解算、哪些只进调试帧、哪些只收不用，见 [config/算法参数说明.md](../config/算法参数说明.md)「电控回传参数怎么进入视觉算法」。
+
 ### 2.1 为什么这么分线程
 
 | 线程 | 如果不分开会怎样 |
