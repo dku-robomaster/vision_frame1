@@ -1,8 +1,13 @@
-// types.h —— 与 PC 端 vision_types.py 一一对应的 C++ 结构（接口契约，改一处就要改两处）
+// types.h —— 检测输出 / 算法之间传递的数据契约
 //
 // 坐标约定（全项目统一）：
 //   相机坐标系 x 向右、y 向下、z 向前（OpenCV 约定）；角度单位为度；距离单位为米。
 //   关键点顺序：左上 → 左下 → 右下 → 右上（灯条四角，逆时针）。
+//
+// ⚠ Detection 是“检测器 → 后续所有环节”的契约（detector.hpp 有完整说明）：
+//   检测器只填 pts[4] / class_id / conf / bbox；类别编号约定见下面 kClassNames。
+//   换检测算法（不再用 YOLO）时改检测器实现即可，后面的 PnP/选板/EKF/弹道/
+//   MPC/传输/叠加都不依赖具体检测算法，也不用改这些结构。
 #pragma once
 
 #include <array>
@@ -11,7 +16,10 @@
 
 namespace rm {
 
-// 类别名（14 类，与 YOLO 的 names 顺序一致）
+// 装甲板类别编号约定（0..13；不是 YOLO 专属，任何检测器输出 Detection 都按这张表填）；
+// 现在的参考实现（trt_module）里恰好与 YOLO names 顺序一致。
+//   0..6 = 蓝方：B1..B5 数字板，BO 大装甲，BS 小装甲；
+//   7..13 = 红方：R1..R5 数字板，RO 大装甲，RS 小装甲。
 inline constexpr int kNumClasses = 14;
 inline constexpr const char* kClassNames[kNumClasses] = {
     "B1", "B2", "B3", "B4", "B5", "BO", "BS",

@@ -18,8 +18,9 @@ struct BallisticsConfig {
   double v0 = 22.0;              // 弹丸初速 m/s；裁判系统没给时用 22
   double k1 = 3.0e-4;            // 二次阻力系数 1/m（理论值量级 1e-4~1e-3，必须实测）
   double gravity = 9.81;
-  double min_pitch_deg = -8.0;   // 云台俯仰下限
-  double max_pitch_deg = 20.0;   // 云台俯仰上限
+  // 2026-12-29 对齐电控操作窗口：params.yaml pitch_op_min/max_angle = ∓30deg（相对底盘水平）
+  double min_pitch_deg = -30.0;  // 云台俯仰下限（度）
+  double max_pitch_deg = 30.0;   // 云台俯仰上限（度）
   double shoot_delay_ms = 15.0;  // 拨盘/摩擦轮到出膛
   double comm_delay_ms = 20.0;   // 通信 + 电控响应
   double vision_delay_ms = 30.0; // 采集到解算完成（含曝光）

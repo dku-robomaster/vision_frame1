@@ -24,7 +24,7 @@ gen_c_header.py —— 从 jetson/config/protocol.yaml 生成 C 板侧的协议�
 生成到哪里
 ──────────
 默认：
-    E:\\robomaster\\C\\chasis_test\\USER_Files\\2_Device\\Manifold\\dvc_manifold_proto.h
+    E:\\robomaster\\C\\Infantry_v2\\USER_Files\\2_Device\\Manifold\\dvc_manifold_proto.h
 
 用法
 ────
@@ -116,7 +116,7 @@ def repo_root() -> Path:
 
 def default_out_path() -> Path:
     """C 板工程里 Manifold 设备目录下的头文件。"""
-    return (repo_root().parent / "C" / "chasis_test" / "USER_Files" /
+    return (repo_root().parent / "C" / "Infantry_v2" / "USER_Files" /
             "2_Device" / "Manifold" / "dvc_manifold_proto.h")
 
 
@@ -210,7 +210,7 @@ _Static_assert(sizeof(float) == 4, "float 必须是 32 位 IEEE754（协议里 f
 
 /* LEN 超过这个值一律当垃圾处理。
  * 取值有两条约束：
- *   ① 要比实际会用到的帧都大（现在最大是 assist_to_ec 的 53 字节，留足余量）
+ *   ① 要比实际会用到的帧都大（现在最大是 assist_to_ec 的 54 字节，留足余量）
  *   ② **必须 ≤ 接收缓冲长度 − 7**（帧头 5 + CRC 2），
  *      否则那种长度的"帧"永远拼不齐，会一直占着接收缓冲的头，
  *      把后面真正的帧挡在外面。dvc_manifold.h 里有静态断言盯着这一条。

@@ -49,6 +49,42 @@ typedef struct
     HAL_UART_StateTypeDef RxState;
 } UART_HandleTypeDef;
 
+/* ---- CAN（dvc_manifold.cpp 只用 Instance->TSR 和 Header 的 StdId/IDE/RTR/DLC）---- */
+typedef struct
+{
+    volatile uint32_t TSR;
+} CAN_TypeDef;
+
+typedef struct
+{
+    uint32_t StdId;
+    uint32_t ExtId;
+    uint32_t IDE;
+    uint32_t RTR;
+    uint32_t DLC;
+    uint32_t FilterMatchIndex;
+} CAN_RxHeaderTypeDef;
+
+typedef struct
+{
+    uint32_t StdId;
+    uint32_t ExtId;
+    uint32_t IDE;
+    uint32_t RTR;
+    uint32_t DLC;
+} CAN_TxHeaderTypeDef;
+
+typedef struct
+{
+    CAN_TypeDef *Instance;
+} CAN_HandleTypeDef;
+
+#ifndef CAN_TSR_TME0
+#define CAN_TSR_TME0 (1UL << 26)
+#define CAN_TSR_TME1 (1UL << 27)
+#define CAN_TSR_TME2 (1UL << 28)
+#endif
+
 typedef enum
 {
     HAL_OK = 0,

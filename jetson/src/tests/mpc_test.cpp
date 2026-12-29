@@ -175,12 +175,14 @@ int main(int argc, char** argv) {
   }
 
   // ---------- ④ 限幅 ----------
-  std::printf("== ④ 目标超出机械限位（120°）==\n");
+  // 2026-12-29：默认 yaw 边界改为 ±π（电控 yaw 无绝对限位，覆盖 atan2 值域），
+  // 目标取 270° 才能验证输出被钳在 yaw_max；原 120° 已落在 ±180° 内。
+  std::printf("== ④ 目标超出偏航指令边界（270°）==\n");
   {
     rm::MpcController c(cfg);
     double min_y = 1e9, max_y = -1e9;
     for (int i = 0; i < 300; ++i) {
-      const rm::MpcOutput o = c.step(120.0 / kDeg, 0.0);
+      const rm::MpcOutput o = c.step(270.0 / kDeg, 0.0);
       min_y = std::min(min_y, o.yaw);
       max_y = std::max(max_y, o.yaw);
     }

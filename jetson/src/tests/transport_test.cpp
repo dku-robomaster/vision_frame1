@@ -266,6 +266,100 @@ int main(int argc, char** argv) {
           "通道解出的字段正确");
   }
 
+  // ⑨ CAN 分片层（与 C 板 dvc_manifold.cpp 同一套规则）
+  {
+    // 配置走 SocketCAN
+    const rm::tx::LinkConfig lc = rm::tx::load_link_config(conf, "ec");
+    check(lc.mode == "can" && lc.device == "can0", "transport.ec 配置为 can / can0");
+    check(lc.output_mode == rm::tx::OutputMode::kPosition, "transport.ec 配置为位置环");
+
+    const auto& s_v2e = schemas["vision_to_ec"];
+    const auto& s_e2v = schemas["ec_to_vision"];
+    const auto& s_ast = schemas["assist_to_ec"];
+    rm::tx::Payload p_v2e(&s_v2e);
+    p_v2e.set("yaw_deg", 12.5);
+    p_v2e.set("seq", 7);
+    const std::vector<uint8_t> f_v2e = rm::tx::encode_frame(s_v2e.cmd(), p_v2e);
+    rm::tx::Payload p_e2v(&s_e2v);
+    p_e2v.set("v0", 15.5);
+    p_e2v.set("gun_yaw_deg", -3.25);
+    const std::vector<uint8_t> f_e2v = rm::tx::encode_frame(s_e2v.cmd(), p_e2v);
+    rm::tx::Payload p_ast(&s_ast);
+    p_ast.set("seq", 9);
+    p_ast.set("will_hit", 1);
+    const std::vector<uint8_t> f_ast = rm::tx::encode_frame(s_ast.cmd(), p_ast);
+
+    const auto frags_v2e = rm::tx::can_fragment_frame(f_v2e.data(), f_v2e.size());
+    const auto frags_e2v = rm::tx::can_fragment_frame(f_e2v.data(), f_e2v.size());
+    const auto frags_ast = rm::tx::can_fragment_frame(f_ast.data(), f_ast.size());
+    check(f_v2e.size() == 42 && frags_v2e.size() == 6, "vision_to_ec 42 B → 6 片");
+    check(f_e2v.size() == 39 && frags_e2v.size() == 6, "ec_to_vision(VER7) 39 B → 6 片");
+    check(f_ast.size() == 61 && frags_ast.size() == 9, "assist_to_ec(VER3) 61 B → 9 片");
+    check(frags_v2e[0][0] == 0 && frags_v2e[0][1] == 0xA5 && frags_v2e[0][2] == s_v2e.cmd() &&
+              frags_v2e[0][4] == static_cast<uint8_t>(s_v2e.size()),
+          "首片 = idx0 + A5/CMD/VER/LEN");
+    bool frag_ok = true;
+    for (size_t i = 0; i < frags_v2e.size(); ++i) {
+      if (frags_v2e[i][0] != static_cast<uint8_t>(i)) frag_ok = false;
+    }
+    check(frag_ok, "分片序号从 0 连续递增");
+    check(frags_e2v.back()[5] == 0 && frags_e2v.back()[6] == 0 && frags_e2v.back()[7] == 0,
+          "ec_to_vision 最后一帧补 0（有效 4 字节）");
+    check(frags_ast.back()[0] == 8 &&
+              frags_ast.back()[3] == 1 && frags_ast.back()[6] == 0 && frags_ast.back()[7] == 0,
+          "assist_to_ec 最后一帧 idx=8、will_hit=1、补 2 字节 0");
+
+    // 完整重组：逐字节还原
+    rm::tx::CanReassembler r;
+    int completed = 0;
+    for (const auto& f : frags_v2e) completed += r.push(f.data()) ? 1 : 0;
+    check(completed == 1 && r.has_frame() && r.take_frame() == f_v2e,
+          "vision_to_ec 分片重组逐字节一致");
+    rm::tx::CanReassembler r2;
+    int completed2 = 0;
+    for (const auto& f : frags_ast) completed2 += r2.push(f.data()) ? 1 : 0;
+    check(completed2 == 1 && r2.has_frame() && r2.take_frame() == f_ast,
+          "assist_to_ec 分片重组逐字节一致");
+    rm::tx::CanReassembler r3;
+    int completed3 = 0;
+    for (const auto& f : frags_e2v) completed3 += r3.push(f.data()) ? 1 : 0;
+    check(completed3 == 1 && r3.has_frame() && r3.take_frame() == f_e2v,
+          "ec_to_vision 分片重组逐字节一致");
+
+    // 丢中间片：整帧丢弃，不产出半帧；下一个 idx==0 自动恢复
+    rm::tx::CanReassembler rl;
+    rl.push(frags_v2e[0].data());
+    rl.push(frags_v2e[1].data());
+    rl.push(frags_v2e[3].data());   // 丢了 idx=2
+    check(!rl.has_frame() && rl.dropped_frames() == 1, "丢片 → 丢弃残帧并计数");
+    int completed_after_drop = 0;
+    for (const auto& f : frags_v2e) completed_after_drop += rl.push(f.data()) ? 1 : 0;
+    check(completed_after_drop == 1 && rl.take_frame() == f_v2e, "丢片后下一个 idx=0 恢复整帧");
+
+    // 乱序：idx=2 先到（没有在拼的帧）被忽略，后面 idx=1.. 也进不来，直到下个 idx=0
+    rm::tx::CanReassembler ro;
+    ro.push(frags_v2e[0].data());
+    ro.push(frags_v2e[2].data());
+    check(!ro.has_frame() && ro.dropped_frames() == 1, "乱序 → 丢弃当前残帧");
+    ro.push(frags_v2e[1].data());
+    check(!ro.has_frame(), "残帧丢弃后的续片不产出数据");
+
+    // 假帧头 / 非法 LEN：首片直接丢
+    rm::tx::CanReassembler rb;
+    uint8_t bad[8] = {0, 0x00, 1, 2, 3, 0x2B, 0, 0};   // SOF 不是 0xA5
+    check(!rb.push(bad) && rb.dropped_frames() == 1, "首片 SOF 非法 → 丢弃");
+    uint8_t too_long[8] = {0, 0xA5, 1, 2, 0x2C, 0x01, 0, 0};  // LEN=300 > 256
+    check(!rb.push(too_long) && rb.dropped_frames() == 2, "首片 LEN 超限 → 丢弃");
+
+    // 连续两帧背靠背：两帧都取出，不串帧
+    rm::tx::CanReassembler rm2;
+    for (const auto& f : frags_v2e) rm2.push(f.data());
+    for (const auto& f : frags_ast) rm2.push(f.data());
+    check(rm2.has_frame() && rm2.take_frame() == f_v2e &&
+              rm2.has_frame() && rm2.take_frame() == f_ast && !rm2.has_frame(),
+          "两帧背靠背连续分片不串帧");
+  }
+
   std::printf("\n%d 通过，%d 失败\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

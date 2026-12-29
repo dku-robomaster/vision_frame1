@@ -911,21 +911,22 @@ def selftest(protocol_path: Optional[str] = None) -> int:
     nf = dec.next_frame()
     check("补齐后能解出完整帧", nf is not None and nf[0] == schema.cmd)
 
-    # ⑧ 操作手提示帧（cmd 3）：52 字节固定区
+    # ⑧ 操作手提示帧（cmd 3）：54 字节固定区（VER 3 末尾加 will_hit）
     if "assist_to_ec" in proto.schemas:
         asc = proto.schema("assist_to_ec")
-        check("assist_to_ec 固定区 53 字节（VER 2 末尾加了 px_frame）", asc.size == 53, "实测 %d" % asc.size)
+        check("assist_to_ec 固定区 54 字节（VER 3 末尾加了 will_hit）", asc.size == 54, "实测 %d" % asc.size)
         av = {"seq": 7, "ts_ms": 123456, "valid": 1, "target_id": 3, "dist_m": 4.25,
               "aim_px_x": 640.0, "aim_px_y": 360.0, "drop_px_x": 600.0, "drop_px_y": 720.0,
               "target_px_x": 645.0, "target_px_y": 355.0,
               "img_w": 1440, "img_h": 1080, "flight_ms": 312.5,
-              "yaw_deg": 3.5, "pitch_deg": -1.25}
+              "yaw_deg": 3.5, "pitch_deg": -1.25, "px_frame": 0, "will_hit": 1}
         af = encode_assist_frame(av, proto)
-        check("assist_to_ec 整帧 = 5 + 53 + 2", len(af) == 60, "实测 %d" % len(af))
+        check("assist_to_ec 整帧 = 5 + 54 + 2", len(af) == 61, "实测 %d" % len(af))
         ar = decode_assist_frame(af, protocol=proto)
         check("assist_to_ec 往返一致",
               ar is not None and abs(ar[0]["aim_px_x"] - 640.0) < 1e-6
-              and ar[0]["img_w"] == 1440 and ar[0]["target_id"] == 3)
+              and ar[0]["img_w"] == 1440 and ar[0]["target_id"] == 3
+              and ar[0]["will_hit"] == 1)
 
     # ⑨ 合成画面（cmd 17）：14 字节头 + JPEG
     if "debug_image" in proto.schemas:

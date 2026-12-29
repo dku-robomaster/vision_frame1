@@ -116,6 +116,17 @@ AssistMarks compute_marks(double cur_yaw, double cur_pitch, double sol_yaw,
   return m;
 }
 
+bool will_hit_now(double cur_yaw, double cur_pitch, double sol_yaw, double sol_pitch,
+                  const double tgt_cam[3], const BallisticsConfig& cfg,
+                  double half_w, double half_h) {
+  if (half_w <= 0.0 || half_h <= 0.0) return false;
+  const AssistMarks m = compute_marks(cur_yaw, cur_pitch, sol_yaw, sol_pitch, tgt_cam, cfg);
+  if (!m.has_cross) return false;
+  const double dx = m.cross_p[0] - tgt_cam[0];
+  const double dy = m.cross_p[1] - tgt_cam[1];
+  return std::fabs(dx) <= half_w && std::fabs(dy) <= half_h;
+}
+
 bool project_to_pixel(double fx, double fy, double cx, double cy, const double d[5],
                       const double pc[3], double* px, double* py) {
   double p1[3] = {pc[0], pc[1], pc[2]};

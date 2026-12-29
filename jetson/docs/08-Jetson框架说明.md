@@ -1,27 +1,27 @@
 # 08 · Jetson 视觉框架说明
 踩坑记录和故障排错单列在 [08-Jetson踩坑与排错.md](08-Jetson踩坑与排错.md)。
 Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
-「检测 → 预测 → 控制」三级流水线走一遍，最后变成给 C 板的串口帧。
+「检测 → 预测 → 控制」三级流水线走一遍，最后变成给 C 板的 CAN 分片帧。
 所有参数从一个 YAML 读，所有帧格式从一个 YAML 读。
 
-相机 ──► 检测 ──► 预测 ──► 控制 ──► 串口帧 ──► C 板
-         (YOLO)   (PnP+EKF+弹道) (MPC)
+相机 ──► 检测 ──► 预测 ──► 控制 ──► CAN 分片帧（0x310/0x311）──► C 板
+     (Detector 接口) (PnP+EKF+弹道) (MPC)
 ## src 文件速查
 源码按类别分在 `src/` 的子目录里；内部消息层没有 `.cpp`，是 `include/umt/`（UMT 总线）和 `include/pipeline_msgs.hpp`（线程间消息结构）；对外发送/接收在 `src/comm/`。
 ### app/ · 入口与运行
 | 文件 | 干什么 |
 | --- | --- |
 | `pipeline_main.cpp` | `rm_pipeline` 主入口：多线程管线编排、运行模式、发帧/显示/存图 |
-| `main.cpp` | `rm_infer` 入口：取一帧 → TensorRT 推理 → 按阵营过滤 → 打印/画图 |
+| `main.cpp` | `rm_infer` 入口：取一帧 → 默认检测器（OWL+OpenCV）→ 按阵营过滤 → 打印/画图 |
 ### algorithms/ · 算法
 | 子目录 | 文件 | 干什么 |
 | --- | --- | --- |
-| `detection/` | `trt_module.cpp` | 目标检测：TensorRT 10 推理 + YOLO26-pose 解码、NMS |
+| `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：OWL-ViT TensorRT 提案 + OpenCV 装甲板灯条精修 + 颜色分类（BS/RS）；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
 | `pnp/` | `aimer.cpp` | PnP 解算、装甲板选择、切板策略 |
 | `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
 | `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
 | `control/` | `mpc.cpp` | MPC 增益求解和每步控制输出（平滑、限幅） |
-| `assist/` | `assist.cpp` | 辅助瞄准标记（红十字、绿环）计算和投影 |
+| `assist/` | `assist.cpp` | 辅助瞄准标记（红十字、绿环）计算和投影；`will_hit_now()` 判“当前开火会不会命中” |
 ### capture/ · 采集
 | 文件 | 干什么 |
 | --- | --- |
@@ -31,7 +31,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### comm/ · 对外发送和接收
 | 文件 | 干什么 |
 | --- | --- |
-| `transport.cpp` | 传输通道：串口 / UDP / 文件、CRC16、拆帧和重同步 |
+| `transport.cpp` | 传输通道：SocketCAN 分片（`CanTransport`，0x310/0x311）/ 串口 / UDP / 文件、CRC16、拆帧和重同步 |
 | `messages.cpp` | 对外帧编解码和链路配置：云台指令、C 板回传、辅助提示、调试帧 |
 ### system/ · 配置与模式
 | 文件 | 干什么 |
@@ -53,24 +53,24 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | `mpc_test.cpp` | MPC 平滑性、限幅、滞后和抖动验收 |
 | `predictor_test.cpp` | EKF 合成目标序列收敛验收 |
 | `selector_test.cpp` | PnP + EKF + 选板 + 切换全链路验收 |
-| `transport_test.cpp` | 配置解析 + CRC + 组帧拆帧 + 重同步验收 |
+| `transport_test.cpp` | 配置解析 + CRC + 组帧拆帧 + 重同步 + CAN 分片/重组验收 |
 
 ## 1. 八个线程
 
-八个线程共享一份推理器和一份相机，用 **UMT 消息总线**互相传消息。
+主循环起 **8 个工作线程**（下表①～⑧），另加 main 线程以及 CUDA、libusb、OpenCV/OpenMP 线程池等运行时线程；它们是已经并行运行的 UMT 生产者/消费者，不是顺序调用。硬件是 6 核 Cortex-A78AE，12-29 相机 bench 实测（512×512 OWL）：sensors 56.8 fps、detection 43.4 fps（检测线程 p50 23.04 ms，其中 TRT 推理 p50 12.08 ms），`tegrastats` 的 `GR3D_FREQ` 约 30–68%（均值约 50%），整机 CPU 约 1.5 核忙——瓶颈在 detection 线程内“预处理→推理→后处理”串行，不在线程数不够。
 
 | # | 线程 | 干什么 | 主要文件 |
 |---|---|---|---|
 | ① | `sensors` 采集 | 从相机 grab 一帧，clone 一份，发到总线 | `camera.cpp`、`mvs_camera.cpp` |
-| ② | `detection` 检测 | TensorRT 推理 + 阈值 + 逐类 NMS + 反 letterbox，出检测框 | `trt_module.cpp` |
+| ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 逐提示词阈值/NMS + OpenCV 装甲板精修 + 灯条颜色分类），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
 | ③ | `predict` 预测 | PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
 | ④ | `control` 控制 | MPC 把目标角变成平滑、限幅过的云台指令 | `mpc.cpp` |
-| ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示）发给 C 板；收 `ec_to_vision` | `transport.cpp`、`messages.cpp` |
+| ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示 + `will_hit`）发给 C 板；收 `ec_to_vision`（含 `gun_yaw/gun_pitch`、`cam_vx/vy/vz`） | `transport.cpp`、`messages.cpp` |
 | ⑥ | `overlay` 叠加 | 画框、画车心、画预测点、画红十字绿环；显示或存 PNG | `pipeline_main.cpp` |
 | ⑦ | `debug` 调试 | 组 `debug_frame` 发给 PC（只发数值不发图） | `transport.cpp`、`messages.cpp` |
 | ⑧ | `image` 图像 | **只在 stream / test 模式**：把叠加后的合成画面编码成 JPEG 发给 PC | `pipeline_main.cpp`、`messages.cpp` |
 
-电控回传的 `v0/cam_vx/cam_vy/cam_vz/mode` 等字段由 `io` 线程接收后，哪些进弹道解算、哪些只进调试帧、哪些只收不用，见 [config/算法参数说明.md](../config/算法参数说明.md)「电控回传参数怎么进入视觉算法」。
+电控回传的 `v0/cam_vx/cam_vy/cam_vz/gun_yaw_deg/gun_pitch_deg/mode` 等字段由 `io` 线程接收后，哪些进弹道解算、哪些只进调试帧、哪些用来判 `will_hit`，见 [config/算法参数说明.md](../config/算法参数说明.md)「电控回传参数怎么进入视觉算法」。
 
 ### 2.1 为什么这么分线程
 
@@ -80,7 +80,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 检测 | 推理要 8 ms，不能挡住采集，否则帧率掉一半 |
 | 预测 | PnP + EKF 是几十毫秒级，不能挡住推理 |
 | 控制 | MPC 必须以固定周期跑（50 Hz），不能被检测的抖动带偏 |
-| 通信 | 串口写是阻塞的，不能挡住任何计算线程 |
+| 通信 | CAN/串口写可能阻塞，不能挡住任何计算线程 |
 | 叠加 | 画图很慢（存 PNG 尤其慢），必须独立，否则会拖慢整条链 |
 
 ### 2.2 总线上的五个话题
@@ -88,7 +88,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 话题 | 消息类型 | 谁发 | 谁收 | 内容 |
 |---|---|---|---|---|
 | `frames` | `FrameMsg` | 采集 | 检测 | 克隆后的图像 + 时间戳 |
-| `dets` | `DetsMsg` | 检测 | 预测、叠加、调试 | 检测框列表 + 时间戳 |
+| `dets` | `DetsMsg` | 检测 | 预测、叠加、调试 | `Detection` 列表（四角点 + 类别 + 置信度）+ 时间戳 |
 | `target` | `TargetCmd` | 预测 | 控制 | 解算出的目标角、距离、目标板号 |
 | `cmd` | `TargetCmd` | 控制 | 通信、叠加、调试 | MPC 之后最终要发的云台指令 |
 | `assist` | `AssistMsg` | 预测 | 叠加、调试 | 红十字/绿环要用的数据 |
@@ -100,8 +100,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | `vision_to_ec` | 1 | 50 Hz | 电控 | 云台转到哪、目标多远 |
 | `assist_to_ec` | 3 | 25 Hz | **操作手**（经 C 板转发） | 标记坐标 + 距离数字 |
 
-分开的理由：这两条帧的**消费者不同**。云台指令必须准、必须快（50 Hz、34 字节）；
-给操作手的提示可以慢一点、内容也不一样（52 字节，带像素坐标）。混在一帧里会让
+分开的理由：这两条帧的**消费者不同**。云台指令必须准、必须快（50 Hz、42 字节）；
+给操作手的提示可以慢一点、内容也不一样（54 字节，带像素坐标和 `will_hit`）。混在一帧里会让
 电控被迫解析自己用不上的字段，也让"操作手那侧改布局"牵动云台链路。
 
 ### 2.4 UMT 消息总线
@@ -115,11 +115,11 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 
 | 层 | 文件 | 职责 |
 |---|---|---|
-| 应用层 | `pipeline_main.cpp` | 七线程的创建与编排、发布订阅、运行模式 |
-| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `mpc.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 |
-| 传输层 | `transport.cpp` `messages.cpp` | 帧编解码、CRC16、重同步、通道（串口/UDP/文件）、应用层消息 |
+| 应用层 | `pipeline_main.cpp` | 八线程的创建与编排、发布订阅、运行模式 |
+| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `mpc.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 / `will_hit` 判定 |
+| 传输层 | `transport.cpp` `messages.cpp` | 帧编解码、CRC16、重同步、CAN 7 字节分片/重组、通道（SocketCAN/串口/UDP/文件）、应用层消息 |
 | 采集层 | `camera.cpp` `mvs_camera.cpp` `file_camera.cpp` | `Camera` 抽象（open/grab/close）、海康 MVS、离线图片目录 |
-| 推理层 | `trt_module.cpp` | TensorRT 引擎加载、letterbox、解码、NMS |
+| 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、文本 embedding 相似度、proposal NMS、OpenCV 灯条精修与 B/R 颜色分类 |
 | 基础层 | `config.cpp` `types.h` `pipeline_msgs.hpp` | YAML 子集解析器、共享数据结构、UMT 消息结构 |
 
 ### 3.1 三个数据流，互相独立
@@ -128,9 +128,19 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 |---|---|---|
 | ① 像素流 | 相机 → `Frame` → 图像缓冲 | 不影响 |
 | ② 目标流 | `Detection` → `TargetDecision` → `TargetCmd` | 不影响 |
-| ③ 字节流 | `TargetCmd` / 标记坐标 → `vision_to_ec` / `assist_to_ec` 帧 → 串口 | 就是它自己 |
+| ③ 字节流 | `TargetCmd` / 标记坐标 → `vision_to_ec` / `assist_to_ec` 帧 → CAN 分片（0x310） | 就是它自己 |
 
 所以想换帧格式、或者把串口换成 UDP，只动第 ③ 段，前两段一行不用改。
+
+### 3.2 换检测器（`include/detector.hpp`）
+
+检测线程只通过 `rm::Detector` 接口调用检测器，输出契约是 `rm::Detection`（`types.h`）：`pts[4]` 四个灯条角点（左上 → 左下 → 右下 → 右上，原图像素）、`class_id`（装甲板类别编号 0..13）、`conf`、`bbox`（调试/叠加用）。后面的 PnP/选板/EKF/弹道/MPC/传输/叠加只认 `Detection`，不依赖具体检测算法。
+
+当前默认检测器已换为 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine` 并读取同目录 `owl_text_armor.json`（提示词、逐条阈值、NMS/面积上限等参数）与 `owl_text_armor.bin`（[Q,512] float32 文本 embedding）；`detect()` 做 512×512 letterbox + 归一化（与 `owl_rt.preprocess_bgr(fast=True)` 数值一致，含其 blobFromImage 均值通道顺序）→ TRT 同步推理 → 图像/文本相似度 sigmoid + argmax + 逐提示词阈值 → 跨提示词 IoU 0.55 NMS（最多 4 个提案，最小边 16px，面积上限 0.62 全图）→ 每个提案框内移植 `target_refiner.py` 的 armor 路径（ROI 外扩 15%/至少 8px、缩到 ≤256、V/W 双通道竖直开运算、连通域 minAreaRect、灯条配对含数字亮度硬条件 frac≥0.012、前 2 对、可选梯度亚像素）→ 灯条内部高彩度像素（chroma≥24）按 B−R 加权均值判蓝/红，蓝 `class_id=6`（BS）、红 `13`（RS），`conf=clamp(refine_score,0,1)`，`bbox` 为四角外接框，`pts` 顺序 TL→BL→BR→TR。颜色样本不足（<8 个彩度像素）或信号弱（|B−R|≤12）时丢弃该检测。
+
+主循环只支持 **armor** 模式：下游 PnP 按 132×54 mm 物点解算且用类别颜色判敌我；`black_rect` / `dot_matrix` 没有物理尺寸和颜色语义，不接入主循环（元数据若 `mode != "armor"`，`load()` 或热加载会直接拒绝/保留旧配置）。提示词热加载：`OwlDetector::detect()` 开头（`maybe_reload()`）每帧用 `last_write_time`+`file_size` 检查 `owl_text_armor.json` 与 `owl_text_armor.bin`（含 `RM_OWL_TEXT_META`/`RM_OWL_TEXT_EMBED` 覆盖路径）；变化时在栈上重建一份 `TextState` 并完整校验（mode=armor、prompts/thresholds 数量、`Q×embed_dim×4` 字节、json 的 `embed_md5` 与 bin 实际 MD5、数值范围），全部通过才加锁一次性换入 prompts/thresholds/te_norm/NMS 等，失败保留旧配置并打印 `[owl] reload failed (...) keep old`（同一失败签名 ≥2s 限频，每帧重试直到成功）；成功打印 `[owl] reloaded prompts (N, md5=...): "..."@thr ...`。`OwlDetector::prompts()/thresholds()` getter 加锁返回拷贝，跨线程也不会引用悬空。日常换词在 Jetson `~/rm_vision/jetson` 下执行 `./set_prompt.sh ...`（包装 `tools/owl_prompt.py`：生成新 embedding → 先原子替换 bin 再替换 json → 默认同步写回 `~/owlvit/owl_targets.py` 和 `final_prompts.json`，`--no-sync-owl-targets` 关闭；`--show` 看当前挂载、`--from-owl-targets` 按源文件生成、`--file` 从文件读）；`tools/gen_owl_text_embed.py` 保留兼容并与 `owl_prompt.py` 共用函数。改 `rm_config.yaml`（如 `model.conf_thres`）仍需重启。亚像素默认关（`owl_text_armor.json` 的 `"subpixel": false`，环境变量 `RM_OWL_SUBPIXEL=1` 优先可临时打开）。旧的 YOLO26 + TensorRT 实现 `TrtModule` 仍在 `trt_module.cpp`，供对照/显式回退；`rm_infer` 也通过 `make_default_detector()` 使用默认检测器。
+
+更换主循环挂载提示词的快捷命令与日志说明见 [../README.md](../README.md) 的「更换主循环挂载的提示词（OWL armor）」（`./set_prompt.sh "p1" "p2" [--threshold 0.085]` / `--show` / `--file` / `--from-owl-targets`；运行中的进程自动热加载，无需重启）。
 
 ---
 
@@ -228,24 +238,26 @@ python pc\deploy\jetson_run.py "uname -a"
 
 `deploy_jetson.py` 也有 `--host` 参数，优先级：命令行 > 环境变量 > 默认值。
 
-### 7.0b 跟 C 板的接线（2026-11-13 实测通过）
+### 7.0b 跟 C 板的接线（2026-12-24 起走 CAN1）
 
-走 **40-pin 排针**，不用 USB-TTL：
+Jetson 外接 CAN 适配器（SocketCAN 接口名写进 `transport.ec.device`，默认 `can0`），接到 C 板 CAN1（PD0 RX / PD1 TX，经收发器）；和发射机构、云台 Pitch 同总线，1 Mbps。
 
-| Jetson 40-pin | 信号 | 接到 C 板 |
-|---|---|---|
-| pin 6 | GND | GND（必须共地） |
-| pin 8 | UART_TX（**出**） | C 板 **USART6 RX** |
-| pin 10 | UART_RX（**入**） | C 板 **USART6 TX** |
+| 线 | 说明 |
+|---|---|
+| CAN_H / CAN_L | C 板 CAN1 ↔ Jetson CAN 适配器（CAN_H 对 CAN_H、CAN_L 对 CAN_L） |
+| 终端电阻 | 总线两端各 120 Ω（C 板和适配器在两端时两头都要有） |
+| 共地 | C 板与适配器必须共地 |
 
-对应设备节点 **`/dev/ttyTHS1`**（设备树 `serial@3100000` = UARTA；pinmux 里那组引脚叫 `UART1_TX_PR2/UART1_RX_PR3`）。
-`/dev/ttyTHS2`（`serial@3140000` = UARTE）不是排针上那个，别选错。
-跑之前确认串口权限（`/dev/ttyTHS1` 是 `root:dialout 660`）：
+上电先配置 1 Mbps 并拉起接口，再启动 `rm_pipeline`：
 
 ```bash
-sudo usermod -aG dialout robomaster   # 加完要重新登录才生效
-python3 jetson/tools/uart_probe.py            # 只读不写，直接告诉你哪个口在收帧
+sudo ip link set can0 up type can bitrate 1000000
+candump can0        # 可选：应能看到 0x310（Jetson→C 板）和 0x311（C 板→Jetson）
 ```
+
+`rm_config.yaml` 里 `transport.ec.mode: can`、`device: can0`、`tx_hz: 50`、`output_mode: position`。
+帧格式是 A5 帧按 7 字节分片：0x310 发 cmd1/cmd3，0x311 收 cmd2；细节见 C 板工程 `USER_Files/2_Device/Manifold/README.md`。
+旧 UART（`transport.ec.mode: serial`，40-pin 排针 `/dev/ttyTHS1`，115200）仅作兼容保留。
 ### 7.1 编译
 
 ```powershell
@@ -265,20 +277,16 @@ cd ~/rm_vision/jetson && ./build.sh --clean
 cd ~/rm_vision/jetson
 
 # 用相机（必须经 run_camera.sh 补 MVS 环境变量）
-./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --camera --seconds 5 --our-color red
+./run_camera.sh ./build/rm_pipeline --camera --seconds 5 --our-color red
 
 # 用离线视频（不需要相机）
-./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --source ~/rm_vision/test/3_5m58-6m10.mp4 --seconds 4
+./build/rm_pipeline --source ~/rm_vision/test/3_5m58-6m10.mp4 --seconds 4
 
 # 比赛模式：只和 C 板通信
-./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --camera --mode competition
+./run_camera.sh ./build/rm_pipeline --camera --mode competition
 
 # 台架模式：不往外发，存图看
-./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --camera --mode bench --save-dir /tmp/bench
+./build/rm_pipeline --camera --mode bench --save-dir /tmp/bench
 ```
 
 ### 7.2b 用别人的视频跑
@@ -292,8 +300,7 @@ cd ~/rm_vision/jetson
 
 1. **Jetson 侧**开监看模式，告诉它 PC 在哪：
    ```bash
-   ./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                    --camera --mode stream --pc-ip 192.168.1.23 --pc-port 5600
+   ./run_camera.sh ./build/rm_pipeline --camera --mode stream --pc-ip 192.168.1.23 --pc-port 5600
    ```
    不给 `--pc-ip` 就用配置里的 `transport.debug.udp_host`（默认广播地址）。
 2. **PC 侧**收：
@@ -331,7 +338,7 @@ cd ~/rm_vision/jetson
 | 参数 | 含义 |
 |---|---|
 | `--camera` / `--source <路径>` | 输入源：相机 / 图片目录 / 视频文件 |
-| `--engine <文件>` | TensorRT 引擎（默认取配置里的 `model.engine`） |
+| `--engine <文件>` | TensorRT 引擎（默认取配置里的 `model.engine`，即 `models/encoder_512_fp16.engine` OWL encoder） |
 | `--config <文件>` | 参数总源（默认 `config/rm_config.yaml`） |
 | `--protocol <文件>` | 帧格式定义（默认 `config/protocol.yaml`） |
 | `--mode test\|stream\|competition\|bench` | 运行模式 |

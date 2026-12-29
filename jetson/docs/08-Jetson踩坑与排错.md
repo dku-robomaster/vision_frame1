@@ -31,8 +31,7 @@ python pc\deploy\jetson_fetch.py put <录好的文件路径> /home/robomaster/rm
 ```
 ```bash
 cd ~/rm_vision/jetson
-./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine \
-                 --source ~/rm_vision/test/armortest.mp4 --seconds 20
+./build/rm_pipeline --source ~/rm_vision/test/armortest.mp4 --seconds 20
 ```
 这样解出来的距离就是真的，可以拿卷尺量着对。
 ## 常见症状排查
@@ -42,9 +41,10 @@ cd ~/rm_vision/jetson
 | 画面全黑 | 镜头盖有没有开（这个坑踩过：不是参数问题） |
 | 亮度不对 | `camera.exposure.*`：曝光上限受 `min_fps` 约束，增益上限 `max_gain` |
 | 改了配置没反应 | 跑 `rm_config_check`；另外程序要重启才读新配置 |
-| 串口收不到数据 | 两边波特率（现在都是 **115200**）、帧格式（cmd 字、ver、字段偏移）必须一致；用 `protocol_dump.py` 解一下 |
+| CAN 一帧都收不到 | 先看 `ip link show can0` 是否 UP、比特率是不是 **1000000**；`candump can0` 看 0x310/0x311 有没有帧；终端电阻和共地 |
+| 串口收不到数据（仅 mode: serial） | 两边波特率（115200）、帧格式（cmd 字、ver、字段偏移）必须一致；用 `protocol_dump.py` 解一下 |
 | 收到帧但数值是乱的 | C 板侧 `Get_Length_Mismatch_Count()` 不为 0 → 两边 protocol.yaml 没同步，跑 `python pc\protocol\gen_c_header.py --check` |
-| CRC 错一片 | 波特率不对，或者线没共地；`rm_transport_test` 能先自检本地帧格式 |
+| CRC 错 / 分片丢片 | CAN 优先查总线（终端电阻、共地、总线负载）与 `Get_Can_Frag_Error_Count()`；串口查波特率；`rm_transport_test` 能先自检分片/重组 |
 | 串口一个字节都收不到 | 先跑 **`python3 jetson/tools/uart_probe.py`**（只读不写）：它会把 ttyTHS1/ttyTHS2 都听一遍，直接告诉你是哪个口在收帧 |
 | 帧率上不去 | 检测线程 p50/p95 在启动日志里；推理 8 ms 是主要开销 |
 | 距离系统性偏 | 内参要重标（主点偏 290 px、fx/fy 差 7.9%，见 `pc/calib/docs/采图指南--内参.md`） |

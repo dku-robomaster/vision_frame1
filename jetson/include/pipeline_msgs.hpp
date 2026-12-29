@@ -9,7 +9,7 @@
 #include <opencv2/core.hpp>
 #include <vector>
 
-#include "trt_module.h"
+#include "detector.hpp"
 #include "types.h"
 
 namespace rm {
@@ -28,7 +28,7 @@ struct DetsMsg {
   uint64_t ts_ms = 0;
   uint64_t t_detect_end_ms = 0;
   uint64_t seq = 0;
-  InferTiming timing;
+  DetectTiming timing;
 };
 
 // 线程统计

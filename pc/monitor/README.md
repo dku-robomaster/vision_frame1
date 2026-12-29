@@ -4,8 +4,9 @@
 UDP 要两边配合：`viewer.py` 启动后只在本机监听端口，不会主动连 Jetson；Jetson 要先开监看模式，把画面和数值推给 PC。
 1. 在 Jetson 上启动监看模式，把 `192.168.1.23` 换成 PC 的 IP：
 ```bash
-./run_camera.sh ./build/rm_pipeline --engine ~/rm_vision/best_fp16.engine --camera --mode stream --pc-ip 192.168.1.23 --pc-port 5600
+./run_camera.sh ./build/rm_pipeline --camera --mode stream --pc-ip 192.168.1.23 --pc-port 5600
 ```
+检测器引擎默认取 `config/rm_config.yaml` 的 `model.engine`（当前是 OWL `models/encoder_512_fp16.engine`）；临时切回旧 YOLO 对照时才需要显式 `--engine ~/rm_vision/best_fp16.engine`（还需相应切回 YOLO 检测器，正常使用不要加）。
 不给 `--pc-ip` 就发到配置 `transport.debug.udp_host`，默认是广播地址。板子默认发数值帧 25 Hz、叠加画面 10 Hz，端口 5600。
 2. 在 PC 上接收并显示：
 ```powershell

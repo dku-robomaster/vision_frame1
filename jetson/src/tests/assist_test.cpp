@@ -197,6 +197,28 @@ int main() {
     }
   }
 
-  std::printf("%s\n", all_ok ? "六项判据全部通过" : "有判据没过");
+  // ---------- ⑦ will_hit_now：当前开火会不会命中 ----------
+  std::printf("== ⑦ will_hit_now：按当前云台角发射的落点是否落在目标上 ==\n");
+  {
+    const double dist = 4.0;
+    const double pitch_sol = rm::solve_pitch(dist, 0.0, cfg);
+    const double tgt_level[3] = {0.0, 0.0, dist};
+    // 当前云台水平：弹丸落点在目标下方，判定不命中
+    const bool hit_level = rm::will_hit_now(0.0, 0.0, 0.0, pitch_sol, tgt_level, cfg, 0.066, 0.027);
+    // 当前已抬到建议俯仰：目标在相机系里正好位于光轴弹道的落点上 → 命中
+    const auto m = rm::compute_marks(0.0, pitch_sol, 0.0, pitch_sol, tgt_level, cfg);
+    const double tgt_aimed[3] = {0.0, m.cross_p[1], dist};
+    const bool hit_aimed = rm::will_hit_now(0.0, pitch_sol, 0.0, pitch_sol, tgt_aimed, cfg, 0.066, 0.027);
+    // 目标偏离落点 5 cm（> 装甲板半高 2.7 cm）→ 不命中
+    const double tgt_off[3] = {0.0, m.cross_p[1] + 0.05, dist};
+    const bool hit_off = rm::will_hit_now(0.0, pitch_sol, 0.0, pitch_sol, tgt_off, cfg, 0.066, 0.027);
+    std::printf("  水平姿态对水平目标: %s\n  抬头姿态对已瞄目标: %s\n  偏 5 cm: %s\n",
+                hit_level ? "命中" : "不中", hit_aimed ? "命中" : "不中", hit_off ? "命中" : "不中");
+    const bool ok = !hit_level && hit_aimed && !hit_off;
+    std::printf("  → %s\n\n", ok ? "✓" : "✗");
+    all_ok = all_ok && ok;
+  }
+
+  std::printf("%s\n", all_ok ? "七项判据全部通过" : "有判据没过");
   return all_ok ? 0 : 1;
 }

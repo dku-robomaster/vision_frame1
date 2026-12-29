@@ -24,10 +24,11 @@
 //   ④ **CRC 只有一处实现**：全项目只有一个 crc16() 函数。
 //
 // # 通道
-//   ec    : 视觉 ↔ C 板（UART，50 Hz 视觉→电控，心跳 100 ms）
+//   ec    : 视觉 ↔ C 板（SocketCAN 分片 / 串口，50 Hz 视觉→电控，心跳 100 ms）
 //   debug : 视觉 → PC（UART / UDP / 文件，只发数据不发图像）
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <map>
@@ -248,6 +249,72 @@ std::vector<uint8_t> encode_frame(uint8_t cmd, const Payload& p);
 bool decode_frame(const std::vector<uint8_t>& buf, size_t* pos, uint8_t* cmd,
                   const Schema* schema, Payload* out, bool* crc_ok,
                   int* crc_errors = nullptr);
+
+// ---------------------------------------------------------------- CAN 分片
+//
+// Jetson ↔ C 板走 CAN1 时，A5 整帧按 7 字节分片装进经典 CAN 标准数据帧
+// （与 C 板 dvc_manifold.cpp 的收发规则逐条对应）：
+//   11 位标准 ID，DLC = 8
+//   0x310  Jetson → C 板   vision_to_ec / assist_to_ec
+//   0x311  C 板 → Jetson   ec_to_vision
+//   Data[0]    = 分片序号 idx（每帧从 0 开始，逐片 +1）
+//   Data[1..7] = A5 整帧字节流第 7*idx .. 7*idx+6 字节，最后一帧不足的补 0
+// 发送端一帧必须发完再发下一帧；接收端丢片/乱序就丢掉当前残帧，等下个 idx==0。
+constexpr uint32_t kCanIdVisionToEc = 0x310U;
+constexpr uint32_t kCanIdEcToVision = 0x311U;
+constexpr size_t kCanFrameBytes = 8;
+constexpr size_t kCanFragBytes = 7;
+constexpr size_t kCanMaxPayload = 256;
+
+// 把一整帧 A5 字节流切成若干片 8 字节 CAN 数据（idx + 7 字节数据，末尾补 0）。
+std::vector<std::array<uint8_t, kCanFrameBytes>> can_fragment_frame(const uint8_t* frame, size_t len);
+
+// 接收端分片重组：按首片 A5 帧头里的 LEN 只收有效字节，拼满一帧才算完成。
+class CanReassembler {
+ public:
+  // 喂入一片 CAN 数据（Data[0]=idx，Data[1..7]=数据）。返回 true 表示这一片拼出了完整帧。
+  bool push(const uint8_t data[kCanFrameBytes]);
+  bool has_frame() const { return !frames_.empty(); }
+  // 取出一整帧 A5 字节流（没有则返回空）
+  std::vector<uint8_t> take_frame();
+  // 因丢片/乱序/首片帧头或长度非法而丢弃的帧数
+  uint64_t dropped_frames() const { return dropped_frames_; }
+
+ private:
+  void reset_partial();
+
+  std::vector<uint8_t> buffer_;
+  size_t expected_ = 0;
+  uint8_t next_frag_ = 0;
+  bool active_ = false;
+  uint64_t dropped_frames_ = 0;
+  std::vector<std::vector<uint8_t>> frames_;
+};
+
+#if defined(__linux__)
+// SocketCAN 传输（Jetson ↔ C 板 CAN1）：
+//   write(): 把 A5 整帧分片写到 0x310（标准帧，DLC=8）
+//   read() : 收 0x311 分片并重组成 A5 字节流交给上层，拆帧/CRC 仍由 Channel 做
+class CanTransport : public Transport {
+ public:
+  explicit CanTransport(std::string iface);
+  ~CanTransport() override;
+  bool open() override;
+  void close() override;
+  bool is_open() const override { return fd_ >= 0; }
+  int write(const uint8_t* buf, size_t len) override;
+  int read(uint8_t* buf, size_t len, int timeout_ms) override;
+  const char* kind() const override { return "can"; }
+  const std::string& device() const { return iface_; }
+
+ private:
+  std::string iface_;
+  int fd_ = -1;
+  CanReassembler reassembler_;
+  std::vector<uint8_t> rx_bytes_;
+  size_t rx_off_ = 0;
+};
+#endif
 
 }  // namespace tx
 }  // namespace rm

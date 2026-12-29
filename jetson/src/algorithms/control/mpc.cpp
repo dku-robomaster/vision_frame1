@@ -209,8 +209,12 @@ MpcOutput MpcController::step(double ref_yaw, double ref_pitch, double ref_yaw_r
     for (int j = 0; j < kNx; ++j) s += K_[i * kNx + j] * e[j];
     U[i] = s;
   }
+  // U 的排列是 [ayaw_0, apitch_0, ayaw_1, apitch_1, ...]（Gam 的列按 k*kNu+轴 排），
+  // 每步 kNu=2 个控制量。第二轴（pitch）第一步控制量是 U[1]，不是 U[kNu]：
+  // U[kNu]=U[2] 是第 1 步的 ayaw，旧写法会把 yaw 误差当成 pitch 加速度
+  // （yaw 阶跃时 pitch 被推着乱动，直到撞上 ±30° 边界），2026-12-29 修正。
   double ay = U[0];
-  double ap = U[kNu];   // 第二轴的第一个控制量
+  double ap = U[1];
 
   // ---- 硬限幅 ----
   const double ay_lim = clampd(ay, -cfg_.max_yaw_acc, cfg_.max_yaw_acc);
@@ -227,15 +231,20 @@ MpcOutput MpcController::step(double ref_yaw, double ref_pitch, double ref_yaw_r
   double n_vyaw = x_[2] + dt * ay_lim;
   double n_vpitch = x_[3] + dt * ap_lim;
 
-  // 机械限位
+  // 指令范围限幅（pitch 为电控操作窗口 ±30°，yaw 为 atan2 值域 ±π）
   n_yaw = clampd(n_yaw, cfg_.yaw_min, cfg_.yaw_max);
   n_pitch = clampd(n_pitch, cfg_.pitch_min, cfg_.pitch_max);
   // 角速度限幅
   n_vyaw = clampd(n_vyaw, -cfg_.max_yaw_rate, cfg_.max_yaw_rate);
   n_vpitch = clampd(n_vpitch, -cfg_.max_pitch_rate, cfg_.max_pitch_rate);
-  // 斜率限制：每帧角度变化不能超过 max_step_angle
-  const double d_yaw = clampd(n_yaw - x_[0], -cfg_.max_step_angle, cfg_.max_step_angle);
-  const double d_pitch = clampd(n_pitch - x_[1], -cfg_.max_step_angle, cfg_.max_step_angle);
+  // 斜率限制：每帧角度变化 ≤ max_step_angle，且帧差 / dt ≤ max_*_rate。
+  // 上面位置积分用的是限幅前的加速度，速度状态钳住后单帧位置增量仍会多出
+  // 0.5*acc*dt²；这里把每帧增量上限取 min(max_step_angle, max_rate*dt)，
+  // 保证位置模式发出的 yaw_deg/pitch_deg 帧间等效角速度也不超过速率上限。
+  const double max_d_yaw = std::min(cfg_.max_step_angle, cfg_.max_yaw_rate * dt);
+  const double max_d_pitch = std::min(cfg_.max_step_angle, cfg_.max_pitch_rate * dt);
+  const double d_yaw = clampd(n_yaw - x_[0], -max_d_yaw, max_d_yaw);
+  const double d_pitch = clampd(n_pitch - x_[1], -max_d_pitch, max_d_pitch);
   n_yaw = clampd(x_[0] + d_yaw, cfg_.yaw_min, cfg_.yaw_max);
   n_pitch = clampd(x_[1] + d_pitch, cfg_.pitch_min, cfg_.pitch_max);
 

@@ -60,6 +60,19 @@ AssistMarks compute_marks(double cur_yaw, double cur_pitch, double sol_yaw,
                            double sol_pitch, const double tgt_cam[3],
                            const BallisticsConfig& cfg);
 
+// 当前开火会不会命中（assist_to_ec.will_hit 的判据）。
+//   cur_yaw/cur_pitch：当前实际云台角（电控回传的 gun_yaw_deg/gun_pitch_deg，弧度；
+//                       拿不到实测角时调用方可传当前下发的指令角）
+//   sol_yaw/sol_pitch：弹道解算给出的建议发射角（弧度，与 compute_marks 同域）
+//   tgt_cam：目标预测命中位置（当前相机系，米）
+// 模型与 compute_marks 的红十字相同：用当前炮口方向（相机光轴）发射，弹道在
+// 目标深度平面 z = tgt_cam[2] 的落点为 cross_p；当 cross_p 与 tgt_cam 的
+// 横向偏差 |dx| ≤ half_w 且纵向偏差 |dy| ≤ half_h（目标装甲板半宽/半高，米）时
+// 判定“按当前姿态开火会命中”。只是几何判定，不含热量、卡弹、扳机等电控状态。
+bool will_hit_now(double cur_yaw, double cur_pitch, double sol_yaw, double sol_pitch,
+                  const double tgt_cam[3], const BallisticsConfig& cfg,
+                  double half_w, double half_h);
+
 // 相机系的点 → 像素坐标（用内参 fx/fy/cx/cy + 畸变 k1..k3）。
 // overlay 画标记、调试通道发像素坐标都用它，两边算出来的一定一致。
 // ⚠ OpenCV 4.8 的 projectPoints 有两个坑（assist_test.cpp 里有探测过程）：

@@ -12,6 +12,15 @@
 #include <termios.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/can.h>
+#include <linux/can/raw.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -574,6 +583,254 @@ bool Channel::recv(uint8_t* cmd, Payload* p, int timeout_ms) {
   }
   return false;
 }
+
+// ---------------------------------------------------------------- CAN 分片
+
+std::vector<std::array<uint8_t, kCanFrameBytes>> can_fragment_frame(const uint8_t* frame, size_t len) {
+  std::vector<std::array<uint8_t, kCanFrameBytes>> out;
+  if (!frame || len == 0) return out;
+  const size_t n = (len + kCanFragBytes - 1) / kCanFragBytes;
+  if (n > 256) return out;   // Data[0] 序号只有 1 字节
+  out.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    std::array<uint8_t, kCanFrameBytes> d{};   // 最后一帧不足 7 字节的部分补 0
+    d[0] = static_cast<uint8_t>(i);
+    const size_t off = i * kCanFragBytes;
+    const size_t chunk = std::min(kCanFragBytes, len - off);
+    std::memcpy(d.data() + 1, frame + off, chunk);
+    out.push_back(d);
+  }
+  return out;
+}
+
+void CanReassembler::reset_partial() {
+  buffer_.clear();
+  expected_ = 0;
+  next_frag_ = 0;
+  active_ = false;
+}
+
+bool CanReassembler::push(const uint8_t data[kCanFrameBytes]) {
+  if (!data) return false;
+  const uint8_t idx = data[0];
+  const uint8_t* frag = data + 1;
+
+  if (idx == 0) {
+    // 上来就是新帧：上一帧没拼完的残片丢掉（和 C 板一样，只计丢弃，不产出半帧）
+    if (active_) ++dropped_frames_;
+    reset_partial();
+
+    // 首片 7 字节已经覆盖 A5 帧头（SOF/CMD/VER/LEN 2 字节）
+    if (frag[0] != 0xA5) {
+      ++dropped_frames_;
+      return false;
+    }
+    const uint16_t payload_len = static_cast<uint16_t>(frag[3] | (frag[4] << 8));
+    if (payload_len > kCanMaxPayload) {
+      ++dropped_frames_;
+      return false;
+    }
+    expected_ = 5 + static_cast<size_t>(payload_len) + 2;
+    active_ = true;
+    next_frag_ = 0;
+  } else {
+    // 分片必须严格按序到达；没有在拼的帧、序号不对都丢掉，等下一个 idx==0
+    if (!active_ || idx != next_frag_) {
+      if (active_) {
+        ++dropped_frames_;
+        reset_partial();
+      }
+      return false;
+    }
+  }
+
+  next_frag_ = static_cast<uint8_t>(idx + 1);
+  const size_t remaining = expected_ - buffer_.size();
+  const size_t chunk = std::min(kCanFragBytes, remaining);
+  buffer_.insert(buffer_.end(), frag, frag + chunk);
+  if (buffer_.size() < expected_) return false;
+
+  frames_.push_back(std::move(buffer_));
+  reset_partial();
+  return true;
+}
+
+std::vector<uint8_t> CanReassembler::take_frame() {
+  if (frames_.empty()) return {};
+  std::vector<uint8_t> f = std::move(frames_.front());
+  frames_.erase(frames_.begin());
+  return f;
+}
+
+#if defined(__linux__)
+
+CanTransport::CanTransport(std::string iface) : iface_(std::move(iface)) {}
+CanTransport::~CanTransport() { close(); }
+
+bool CanTransport::open() {
+  close();
+  fd_ = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+  if (fd_ < 0) {
+    std::fprintf(stderr, "[can] 创建 SocketCAN 失败：%s\n", strerror(errno));
+    return false;
+  }
+  if (iface_.empty() || iface_.size() >= IFNAMSIZ) {
+    std::fprintf(stderr, "[can] 接口名不合法：%s\n", iface_.c_str());
+    close();
+    return false;
+  }
+
+  struct ifreq ifr{};
+  std::strncpy(ifr.ifr_name, iface_.c_str(), IFNAMSIZ - 1);
+  if (ioctl(fd_, SIOCGIFINDEX, &ifr) < 0) {
+    std::fprintf(stderr, "[can] 找不到接口 %s：%s\n", iface_.c_str(), strerror(errno));
+    std::fprintf(stderr, "      先配置 CAN：ip link set %s up type can bitrate 1000000\n", iface_.c_str());
+    close();
+    return false;
+  }
+
+  struct ifreq flags_ifr{};
+  std::strncpy(flags_ifr.ifr_name, iface_.c_str(), IFNAMSIZ - 1);
+  if (ioctl(fd_, SIOCGIFFLAGS, &flags_ifr) == 0 && (flags_ifr.ifr_flags & IFF_UP) == 0) {
+    std::fprintf(stderr, "[can] %s 还没有 up：ip link set %s up type can bitrate 1000000\n",
+                 iface_.c_str(), iface_.c_str());
+    close();
+    return false;
+  }
+
+  struct sockaddr_can addr{};
+  addr.can_family = AF_CAN;
+  addr.can_ifindex = ifr.ifr_ifindex;
+  if (bind(fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+    std::fprintf(stderr, "[can] bind %s 失败：%s\n", iface_.c_str(), strerror(errno));
+    close();
+    return false;
+  }
+
+  // 只收 C 板发来的 0x311 标准数据帧，总线上电机的反馈帧不占接收队列。
+  struct can_filter filter{};
+  filter.can_id = kCanIdEcToVision;
+  filter.can_mask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
+  if (setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) < 0) {
+    std::fprintf(stderr, "[can] 设置接收滤波器失败：%s\n", strerror(errno));
+    close();
+    return false;
+  }
+  can_err_mask_t err_mask = 0;
+  setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &err_mask, sizeof(err_mask));
+
+  const int fl = fcntl(fd_, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd_, F_SETFL, fl | O_NONBLOCK);
+  std::printf("[can] %s 已打开（A5 分片：0x310 发，0x311 收，1 Mbps）\n", iface_.c_str());
+  return true;
+}
+
+void CanTransport::close() {
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  rx_bytes_.clear();
+  rx_off_ = 0;
+  reassembler_ = CanReassembler();
+}
+
+int CanTransport::write(const uint8_t* buf, size_t len) {
+  if (fd_ < 0 || !buf || len == 0) return -1;
+  const auto frags = can_fragment_frame(buf, len);
+  if (frags.empty()) return -1;
+  for (const auto& frag : frags) {
+    struct can_frame cf{};
+    cf.can_id = kCanIdVisionToEc;
+    cf.can_dlc = static_cast<uint8_t>(kCanFrameBytes);
+    std::memcpy(cf.data, frag.data(), kCanFrameBytes);
+    bool sent = false;
+    for (int attempt = 0; attempt < 50 && !sent; ++attempt) {
+      const ssize_t n = ::write(fd_, &cf, sizeof(cf));
+      if (n == static_cast<ssize_t>(sizeof(cf))) {
+        sent = true;
+      } else if (n < 0 && errno == EINTR) {
+        continue;
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        ::usleep(200);          // 发送队列满：最多等 50×200us = 10 ms
+      } else {
+        std::fprintf(stderr, "[can] 发送失败：%s\n", n < 0 ? strerror(errno) : "short write");
+        return -1;
+      }
+    }
+    if (!sent) {
+      std::fprintf(stderr, "[can] 发送队列持续满，分片未发出\n");
+      return -1;
+    }
+  }
+  return static_cast<int>(len);
+}
+
+int CanTransport::read(uint8_t* buf, size_t len, int timeout_ms) {
+  if (fd_ < 0 || !buf || len == 0) return fd_ < 0 ? -1 : 0;
+
+  auto deliver = [&]() -> int {
+    if (rx_off_ >= rx_bytes_.size()) {
+      rx_bytes_.clear();
+      rx_off_ = 0;
+      return 0;
+    }
+    const size_t n = std::min(len, rx_bytes_.size() - rx_off_);
+    std::memcpy(buf, rx_bytes_.data() + rx_off_, n);
+    rx_off_ += n;
+    if (rx_off_ >= rx_bytes_.size()) {
+      rx_bytes_.clear();
+      rx_off_ = 0;
+    }
+    return static_cast<int>(n);
+  };
+  if (rx_off_ < rx_bytes_.size()) return deliver();
+
+  const auto now_ms = []() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  const long long deadline = now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+  while (true) {
+    int wait_ms = 0;
+    if (timeout_ms > 0) {
+      const long long left = deadline - now_ms();
+      if (left <= 0) return 0;
+      wait_ms = static_cast<int>(std::min<long long>(left, 1000));
+    }
+    struct pollfd pfd{fd_, POLLIN, 0};
+    const int pr = poll(&pfd, 1, wait_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (pr == 0) return 0;
+
+    // 把内核里此刻已经排队的帧全部取出来，一次可能拼出多帧
+    while (true) {
+      struct can_frame cf{};
+      const ssize_t n = ::read(fd_, &cf, sizeof(cf));
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        return -1;
+      }
+      if (n != static_cast<ssize_t>(sizeof(cf))) continue;
+      if ((cf.can_id & (CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0) continue;
+      if (cf.can_id != kCanIdEcToVision) continue;
+      if (cf.can_dlc != kCanFrameBytes) continue;
+      if (reassembler_.push(cf.data)) {
+        std::vector<uint8_t> frame = reassembler_.take_frame();
+        rx_bytes_.insert(rx_bytes_.end(), frame.begin(), frame.end());
+      }
+    }
+    if (rx_off_ < rx_bytes_.size()) return deliver();
+    if (timeout_ms == 0) return 0;
+  }
+}
+
+#endif  // __linux__
 
 }  // namespace tx
 }  // namespace rm

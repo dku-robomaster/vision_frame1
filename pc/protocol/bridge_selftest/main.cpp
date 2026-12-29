@@ -1,12 +1,16 @@
-/*  宿主端交叉验证：让**真实的** dvc_manifold.cpp 去解 PC 侧协议库编出来的字节流
+/*  宿主端交叉验证（CAN1 7 字节分片版）：让**真实的** dvc_manifold.cpp 去收发
+ *  PC 侧协议库（protocol.yaml）编出来的 CAN 分片帧。
  *
  *  做法：
- *    PC 侧（pc/protocol/proto.py，从 protocol.yaml 驱动）→ 生成字节流 + 期望值
- *    C  侧（dvc_manifold.cpp + 生成的 dvc_manifold_proto.h）→ 解字节流
+ *    PC 侧（pc/protocol/proto.py，从 protocol.yaml 驱动）→ 生成 CAN 帧序列 + 期望值
+ *    C  侧（dvc_manifold.cpp + 生成的 dvc_manifold_proto.h）→ 收帧/回发
  *    两者逐字段比对
  *
- *  这测的不是"我写了两遍对不对得上"，而是**两套独立实现**对不对得上 ——
- *  真正容易翻车的地方（打包对齐、字节序、字段顺序、CRC 参数）。
+ *  输入文件 test_stream.bin：连续 12 字节记录
+ *    uint16 id (LE) | uint8 dlc | uint8 flags (bit0=IDE, bit1=RTR) | uint8 data[8]
+ *  每条记录模拟一条 CAN1 收到的帧，喂给 Class_Manifold::CAN_RxCpltCallback()。
+ *
+ *  输出 KEY VALUE 行，由 run.py 与 PC 侧期望值逐项比对。
  */
 #include <cstdio>
 #include <cstdlib>
@@ -16,39 +20,21 @@
 
 #include "2_Device/Manifold/dvc_manifold.h"
 
-/* ─────────────────────────── HAL / UART 桩 ─────────────────────────── */
+/* ─────────────────────────── HAL / CAN 桩 ─────────────────────────── */
 
-UART_HandleTypeDef huart3_stub;
-
-USART_TypeDef g_usart1, g_usart2, g_usart3, g_uart4, g_uart5, g_usart6;
-
-Struct_UART_Manage_Object UART1_Manage_Object = {0};
-Struct_UART_Manage_Object UART2_Manage_Object = {0};
-Struct_UART_Manage_Object UART3_Manage_Object = {0};
-Struct_UART_Manage_Object UART4_Manage_Object = {0};
-Struct_UART_Manage_Object UART5_Manage_Object = {0};
-Struct_UART_Manage_Object UART6_Manage_Object = {0};
+CAN_TypeDef g_can1_regs;
+CAN_HandleTypeDef hcan1;
+CAN_TypeDef g_can2_regs;
+CAN_HandleTypeDef hcan2;
 
 static uint32_t g_tick = 0;
-static std::vector<uint8_t> g_tx;
-static int g_tx_count = 0;
+static bool g_mailboxes_busy = false;
+static std::vector<std::vector<uint8_t>> g_tx_frags;
+static std::vector<uint16_t> g_tx_ids;
 
 uint32_t HAL_GetTick(void)
 {
     return g_tick;
-}
-
-HAL_StatusTypeDef HAL_UART_Transmit_DMA(UART_HandleTypeDef *huart, uint8_t *data, uint16_t len)
-{
-    (void)huart;
-    g_tx.assign(data, data + len);
-    g_tx_count++;
-    return HAL_OK;
-}
-
-HAL_UART_StateTypeDef HAL_UART_GetState(UART_HandleTypeDef *huart)
-{
-    return huart->gState;
 }
 
 /* CMSIS 关中断原语：真机上是真关中断，宿主端单线程，空操作即可 */
@@ -65,37 +51,26 @@ void __enable_irq(void)
 {
 }
 
-/* drv_uart.cpp 里那两个函数，这里自己实现（测试里不碰真串口） */
-uint8_t UART_Send_Data(UART_HandleTypeDef *huart, uint8_t *Data, uint16_t Length)
+/* drv_can.cpp 的 CAN_Send_Data 在宿主端的替身：只记录发出去的 0x311 分片。
+ * 真机上这个函数直接调 HAL_CAN_AddTxMessage()；Class_Manifold::Can_Tx_Pump()
+ * 会先检查 TSR 三个 TME 位全空才调用它。 */
+uint8_t CAN_Send_Data(CAN_HandleTypeDef *hcan, uint16_t ID, uint8_t *Data, uint16_t Length)
 {
-    return (uint8_t)HAL_UART_Transmit_DMA(huart, Data, Length);
-}
-
-void UART_Reinit(UART_HandleTypeDef *huart)
-{
-    (void)huart;
-}
-
-/* 真 drv_uart.cpp 里的 UART_Init 会把 handler 挂到对应的 Manage_Object 上，
- * 这里照做 —— 少了这一步，Class_Manifold 就找不到 UART，发不出去 */
-void UART_Init(UART_HandleTypeDef *huart, UART_Call_Back cb, uint16_t len)
-{
-    Struct_UART_Manage_Object *obj = nullptr;
-    if (huart->Instance == USART1) obj = &UART1_Manage_Object;
-    else if (huart->Instance == USART2) obj = &UART2_Manage_Object;
-    else if (huart->Instance == USART3) obj = &UART3_Manage_Object;
-    else if (huart->Instance == UART4) obj = &UART4_Manage_Object;
-    else if (huart->Instance == UART5) obj = &UART5_Manage_Object;
-    else if (huart->Instance == USART6) obj = &UART6_Manage_Object;
-    if (obj)
+    if (hcan == nullptr || Data == nullptr || Length != 8U)
     {
-        obj->UART_Handler = huart;
-        obj->Callback_Function = cb;
-        obj->Rx_Buffer_Length = len;
+        return (uint8_t)HAL_ERROR;
     }
+    g_tx_ids.push_back(ID);
+    g_tx_frags.push_back(std::vector<uint8_t>(Data, Data + 8U));
+    return (uint8_t)HAL_OK;
 }
 
-/* ─────────────────────────── 测试主体 ─────────────────────────── */
+static void RefreshMailboxes()
+{
+    g_can1_regs.TSR = g_mailboxes_busy ? 0U : (CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2);
+}
+
+/* ─────────────────────────── 工具 ─────────────────────────── */
 
 static std::vector<uint8_t> read_file(const char *path)
 {
@@ -126,53 +101,90 @@ static void hexdump(const std::vector<uint8_t> &v, const char *label)
     printf("\n");
 }
 
+/* 把捕获到的分片按 7 字节拼回 A5 整帧，长度按帧头 LEN 截断（丢掉末尾补零） */
+static std::vector<uint8_t> reassemble_tx(size_t n_frags)
+{
+    std::vector<uint8_t> raw;
+    for (size_t i = 0; i < n_frags && i < g_tx_frags.size(); ++i)
+    {
+        raw.insert(raw.end(), g_tx_frags[i].begin() + 1, g_tx_frags[i].end());
+    }
+    if (raw.size() >= 5U)
+    {
+        const size_t total = 5U + static_cast<size_t>(raw[3] | (raw[4] << 8)) + 2U;
+        if (total <= raw.size())
+        {
+            raw.resize(total);
+        }
+    }
+    return raw;
+}
+
 int main(int argc, char **argv)
 {
     const char *stream_path = (argc > 1) ? argv[1] : "test_stream.bin";
 
     /* ① CRC 标准校验值 —— 写代码前先验这个 */
-    uint16_t crc = rm_proto_crc16((const uint8_t *)"123456789", 9);
-    printf("CRC_STD %04X\n", crc);
+    printf("CRC_STD %04X\n", rm_proto_crc16((const uint8_t *)"123456789", 9));
 
-    /* ② 收 */
-    std::vector<uint8_t> stream = read_file(stream_path);
-
-    huart3_stub.Instance = USART3;
-    huart3_stub.gState = HAL_UART_STATE_READY;
-
-    /* 真机上的顺序是：UART_Init(&huart3, cb, len) 先（它挂 handler 并起 DMA），
-     * 然后 robot.Init() → Manifold.Init(&huart3)。这里照抄，
-     * 少了 UART_Init 这一步，Class_Manifold 就找不到 UART，一帧也发不出去。 */
-    UART_Init(&huart3_stub, nullptr, 256);
+    hcan1.Instance = &g_can1_regs;
+    hcan2.Instance = &g_can2_regs;
+    RefreshMailboxes();
 
     Class_Manifold manifold;
-    manifold.Init(&huart3_stub);
+    manifold.Init(&hcan1);
 
-    /* 用各种不规则的块喂进去，模拟 UART 空闲中断的切分
-     * （真实链路里一帧会被拆成好几段，这是最容易出 bug 的地方） */
-    size_t pos = 0;
-    size_t chunk = 1;
-    while (pos < stream.size())
+    /* ② 收：把 CAN 帧序列逐条喂给 0x310 接收回调 */
+    std::vector<uint8_t> stream = read_file(stream_path);
+    const size_t records = stream.size() / 12U;
+    for (size_t r = 0; r < records; ++r)
     {
-        size_t take = chunk;
-        if (pos + take > stream.size())
-        {
-            take = stream.size() - pos;
-        }
-        manifold.UART_RxCpltCallback(&stream[pos], (uint16_t)take);
-        pos += take;
-        chunk = (chunk * 3 + 1) % 23 + 1;   // 1,4,13,17,7,22,... 抖动
+        const uint8_t *p = &stream[r * 12U];
+        Struct_CAN_Rx_Buffer rx;
+        std::memset(&rx, 0, sizeof(rx));
+        rx.Header.StdId = static_cast<uint32_t>(p[0] | (static_cast<uint32_t>(p[1]) << 8));
+        rx.Header.IDE = static_cast<uint32_t>(p[3] & 0x01U);
+        rx.Header.RTR = static_cast<uint32_t>((p[3] >> 1) & 0x01U);
+        rx.Header.DLC = p[2];
+        std::memcpy(rx.Data, p + 4, 8U);
+        manifold.CAN_RxCpltCallback(&rx);
     }
 
     printf("RX_FRAMES %u\n", manifold.Get_Rx_Frame_Count());
     printf("CRC_ERRORS %u\n", manifold.Get_Crc_Error_Count());
     printf("RESYNCS %u\n", manifold.Get_Resync_Count());
     printf("LOST_FRAMES %u\n", manifold.Get_Lost_Frame_Count());
-    /* 走一次 1 秒在线检测（真机上由 TIM_1000ms 定时器调） */
+    printf("FRAG_ERRORS %u\n", manifold.Get_Can_Frag_Error_Count());
+    printf("LENGTH_MISMATCH %u\n", manifold.Get_Length_Mismatch_Count());
+
+    /* ③ 在线判定：只看 cmd1（vision_to_ec）
+     *    · 刚收完有效 cmd1 → ENABLE
+     *    · 没有新的 cmd1 → DISABLE
+     *    · 只补喂 cmd3（assist）→ 仍然 DISABLE（cmd3 不能把云台接管保活） */
     manifold.TIM_1000ms_Alive_PeriodElapsedCallback();
     printf("STATUS %d\n", (int)manifold.Get_Status());
+    manifold.TIM_1000ms_Alive_PeriodElapsedCallback();
+    printf("STATUS_AFTER_IDLE %d\n", (int)manifold.Get_Status());
+    if (records >= 9U)
+    {
+        /* 约定：流最后 9 条记录是一整帧 assist_to_ec（VER 3，61 B → 9 片） */
+        for (size_t r = records - 9U; r < records; ++r)
+        {
+            const uint8_t *p = &stream[r * 12U];
+            Struct_CAN_Rx_Buffer rx;
+            std::memset(&rx, 0, sizeof(rx));
+            rx.Header.StdId = static_cast<uint32_t>(p[0] | (static_cast<uint32_t>(p[1]) << 8));
+            rx.Header.IDE = static_cast<uint32_t>(p[3] & 0x01U);
+            rx.Header.RTR = static_cast<uint32_t>((p[3] >> 1) & 0x01U);
+            rx.Header.DLC = p[2];
+            std::memcpy(rx.Data, p + 4, 8U);
+            manifold.CAN_RxCpltCallback(&rx);
+        }
+    }
+    manifold.TIM_1000ms_Alive_PeriodElapsedCallback();
+    printf("STATUS_ASSIST_ONLY %d\n", (int)manifold.Get_Status());
 
-    /* cmd 1 的字段 */
+    /* ④ cmd 1 的最终值（最后一条有效 cmd1 帧，seq=103） */
     printf("V_YAW %.9g\n", (double)manifold.Get_Vision_Yaw_Command());
     printf("V_PITCH %.9g\n", (double)manifold.Get_Vision_Pitch_Command());
     printf("V_YAWRATE %.9g\n", (double)manifold.Get_Vision_Yaw_Rate_Command());
@@ -185,8 +197,10 @@ int main(int argc, char **argv)
     printf("V_FLAGS %u\n", manifold.Get_Vision_Target_Flags());
     printf("V_SEQ %u\n", manifold.Get_Vision_Seq());
     printf("V_TS %u\n", manifold.Get_Vision_Timestamp());
+    printf("V_FIRE_READY %u\n", manifold.Get_Vision_Fire_Ready());
+    printf("V_VER %u\n", manifold.Get_Vision_Version());
 
-    /* cmd 3 的字段 */
+    /* ⑤ cmd 3 的最终值（流最后那一帧 assist） */
     printf("A_VALID %u\n", manifold.Get_Assist_Valid());
     printf("A_TARGET_ID %u\n", manifold.Get_Assist_Target_ID());
     printf("A_DIST %.9g\n", (double)manifold.Get_Assist_Distance());
@@ -203,77 +217,106 @@ int main(int argc, char **argv)
     printf("A_PITCH %.9g\n", (double)manifold.Get_Assist_Pitch());
     printf("A_PX_FRAME %u\n", manifold.Get_Assist_Px_Frame());
     printf("A_SEQ %u\n", manifold.Get_Assist_Seq());
+    printf("A_VER %u\n", manifold.Get_Assist_Version());
+    printf("A_TS %u\n", manifold.Get_Assist_Timestamp());
+    printf("A_WILL_HIT %u\n", manifold.Get_Assist_Will_Hit());
 
-    /* ③ 发送频率：虚拟 1 秒、每 1 ms 调一次（真机主循环就是这么调的），
-     *      默认周期 20 ms → 应该正好发 50 帧。
-     *      这里验的是"累加式节流"有没有写对 —— 写成 now + 周期会掉到 48 Hz。
-     *      必须放在单帧测试之前：节流状态是从 0 起步的。 */
-    g_tick = 1000;
-    g_tx_count = 0;
+    /* ⑥ 发送节流：虚拟 1 秒、每 1 ms 调一次（真机主循环就是这么调的），
+     *    默认周期 20 ms → 正好 50 帧；每帧 39 B = 6 片 → 300 片。 */
+    g_tx_frags.clear();
+    g_tx_ids.clear();
+    g_mailboxes_busy = false;
+    RefreshMailboxes();
     for (int i = 0; i < 1000; i++)
     {
-        g_tick = 1000 + (uint32_t)i;
+        g_tick = 1000U + (uint32_t)i;
         manifold.TIM_10ms_Send_PeriodElapsedCallback();
     }
-    printf("TX_RATE_1S %d\n", g_tx_count);
+    printf("TX_RATE_1S %u\n", manifold.Get_Tx_Frame_Count());
+    printf("TX_FRAGS_1S %u\n", (unsigned)g_tx_frags.size());
+    {
+        bool ids_ok = true;
+        for (size_t i = 0; i < g_tx_ids.size(); ++i)
+        {
+            if (g_tx_ids[i] != 0x311U)
+            {
+                ids_ok = false;
+            }
+        }
+        printf("TX_IDS_OK_1S %d\n", ids_ok ? 1 : 0);
+    }
 
-    /* ④ 发一帧 cmd 2，和 PC 侧编码器逐字节比 */
+    /* ⑦ 发一帧 cmd 2（VER 7 全部字段），和 PC 侧编码器逐字节比 */
+    g_tx_frags.clear();
+    g_tx_ids.clear();
     manifold.Set_Bullet_Speed(15.5f);
-    manifold.Set_Heat(42.25f);
     manifold.Set_Dial_Ready(1);
     manifold.Set_Mode(2);
-    manifold.Set_Enemy_HP(600);
     manifold.Set_Shoot_Count(1234);
     manifold.Set_Gun_Yaw(12.5f);
     manifold.Set_Gun_Pitch(-3.25f);
-    // VER 3 新增：相机自运动补偿 + 摩擦轮转速
-    manifold.Set_Chassis_Velocity_X(1.5f);
-    manifold.Set_Chassis_Velocity_Y(-0.5f);
-    manifold.Set_Chassis_Velocity_Z(3.0f);
-    g_tick = 600000;
-    g_tx_count = 0;
-    manifold.TIM_10ms_Send_PeriodElapsedCallback();
-    printf("TX_FRAMES %d\n", g_tx_count);
-    hexdump(g_tx, "TX_HEX");
-
-    /* ⑤ 缓冲溢出：一次喂进超过内部缓冲容量的数据。
-     *    驱动那边正常不会发生（DMA 缓冲只有 256 字节），
-     *    但这里要保证：不会崩、不会写飞、之后还能继续正常收帧。 */
+    manifold.Set_Cam_Velocity_X(1.5f);
+    manifold.Set_Cam_Velocity_Y(-0.5f);
+    manifold.Set_Cam_Velocity_Z(3.0f);
+    const uint32_t tx_before = manifold.Get_Tx_Frame_Count();
+    for (int i = 0; i < 32 && manifold.Get_Tx_Frame_Count() == tx_before; ++i)
     {
-        std::vector<uint8_t> huge(600, 0x5A);
-        manifold.UART_RxCpltCallback(huge.data(), (uint16_t)600);
-
-        Struct_RM_VisionToEc v;
-        memset(&v, 0, sizeof(v));
-        v.yaw_deg = 7.5f;
-        v.pitch_deg = -1.25f;
-        v.valid = 1;
-        v.seq = 200;
-        v.ts_ms = 999;
-        uint8_t frame[128];
-        uint16_t n = rm_proto_encode(RM_CMD_VISION_TO_EC, RM_VER_VISION_TO_EC,
-                                     (const uint8_t *)&v, (uint16_t)sizeof(v),
-                                     frame, sizeof(frame));
-        manifold.UART_RxCpltCallback(frame, n);
-        printf("OVERFLOW_SEQ %u\n", manifold.Get_Vision_Seq());
-        printf("OVERFLOW_YAW %.9g\n", (double)manifold.Get_Vision_Yaw_Command());
+        g_tick = 600000U + (uint32_t)i;
+        manifold.TIM_10ms_Send_PeriodElapsedCallback();
+    }
+    printf("TX_FRAMES %u\n", manifold.Get_Tx_Frame_Count() - tx_before);
+    printf("TX_FRAG_COUNT %u\n", (unsigned)g_tx_frags.size());
+    {
+        bool ok = (g_tx_frags.size() > 0U) && (g_tx_frags.size() == g_tx_ids.size());
+        for (size_t i = 0; i < g_tx_frags.size(); ++i)
+        {
+            if (g_tx_frags[i].size() != 8U || g_tx_frags[i][0] != (uint8_t)i)
+            {
+                ok = false;
+            }
+            if (g_tx_ids[i] != 0x311U)
+            {
+                ok = false;
+            }
+        }
+        /* VER 7 整帧 39 B：第 6 片 idx=5，Data[1..4] 有效，Data[5..7] 补 0 */
+        if (g_tx_frags.size() == 6U &&
+            (g_tx_frags[5][5] != 0U || g_tx_frags[5][6] != 0U || g_tx_frags[5][7] != 0U))
+        {
+            ok = false;
+        }
+        printf("TX_FRAG_ORDER_OK %d\n", ok ? 1 : 0);
+    }
+    {
+        const std::vector<uint8_t> tx_frame = reassemble_tx(g_tx_frags.size());
+        hexdump(tx_frame, "TX_HEX");
     }
 
-    /* ⑥ 载荷长度不符：发一个"字段不全"的 cmd1（只给 20 字节载荷）。
-     *    必须整帧丢掉并计数 —— 不能把缺字段的载荷当完整帧解，
-     *    那样后面所有字段都是错位的，比丢帧危险得多。
-     *    （CRC 是按实际字节算的，所以长度不对时 CRC 照样能通过，只能靠长度检查兜。） */
+    /* ⑧ 邮箱被电机命令帧占满：分片不入队，到下一个周期记 Tx_Skipped_Count；
+     *    邮箱恢复后，挂起的那一帧还能完整发出去。 */
     {
-        uint8_t short_payload[20];
-        memset(short_payload, 0x11, sizeof(short_payload));
-        uint8_t frame[64];
-        uint16_t n = rm_proto_encode(RM_CMD_VISION_TO_EC, RM_VER_VISION_TO_EC,
-                                     short_payload, (uint16_t)sizeof(short_payload),
-                                     frame, sizeof(frame));
-        uint16_t seq_before = manifold.Get_Vision_Seq();
-        manifold.UART_RxCpltCallback(frame, n);
-        printf("SHORT_ACCEPTED %d\n", (manifold.Get_Vision_Seq() != seq_before) ? 1 : 0);
-        printf("LENGTH_MISMATCH %u\n", manifold.Get_Length_Mismatch_Count());
+        g_mailboxes_busy = true;
+        RefreshMailboxes();
+        g_tx_frags.clear();
+        g_tx_ids.clear();
+        const uint32_t skipped_before = manifold.Get_Tx_Skipped_Count();
+        for (int i = 0; i < 100; ++i)
+        {
+            g_tick = 600100U + (uint32_t)i;
+            manifold.TIM_10ms_Send_PeriodElapsedCallback();
+        }
+        printf("TX_SKIPPED_BUSY_NONZERO %d\n",
+               (manifold.Get_Tx_Skipped_Count() > skipped_before) ? 1 : 0);
+        printf("TX_SENT_WHEN_BUSY %u\n", (unsigned)g_tx_frags.size());
+        g_mailboxes_busy = false;
+        RefreshMailboxes();
+        const uint32_t done_before = manifold.Get_Tx_Frame_Count();
+        for (int i = 0; i < 40 && manifold.Get_Tx_Frame_Count() == done_before; ++i)
+        {
+            g_tick = 600200U + (uint32_t)i;
+            manifold.TIM_10ms_Send_PeriodElapsedCallback();
+        }
+        printf("TX_RECOVERED %d\n", (manifold.Get_Tx_Frame_Count() > done_before) ? 1 : 0);
     }
 
     return 0;

@@ -1,4 +1,6 @@
-// trt_module.cpp —— TensorRT 10 推理 + YOLO26-pose 解码
+// trt_module.cpp —— 旧版参考检测器实现：TensorRT 10 推理 + YOLO26-pose 解码
+// 主循环默认检测器已改为 owl_detector.cpp（OWL-ViT 提案 + OpenCV 装甲板精修），
+// 默认工厂 make_default_detector() 也移到那里；本文件保留 TrtModule 供对照/显式回退。
 #include "trt_module.h"
 
 #include <NvInfer.h>
@@ -152,8 +154,8 @@ bool TrtModule::preprocess(const unsigned char* bgr, int w, int h, int step,
 }
 
 std::vector<Detection> TrtModule::postprocess(const float* out, int num_anchors,
-                                             const LetterboxInfo& lb, int img_w, int img_h,
-                                             const InferOptions& opt) {
+                                              const LetterboxInfo& lb, int img_w, int img_h,
+                                              const DetectOptions& opt) {
   const int nc = opt.num_classes;
   const int kpt_dim = 4 * 3;                   // 4 个点 × (x,y,conf)
   const int row_box = 0, row_cls = 4, row_kpt = 4 + nc;
@@ -233,8 +235,8 @@ std::vector<Detection> TrtModule::postprocess(const float* out, int num_anchors,
 }
 
 std::vector<Detection> TrtModule::detect(const unsigned char* bgr, int width, int height,
-                                        int step, const InferOptions& opt,
-                                        InferTiming* timing) {
+                                        int step, const DetectOptions& opt,
+                                        DetectTiming* timing) {
   if (!ok()) return {};
   const float t0 = now_ms();
   LetterboxInfo lb;

@@ -26,7 +26,7 @@ struct VisionToEc {
   float distance = 0.f;           // 目标距离 m
   float omega_deg_s = 0.f;        // 目标角速度
   uint8_t valid = 0;              // 1 = 有有效目标
-  uint8_t mode = 0;               // 0=MANUAL 1=ASSIST 2=AUTO
+  uint8_t mode = 0;               // 回显当前档位（取自 ec_to_vision.mode）：2=AUTO 1=ASSIST 0=OFF
   uint8_t target_id = 255;        // 目标板号
   uint8_t flags = 0;              // bit0 灰板 / bit1 自旋 / bit2 未补偿自运动
   uint16_t seq = 0;
@@ -43,7 +43,7 @@ struct VisionToEc {
 struct EcToVision {
   float v0 = 0.f;                 // 实测弹速 m/s
   uint8_t dial_ready = 0;
-  uint8_t mode = 0;
+  uint8_t mode = 0;               // C 板当前实际档位：2=AUTO 1=ASSIST 0=OFF（X 键循环，上电默认 2）
   uint16_t shoot_count = 0;
   float gun_yaw_deg = 0.f;        // 云台真实角度（标外参用）
   float gun_pitch_deg = 0.f;
@@ -82,6 +82,10 @@ struct AssistToEc {
   // 两台相机位置不同，要画在图传画面上得先把 3D 点投影到图传相机。
   // 标定没做就老老实实发 0，别报一个画不准的坐标。
   uint8_t px_frame = 0;
+  // VER 3 新增：1 = Jetson 判定“按当前实际云台姿态，此刻开火会命中”。
+  // 由 pipeline_main 的 io 线程结合电控回传的 gun_yaw/gun_pitch 与辅助标记算出来；
+  // 0 = 不会命中 / 无目标 / 数据过期。只是提示，不代替电控的开火裁决。
+  uint8_t will_hit = 0;
 };
 
 // ---------------------------------------------------------------- 调试帧
@@ -94,7 +98,7 @@ struct DebugDet {
 struct DebugFrame {
   uint16_t seq = 0;
   uint32_t ts_ms = 0;
-  uint8_t mode = 0;
+  uint8_t mode = 0;               // C 板当前档位；0（OFF）时本帧 valid/fire_ready 置 0、不投影目标标记
   uint8_t valid = 0;
   uint16_t n_det = 0;
   float yaw_deg = 0.f;
@@ -152,7 +156,7 @@ enum class OutputMode { kPosition = 0, kVelocity = 1 };
 
 struct LinkConfig {
   bool enabled = false;
-  std::string device;        // 串口设备
+  std::string device;        // 串口设备（serial）或 SocketCAN 接口名（can，如 can0）
   int baud = 460800;
   double tx_hz = 50.0;
   int heartbeat_ms = 100;
@@ -174,7 +178,7 @@ struct LinkConfig {
 
 LinkConfig load_link_config(const cfg::Config& c, const std::string& section);
 
-// 按配置造一条通道（后端 serial/udp/file）
+// 按配置造一条通道（后端 can/serial/udp/file）；当前平台不支持 can 时返回 nullptr
 std::unique_ptr<Channel> make_link(const std::string& name, const LinkConfig& lc);
 
 }  // namespace tx

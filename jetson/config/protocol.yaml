@@ -130,18 +130,18 @@
 #  ③ 加字段一定加在末尾。插中间会让后面所有字段的偏移整体后移，
 #     而接收端是按顺序读的，插中间等于把后面所有字段都改错了。
 #
-#  最后更新：2026-10-31（enemy_hp u8→u16，ec_to_vision 升到 ver 2）
+#  最后更新：2026-12-29（assist_to_ec 末尾加 will_hit，升到 VER 3）
 # ═══════════════════════════════════════════════════════════════════════════
 
 
 # ─────────────────────────────────────────────────────────── 元信息
 # 给人看 + 给工具判断版本，编解码逻辑不读这些值。
 meta:
-  version: 6              # 整份文件的版本（跟单帧的 ver 不是一回事：
+  version: 7              # 整份文件的版本（跟单帧的 ver 不是一回事：
                           # 这个是"这份定义"的版本，改结构时 +1 便于追溯）
   crc: CCITT-FALSE        # 校验算法名。具体参数见上面文件头的 CRC 参数
   endian: little          # 字节序：全小端
-  updated: '2026-12-27'   # 最后修改日期（v6：ec_to_vision 的 chassis_v 改名 cam_v，升 VER 7）
+  updated: '2026-12-29'   # 最后修改日期（v7：assist_to_ec 末尾加 will_hit，升 VER 3）
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -198,7 +198,7 @@ frames:
       - name: mode
         type: u8
         unit: ''
-        desc: 视觉建议的档位 0=MANUAL 1=ASSIST 2=AUTO。 这只是建议，实际档位由电控/操作手决定（按键接在 C 板上）
+        desc: 回显 C 板当前实际档位（取自 ec_to_vision.mode）：2=AUTO 1=ASSIST 0=OFF。 档位由 C 板决定（X 键循环 2→1→0→2，上电默认 2），视觉不裁决； 当前模式 0（OFF）时视觉只发 valid=0 的安全心跳（distance=0、omega=0、target_id=255、fire_ready=0、flags=0、角速度 0，yaw/pitch 填最近回传的真实云台角或 0），不发 assist_to_ec
       - name: target_id
         type: u8
         unit: ''
@@ -257,7 +257,7 @@ frames:
       - name: mode
         type: u8
         unit: ''
-        desc: C 板当前实际档位 0=MANUAL 1=ASSIST 2=AUTO。 视觉会把它放进调试帧，方便复盘"当时是不是自动档"
+        desc: C 板当前实际档位 2=AUTO（默认，视觉云台接管+检测+瞄准辅助） 1=ASSIST（只检测+辅助，云台角由 C 板忽略，电控手动云台） 0=OFF（不输出目标、不发 assist_to_ec，只按 tx_hz 发 valid=0 心跳，电控手动云台）。 X 键在 C 板循环 2→1→0→2，视觉掉线等效 0 且 X 无效；视觉按它门控 io 输出，并回显到 vision_to_ec.mode / debug_frame.mode
       - name: shoot_count
         type: u16
         unit: ''
@@ -306,10 +306,11 @@ frames:
   #   · 0x0310 的数据段 300 字节、频率上限 50 Hz —— 15 KB/s，只够传坐标数字。
   #
   # 频率：transport.ec.assist_hz（默认 25 Hz）
-  # 固定区：52 字节 → 整帧 59 字节
+  # ⚠ VER 2 → 3：末尾追加 will_hit（u8）——Jetson 判定“当前开火会命中”的信号
+  # 固定区：54 字节 → 整帧 61 字节（9 片）
   - name: assist_to_ec
     cmd: 3
-    ver: 2
+    ver: 3
     desc: 视觉 → C 板：给操作手的提示数据（标记坐标 + 数字），供 C 板转发到图传链路
     fields:
       - name: seq
@@ -380,6 +381,11 @@ frames:
         type: u8
         unit: ''
         desc: 上面那三个像素坐标在哪台相机的画面坐标系里。0=视觉相机（工业相机 1440×1080，现在发的就是这个）；1=图传相机（官方 720P，做完双目外参标定才用）。两台相机位置不同，要把标记画在图传画面上得先用「视觉相机→图传相机」的相对位姿 + 图传相机内参把点投影过去。标定没做前只能发 0，标好改发 1，操作手端按这一位换算法；尺寸看 img_w/img_h
+      # ── VER 3 追加（加在末尾）────────────────────────────────────
+      - name: will_hit
+        type: u8
+        unit: ''
+        desc: 1 = Jetson 判定“按当前实际云台姿态（电控回传的 gun_yaw_deg/gun_pitch_deg），此刻开火会命中”；0 = 不会命中 / 无目标 / 数据过期无法判断。判据（assist.cpp::will_hit_now）：用当前云台角算出弹道在目标深度平面的落点，落点与目标预测命中位置 tgt_cam 的横向、纵向偏差都在装甲板半宽/半高（armor.half_w / armor.half_h）以内，并且目标有效、非外推帧、距离/转速满足开火条件。它是给电控/操作手判断“现在扣扳机能不能中”的提示，不代替电控的开火许可与扳机逻辑。
 
   # ───────────────────────────────────────────── 监看通道：视觉 → PC
   #
@@ -414,7 +420,7 @@ frames:
       - name: mode
         type: u8
         unit: ''
-        desc: C 板当前档位 0=MANUAL 1=ASSIST 2=AUTO（从 ec_to_vision 抄过来的）
+        desc: C 板当前实际档位 2=AUTO 1=ASSIST 0=OFF（回显 ec_to_vision.mode）；g_ec_mode 为 0 时本帧 valid/fire_ready 置 0、不投影目标标记
       - name: valid
         type: u8
         unit: ''

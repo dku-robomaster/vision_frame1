@@ -1,0 +1,31 @@
+{
+  "format": "rm_owl_text_embeds_v1",
+  "mode": "armor",
+  "model": "google/owlvit-base-patch32",
+  "prompts": [
+    "a robot vehicle with a white number and glowing LED lights",
+    "a robot vehicle with glowing lights on both sides of a white number",
+    "a robot vehicle with glowing lights in a competition",
+    "a glowing robot vehicle in a competition"
+  ],
+  "thresholds": [
+    0.085,
+    0.085,
+    0.085,
+    0.085
+  ],
+  "embed_file": "owl_text_armor.bin",
+  "embed_dtype": "float32",
+  "embed_layout": "row-major [Q,512]",
+  "embed_dim": 512,
+  "num_prompts": 4,
+  "embed_md5": "393f97bc4eac9368abc13f165334fa35",
+  "nms_iou": 0.55,
+  "max_area_frac": 0.62,
+  "min_box_px": 16,
+  "max_props": 4,
+  "max_targets": 6,
+  "subpixel": false,
+  "source": "TARGET_PROMPTS['armor'] in /home/robomaster/owlvit/owl_targets.py",
+  "created": "2026-12-29T22:09:46"
+}

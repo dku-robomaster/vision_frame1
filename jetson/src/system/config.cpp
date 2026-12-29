@@ -582,14 +582,14 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"pipeline.save_every", "每几帧存一张", true},
       // ---- 传输 ----
       {"transport.ec.enabled", "电控链路开关", true},
-      {"transport.ec.device", "电控串口设备", true},
-      {"transport.ec.baud", "电控波特率", true},
+      {"transport.ec.device", "电控设备（can 模式为 SocketCAN 接口名如 can0；serial 模式为串口设备）", true},
+      {"transport.ec.baud", "电控串口波特率（仅 serial 模式）", true},
       {"transport.ec.tx_hz", "电控发送频率 Hz", true},
       {"transport.ec.heartbeat_ms", "心跳间隔 ms", true},
       {"transport.ec.timeout_ms", "看门狗阈值 ms", true},
       {"transport.ec.output_mode", "位置环/速度环", true},
       {"transport.ec.assist_hz", "操作手提示帧频率 Hz", true},
-      {"transport.ec.mode", "后端 serial/file（不支持 udp）", true},
+      {"transport.ec.mode", "后端 can/serial/file（不支持 udp）", true},
       {"transport.ec.file_path", "文件模式路径", true},
       // ---- 传输：监看通道（Jetson → PC，2026-11-20 接回）----
       // 这条链路和 C 板那条互不相干；写全了才能在 PC 上看叠加画面（--mode stream）。

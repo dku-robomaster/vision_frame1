@@ -46,14 +46,15 @@ struct MpcConfig {
   double f_rate = 0.2;        // 终端角速度权重
 
   // 硬限幅（WMJAimer 没做，这里补上）
-  double max_yaw_rate = 6.0;    // rad/s ≈ 344°/s（RM 小云台实测能力 300~500°/s）
-  double max_pitch_rate = 4.0;  // rad/s ≈ 229°/s
-  double max_yaw_acc = 60.0;    // rad/s²
-  double max_pitch_acc = 40.0;  // rad/s²
-  double yaw_min = -1.30;       // rad，机械限位
-  double yaw_max = 1.30;
-  double pitch_min = -0.35;
-  double pitch_max = 0.55;
+  // 2026-12-29 对齐 C/Infantry_v2/USER_Files/params.yaml（默认值同 rm_config.yaml）
+  double max_yaw_rate = 4.0;    // rad/s ≈ 229.2°/s，= gimbal_angle_omega_max（位置环输出上限），≤ yaw_max_omega 6.5
+  double max_pitch_rate = 3.4;  // rad/s ≈ 194.8°/s，= gimbal_pitch_max_omega，≤ angle_omega_max 4.0
+  double max_yaw_acc = 60.0;    // rad/s²（< 电控 yaw_omega_slew_rate 300）
+  double max_pitch_acc = 40.0;  // rad/s²（< 电控 omega_slew_rate 120；限位墙限速 35 由电控层执行）
+  double yaw_min = -3.141592653589793;   // rad = -π；电控 yaw 无绝对限位，覆盖 atan2 值域 ±π
+  double yaw_max = 3.141592653589793;    // rad = +π
+  double pitch_min = -0.5235987755982988;  // rad = -30°；电控 pitch_op_min_angle（相对底盘水平）
+  double pitch_max = 0.5235987755982988;   // rad = +30°；电控 pitch_op_max_angle
   double max_step_angle = 0.10;  // rad，每帧最大角度变化（斜率限制）
 };
 

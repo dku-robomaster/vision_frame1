@@ -1,0 +1,160 @@
+// owl_detector_test.cpp —— OWL+OpenCV 检测器单图 / 帧率验证工具
+//
+// 用法：
+//   ./rm_owl_detector_test --engine models/encoder_512_fp16.engine --image ~/owlvit/100.jpg
+//                          [--iters 30] [--conf 0.085] [--subpixel] [--draw /tmp/owl_draw.jpg]
+//
+// 输出每条检测的 class_id / 名称 / conf / 四角点 / bbox，以及平均 pre/infer/post 耗时与 FPS。
+// 不带敌方颜色过滤，方便核对蓝/红两块板；下游 aimer 才会按 aimer.ours 过滤。
+#include <opencv2/opencv.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "detector.hpp"
+#include "owl_detector.hpp"
+#include "types.h"
+
+namespace {
+double now_ms() {
+  using namespace std::chrono;
+  return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string engine = "models/encoder_512_fp16.engine";
+  std::string image_path;
+  std::string draw_path;
+  int iters = 30;
+  float conf = 0.085f;
+  bool subpixel = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto next = [&](const char* what) -> std::string {
+      if (i + 1 >= argc) { std::cerr << "[error] " << what << " 缺参数" << std::endl; std::exit(2); }
+      return argv[++i];
+    };
+    if (a == "--engine") engine = next("--engine");
+    else if (a == "--image") image_path = next("--image");
+    else if (a == "--iters") iters = std::stoi(next("--iters"));
+    else if (a == "--conf") conf = std::stof(next("--conf"));
+    else if (a == "--draw") draw_path = next("--draw");
+    else if (a == "--subpixel") subpixel = true;
+    else if (a == "--help" || a == "-h") {
+      std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
+                   " [--conf 0.085] [--subpixel] [--draw out.jpg]" << std::endl;
+      return 0;
+    } else {
+      std::cerr << "[error] 未知参数 " << a << std::endl;
+      return 2;
+    }
+  }
+  if (image_path.empty()) {
+    std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
+                 " [--conf 0.085] [--subpixel] [--draw out.jpg]" << std::endl;
+    return 2;
+  }
+  if (subpixel) setenv("RM_OWL_SUBPIXEL", "1", 1);
+
+  cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
+  if (img.empty()) {
+    std::cerr << "[error] 读不到图片：" << image_path << std::endl;
+    return 1;
+  }
+
+  auto detector = rm::make_default_detector();
+  if (!detector) {
+    std::cerr << "[error] make_default_detector() 返回空" << std::endl;
+    return 1;
+  }
+  std::cout << "[test] 加载检测器 " << detector->name() << " engine=" << engine << std::endl;
+  if (!detector->load(engine) || !detector->ok()) {
+    std::cerr << "[error] 检测器 load 失败" << std::endl;
+    return 1;
+  }
+  const auto* owl = dynamic_cast<const rm::OwlDetector*>(detector.get());
+  if (owl) {
+    std::cout << "[test] text_meta=" << owl->text_meta_path() << " text_embed=" << owl->text_embed_path()
+              << " prompts=" << owl->prompts().size() << " thresholds=" << owl->thresholds().size() << std::endl;
+  }
+
+  rm::DetectOptions opt;
+  opt.conf_thres = conf;
+  rm::DetectTiming tm;
+  std::vector<rm::Detection> dets;
+  for (int i = 0; i < 3; ++i) {
+    dets = detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
+  }
+  double sum_pre = 0, sum_inf = 0, sum_post = 0;
+  const int n = std::max(1, iters);
+  const double t_wall0 = now_ms();
+  for (int i = 0; i < n; ++i) {
+    dets = detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
+    sum_pre += tm.pre_ms; sum_inf += tm.infer_ms; sum_post += tm.post_ms;
+  }
+  const double wall = now_ms() - t_wall0;
+  const double avg_total = (sum_pre + sum_inf + sum_post) / n;
+
+  std::printf("\n== image %s  %dx%d  detector=%s\n", image_path.c_str(), img.cols, img.rows,
+              detector->name());
+  std::printf("== iterations=%d  avg pre %.2f ms  infer %.2f ms  post %.2f ms  sum %.2f ms  -> %.1f fps"
+              "  (wall %.1f fps)\n",
+              n, sum_pre / n, sum_inf / n, sum_post / n, avg_total,
+              avg_total > 0 ? 1000.0 / avg_total : 0.0, n * 1000.0 / wall);
+  std::printf("== detections=%zu\n", dets.size());
+  for (size_t i = 0; i < dets.size(); ++i) {
+    const auto& d = dets[i];
+    const char* name = (d.class_id >= 0 && d.class_id < rm::kNumClasses) ? rm::kClassNames[d.class_id] : "?";
+    std::printf("  det[%zu] class=%d(%s) conf=%.3f bbox=[%.1f, %.1f, %.1f, %.1f]\n", i,
+                d.class_id, name, d.conf, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]);
+    std::printf("         pts=[(%.2f,%.2f), (%.2f,%.2f), (%.2f,%.2f), (%.2f,%.2f)]\n",
+                d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y, d.pts[2].x, d.pts[2].y,
+                d.pts[3].x, d.pts[3].y);
+  }
+  // 便于脚本比对的单行 JSON
+  std::printf("JSON {\"image\":\"%s\",\"width\":%d,\"height\":%d,\"detector\":\"%s\",\"dets\":[",
+              image_path.c_str(), img.cols, img.rows, detector->name());
+  for (size_t i = 0; i < dets.size(); ++i) {
+    const auto& d = dets[i];
+    std::printf("%s{\"class_id\":%d,\"name\":\"%s\",\"conf\":%.4f,\"pts\":[[%.2f,%.2f],[%.2f,%.2f],"
+                "[%.2f,%.2f],[%.2f,%.2f]],\"bbox\":[%.1f,%.1f,%.1f,%.1f]}",
+                i ? "," : "", d.class_id,
+                (d.class_id >= 0 && d.class_id < rm::kNumClasses) ? rm::kClassNames[d.class_id] : "?",
+                d.conf, d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y, d.pts[2].x, d.pts[2].y,
+                d.pts[3].x, d.pts[3].y, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]);
+  }
+  std::printf("]}\n");
+
+  if (!draw_path.empty()) {
+    cv::Mat vis = img.clone();
+    for (const auto& d : dets) {
+      cv::rectangle(vis, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
+                    cv::Point(static_cast<int>(d.bbox[2]), static_cast<int>(d.bbox[3])),
+                    cv::Scalar(0, 255, 255), 2);
+      for (int k = 0; k < 4; ++k) {
+        cv::circle(vis, cv::Point(static_cast<int>(d.pts[k].x), static_cast<int>(d.pts[k].y)), 5,
+                   k == 0 ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), -1);
+        cv::putText(vis, std::to_string(k), cv::Point(static_cast<int>(d.pts[k].x) + 5,
+                    static_cast<int>(d.pts[k].y) - 3), cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                    cv::Scalar(0, 255, 0), 1);
+      }
+      const char* name = (d.class_id >= 0 && d.class_id < rm::kNumClasses) ? rm::kClassNames[d.class_id] : "?";
+      cv::putText(vis, cv::format("%s %.3f", name, d.conf),
+                  cv::Point(static_cast<int>(d.bbox[0]), std::max(16, static_cast<int>(d.bbox[1]) - 6)),
+                  cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 255), 2);
+    }
+    if (!cv::imwrite(draw_path, vis)) {
+      std::cerr << "[warn] 写图失败：" << draw_path << std::endl;
+    } else {
+      std::cout << "[test] 可视化已存: " << draw_path << std::endl;
+    }
+  }
+  return 0;
+}

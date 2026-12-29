@@ -19,7 +19,7 @@
 #  单位约定：名字里带单位后缀，_mm 毫米 / _m 米 / _deg 度 / _ms 毫秒 / _s 秒 / _us 微秒
 #           角度对外一律用度，算法内部自己转弧度（代码里有 57.29578 和 0.01745329）
 #
-#  最后更新：2026-10-31
+#  最后更新：2026-12-29
 # ═══════════════════════════════════════════════════════════════════════════
 
 
@@ -29,7 +29,7 @@ meta:
   version: 2              # 参数表结构版本。**改结构**（加段、删段、改键名）时 +1，
                           # 只改数值不用动它。用来判断"这份配置是不是跟新代码配套"
                           # 2 = 加了 transport.ec.output_mode（位置环/速度环开关）
-  updated: '2026-10-31'   # 最后修改日期。排错时先看这个，能判断配置是不是旧的
+  updated: '2026-12-29'   # 最后修改日期。排错时先看这个，能判断配置是不是旧的
   note: 参数总源。改完记得提交到 git。   # 备注，随便写
 
 
@@ -242,10 +242,15 @@ ballistics:
                           # 影响的是"远处要多抬多少"，近距离几乎无所谓
   gravity: 9.81           # 重力加速度（米/秒²）。一般不用改。
                           # 在西藏/高原比赛可以改成 9.79，实际影响极小
-  min_pitch_deg: -8.0     # 允许的最低俯仰角（度）。低于这个的弹道解会被钳到边界，
-                          # 配合下面的 max 一起防止解算出"打到天上/打到地上"的荒唐角度
-  max_pitch_deg: 20.0     # 允许的最高俯仰角（度）。云台机械上限 + 安全余量。
-                          # ⚠ 设太小会导致近距离目标"怎么抬都不够"，解不出有效角度
+  min_pitch_deg: -30.0    # 允许的最低俯仰角（度）。2026-12-29 对齐电控：
+                          #   C/Infantry_v2/USER_Files/params.yaml:426 pitch_op_min_angle: -30deg
+                          #   = -0.5235987756 rad（相对底盘水平，抬头为正）。
+                          #   电控 crt_gimbal.cpp:237-238 把 pitch 目标钳在操作窗口 ±30° 内。
+  max_pitch_deg: 30.0     # 允许的最高俯仰角（度）。对齐 params.yaml:428 pitch_op_max_angle: 30deg。
+                          #   机械保护是 params.yaml:422/424 的 [-1.317, +0.853] rad（-75.5°~+48.9°），
+                          #   在操作窗口之外，只作电控最后的防撞兜底，不能当视觉可用范围。
+                          #   旧值 -8/+20 是旧的"机械上限+余量"占位，已作废。
+                          # ⚠ 设太小会导致近距离/高目标"怎么抬都不够"，解算被钳在边界
   delays_ms:              # 全链延迟补偿：算出角度到弹丸真的出膛，中间有这么多毫秒，
                           # 目标在这段时间里还在动，所以要提前瞄（打提前量）
     vision: 30.0          # 曝光 + 传输 + 推理 + 解算的视觉侧总延迟（毫秒）。
@@ -323,34 +328,66 @@ mpc:
   r_acc: 6.0e-6           # 加速度惩罚（动作平滑）。调大 → 动作更柔和但更迟钝
   f_angle: 2.0            # 终端角度权重（预测窗末端的精度）。调大 → 更看重"最后对得准"
   f_rate: 0.2             # 终端角速度权重。调大 → 末端要求速度收敛（不甩过头）
-  max_yaw_rate: 6.0       # 偏航角速度上限（弧度/秒）≈ 344°/s。
-                          # RM 小云台实测能力 300~500°/s，取保守值
-  max_pitch_rate: 4.0     # 俯仰角速度上限（弧度/秒）≈ 229°/s
-  max_yaw_acc: 60.0       # 偏航角加速度上限（弧度/秒²）。体现电机扭矩能力
-  max_pitch_acc: 40.0     # 俯仰角加速度上限
+  # ── 速率/加速度：2026-12-29 对齐 C/Infantry_v2/USER_Files/params.yaml ──
+  # 电控摇杆最大目标角速度：yaw_max_omega=6.5 rad/s（:879，≈372.4°/s）、
+  #   pitch_max_omega=3.4 rad/s（:886，≈194.8°/s）。
+  # 但云台位置环（默认 output_mode=position，电控也只用 yaw_deg/pitch_deg）的
+  #   PID_Angle 输出限幅 angle_omega_max=4.0 rad/s（:645，两轴共用；
+  #   crt_gimbal.cpp:44/66 把它作为 PID_Angle 的 Out_Max），这是位置模式下
+  #   电控真正能跟上的最大角速度。所以 yaw 取 4.0（≤6.5），pitch 取 3.4（≤4.0 且 =pitch_max_omega）。
+  #   两者分别是 229.2°/s、194.8°/s；旧值 6.0/4.0 中 pitch 4.0 > 3.4，已改。
+  #   velocity 模式下发送的 yaw_rate_deg_s/pitch_rate_deg_s 同样受这两个上限钳位
+  #   （但当前电控云台固件只消费角度字段，默认必须用 position）。
+  max_yaw_rate: 4.0       # 偏航角速度上限（弧度/秒）≈ 229.2°/s。
+                          # = params.yaml:645 angle_omega_max 4.0（位置环纠偏速度上限）
+                          #   ≤ params.yaml:879 yaw_max_omega 6.5（手动摇杆上限）
+  max_pitch_rate: 3.4     # 俯仰角速度上限（弧度/秒）≈ 194.8°/s。
+                          # = params.yaml:886 pitch_max_omega 3.4 ≤ angle_omega_max 4.0
+  max_yaw_acc: 60.0       # 偏航角加速度上限（弧度/秒²）< 电控 yaw_omega_slew_rate 300（params.yaml:1000）
+  max_pitch_acc: 40.0     # 俯仰角加速度上限（弧度/秒²）< 电控 omega_slew_rate 120（params.yaml:994）。
+                          #   靠近 ±30° 窗沿时电控另按 pitch_limit_decel=35（params.yaml:437）的
+                          #   sqrt(2*35*d) 速度上限独立制动，视觉加速度不替代它。
   max_step_angle: 0.10    # 每帧最大角度变化（弧度）≈ 5.7°/帧。
-                          # 斜率限幅，防止单帧跳变把云台甩飞
-  yaw_min: -1.30          # 偏航机械限位左端（弧度）≈ -74.5°。★ 占位值，按实际机械改
-  yaw_max: 1.30           # 偏航机械限位右端（弧度）≈ +74.5°
-  pitch_min: -0.35        # 俯仰机械限位下沿（弧度）≈ -20°
-  pitch_max: 0.55         # 俯仰机械限位上沿（弧度）≈ +31.5°
+                          # 斜率限幅，防止单帧跳变把云台甩飞。mpc.cpp 实际每帧增量上限
+                          # 取 min(max_step_angle, max_rate*dt)：50 Hz（dt=0.02 s）下 yaw 4.0*0.02=0.08、
+                          # pitch 3.4*0.02=0.068，都小于 0.10，由速率上限主导。
+  # ── 角度边界：2026-12-29 对齐电控 ──
+  # yaw：电控无机械终点、可连续旋转（ita_gimbal_control.cpp:1227 "yaw 可 360 度转，不限"；
+  #   params.yaml:945 "yaw 没有机械终点"）。视觉 yaw 目标是 atan2(gx,gz) 的结果，
+  #   值域 (-π, π]；电控对视觉 yaw 做最近圈解缠（ita_gimbal_control.cpp:1178-1179），
+  #   所以这里不是机械限位，只是 MPC 内部状态允许覆盖的指令范围，取 ±π = ±180°。
+  #   ⚠ extrinsics.yaw_off_deg 当前为 0；若以后标定出非零偏置使解算值超出 ±π，
+  #     需把该边界放宽到 π+|yaw_off_deg|（或让上游先做最近圈解缠）。
+  yaw_min: -3.141592653589793   # 偏航指令下限（弧度）= -π ≈ -180°
+  yaw_max: 3.141592653589793    # 偏航指令上限（弧度）= +π ≈ +180°
+  # pitch：电控操作窗口是相对底盘水平 ±30°（params.yaml:426/428 pitch_op_min/max_angle = ∓30deg，
+  #   gimbal_test_config.h:60-61），crt_gimbal.cpp:222-245 Gimbal_Pitch_Target_Manager 和
+  #   :478-479 把目标钳在 [-30°, +30°] 内。视觉接管时电控关掉 world frame
+  #   （ita_gimbal_control.cpp:676-678 Set_Pitch_World_Frame(0)），视觉 pitch 按相对底盘
+  #   软件角解释（:822-823、:864-876），与电控 Get_Now_Pitch_Angle()（相对底盘水平，
+  #   抬头为正，零位=真实水平）同域，所以视觉侧也直接取 ±30° = ±π/6 rad。
+  #   pitch_recover_margin=0.15、pitch_limit_margin=0.05（params.yaml:430/432）在当前
+  #   固件只有宏定义没有使用（GIMBAL_TEST_PITCH_RECOVER_MARGIN/LIMIT_MARGIN 仅见
+  #   params_generated.h 与 gimbal_test_config.h），不据此缩边界；机械保护
+  #   [-1.317, +0.853] rad 在 ±30° 之外，只是电控兜底。
+  pitch_min: -0.5235987755982988  # 俯仰指令下限（弧度）= -30° ≈ -0.5236 rad
+  pitch_max: 0.5235987755982988   # 俯仰指令上限（弧度）= +30° ≈ +0.5236 rad
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  九、模型
 # ═══════════════════════════════════════════════════════════════════════════
 model:
-  engine: best_fp16.engine  # TensorRT 引擎文件名（在 ~/rm_vision/ 下）。
-                            # ⚠ engine 和"芯片型号 + TensorRT 版本"绑定，
-                            # 换了板子/升了 TRT 就要在板子上重新编（pc/deploy/build_engine_jetson.py）
-  input_size: 640           # 网络输入边长（像素）。改这个必须同时换 engine，
-                            # 因为 engine 是把尺寸烤进去的
-  conf_thres: 0.25          # 置信度阈值。调低 → 检出更多（包括误检）；
-                            # 调高 → 更干净但远处小目标会丢
-  nms_iou: 0.45             # NMS 的 IoU 阈值。两块装甲板靠得近时，
-                            # 太大会把两块合成一块，太小会把一块拆成两块
-  num_classes: 14           # 类别数（B1..B5,BO,BS,R1..R5,RO,RS）。
-                            # 必须和训练时一致，否则解码全乱
+  # 默认检测器：OWL-ViT TensorRT 提案 + OpenCV 装甲板精修（owl_detector.cpp）。
+  # engine 是 OWL encoder（输入 [1,3,512,512]）；同目录需有 owl_text_armor.json + owl_text_armor.bin
+  # （由 tools/gen_owl_text_embed.py 生成）。相对路径按启动目录算；在 ~/rm_vision/jetson 下启动。
+  # ⚠ engine 与芯片型号 + TensorRT 版本绑定；旧的 YOLO best_fp16.engine 仍保留供 TrtModule 对照。
+  engine: models/encoder_512_fp16.engine
+  input_size: 512           # OWL encoder 固定输入边长 512（engine 里烤死；DetectOptions.input_w 对 OWL 不生效）
+  conf_thres: 0.085         # OWL 全局最低分下限：每条提示词实际阈值取 owl_text_armor.json 的 thresholds
+                            # 与此值的较大者。调高 → 更干净但远处小目标会丢
+  nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_armor.json（默认 0.55）
+  num_classes: 14           # 类别编号仍按 types.h：0..13；OWL 装甲板只输出 6=BS（蓝）/ 13=RS（红）
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -431,26 +468,24 @@ pipeline:
 #  两条链路用**同一套帧结构**，只是命令字不同（cmd 1/2 vs cmd 16）。
 #  每条链路都能选后端：serial（真串口）/ udp / file（写文件，离线复盘用）
 transport:
-  ec:                     # ── Jetson ↔ C 板（电控）
-    mode: serial           # serial（真串口）/ file（写字节流，离线复盘用）
-                           # ★ 不支持 udp：C 板只有串口这一条物理线。
+  ec:                     # ── Jetson ↔ C 板（电控，CAN1 分片）
+    mode: can             # can（SocketCAN 分片）/ serial（旧串口）/ file（写字节流，离线复盘用）
+                           # ★ 不支持 udp：C 板只有 CAN 或串口这一条物理线。
                            #   要在 PC 上看画面走下面 transport.debug 那条 UDP。
-    enabled: true         # 是否启用这条链路。false = 完全不碰串口（纯视觉调试时关掉）
-    device: /dev/ttyTHS1  # 串口设备。**本项目用 40-pin 排针的 UART（pin 6/8/10）**：
-                          #   pin 6 = GND，pin 8 = UART_TX，pin 10 = UART_RX
-                          #   对应 /dev/ttyTHS1（设备树 serial@3100000 = UARTA）
-                          #   ⚠ 板子上还有 /dev/ttyTHS2（serial@3140000 = UARTE），别选错
-                          # 用 USB-TTL 转接的话才是 /dev/ttyUSB0
-    baud: 115200          # 波特率。41 字节 × 50 Hz + 60 字节 × 25 Hz ≈ 3.5 KB/s，
-                          # 115200（11.5 KB/s）够用。
-                          # ⚠ 两边必须一致，差一位都收不到数据。C 板那边在
-                          #   CubeMX 里配 USART3 时也要填 115200
+    enabled: true         # 是否启用这条链路。false = 完全不碰 CAN（纯视觉调试时关掉）
+    device: can0          # mode=can：SocketCAN 接口名（连 C 板 CAN1 的适配器，如 can0）
+                            #   上电配置 1 Mbps 并拉起：
+                            #     ip link set can0 up type can bitrate 1000000
+                            #   与 C 板一致：1 Mbps、11 位标准数据帧、DLC=8；
+                            #   总线两端各 120 Ω 终端电阻并共地。
+                            # mode=serial：旧 UART 设备（如 /dev/ttyTHS1），保留兼容。
+    baud: 115200          # 仅 mode=serial 用；mode=can 忽略（波特率在 ip link 里设 1 Mbps）
     tx_hz: 50             # 发送频率（Hz）。50 Hz = 每 20 ms 一帧。
                           # 太低电控的云台会一顿一顿；太高没必要还占带宽
     heartbeat_ms: 100     # 心跳间隔（毫秒）。"没有目标也照发帧"就是这个作用：
                           # 电控靠"连续收到帧"判断视觉还活着
     timeout_ms: 200       # 电控侧的看门狗阈值：超过这么久没收到视觉的帧，
-                          # 电控应该降级到手动。这个值也要写进电控那边
+                          # 电控应该降级到手动。
     output_mode: position # ★★ 位置环 / 速度环 —— **跟电控对齐的开关**
                           # position（默认）：发 yaw_deg / pitch_deg，电控用自己的 PID 转到位
                           # velocity        ：发 yaw_rate_deg_s / pitch_rate_deg_s，电控自己积分

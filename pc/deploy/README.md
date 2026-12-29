@@ -4,7 +4,7 @@
 | 脚本 | 做什么 | 备注 |
 | --- | --- | --- |
 | `deploy_jetson.py` | 把 `jetson\` 整份上传到 `~/rm_vision/jetson`（含 `docs\`、`models\`、`tools\`，只跳过 `build\` 和缓存），在板上 cmake 编译，可选跑一次推理。 | `--no-run` 只编译，`--clean` 清远端 build，`--host`/`RM_JETSON_HOST`。 |
-| `build_engine_jetson.py` | 把 `pc\models\best.onnx` 传到板子，用 trtexec 编成 FP16（或 `--fp32`）engine，测时延/吞吐，完成后把 `best_fp16.engine` 拉回 `jetson\models\`。 | 需要板端 trtexec；本脚本不会给 PC 生成可运行引擎。 |
+| `build_engine_jetson.py` | 把 `pc\models\best.onnx` 传到板子，用 trtexec 编成 FP16（或 `--fp32`）engine，测时延/吞吐，完成后把 `best_fp16.engine` 拉回 `jetson\models\`。 | 只用于旧 YOLO 对照引擎；当前默认的 OWL 引擎 `encoder_512_fp16.engine` 与文本 embedding `owl_text_armor.{bin,json}` 的板端生成/更换见 `jetson\README.md`（`tools/gen_owl_text_embed.py`）。需要板端 trtexec；本脚本不会给 PC 生成可运行引擎。 |
 | `probe_jetson.py` | 只读探测板子系统、JetPack/L4T、CUDA、TensorRT、Python 包、磁盘、内存、功耗模式。 | 不改板端。 |
 | `jetson_run.py` | 在板子上执行一条命令并返回 UTF-8 输出。 | `python pc\deploy\jetson_run.py "uname -a"`。 |
 | `jetson_fetch.py` | PC 与板子间传文件：`get <板端> <本地>` / `put <本地> <板端>`。 | 参数见文件头注释。 |

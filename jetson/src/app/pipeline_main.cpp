@@ -4,7 +4,7 @@
 //
 //   [sensors]   相机取帧 → clone → publish "frames"
 //                  ↓
-//   [detection] 订阅 frames → TensorRT 推理 → publish "dets"
+//   [detection] 订阅 frames → 默认检测器（OWL-ViT 提案 + OpenCV 装甲板精修）→ publish "dets"
 //                  ↓
 //   [overlay]   订阅 dets → 画框 → 显示/存图 + 统计
 //
@@ -13,9 +13,9 @@
 // 1440×1080@30fps ≈ 140 MB/s，Orin Nano 完全吃得下。
 //
 // 用法：
-//   ./rm_pipeline --engine ~/rm_vision/best_fp16.engine --camera --seconds 5
-//   ./rm_pipeline --engine ... --camera --seconds 10 --display --our-color red
-//   ./rm_pipeline --engine ... --source ~/rm_vision/test --seconds 3
+//   ./rm_pipeline --camera --seconds 5
+//   ./rm_pipeline --camera --seconds 10 --display --our-color red
+//   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 3 --mode bench
 #include <opencv2/opencv.hpp>
 
 #include <atomic>
@@ -43,7 +43,7 @@
 #include "transport.hpp"
 #include "camera.hpp"
 #include "pipeline_msgs.hpp"
-#include "trt_module.h"
+#include "detector.hpp"
 #include "types.h"
 #include "umt/umt.hpp"
 
@@ -57,7 +57,7 @@ double now_ms() {
 std::atomic<bool> g_running{true};
 // 裁判系统弹速（由 C 板转发；0 = 没有有效值，用配置里的默认 22 m/s）
 std::atomic<float> g_v0_override{0.0f};
-std::atomic<int> g_ec_mode{0};       // C 板回传的档位（0=MANUAL 1=ASSIST 2=AUTO）
+std::atomic<int> g_ec_mode{2};       // C 板回传的档位（0=OFF 1=ASSIST 2=AUTO）；默认 2，没收到 C 板帧时保持原自瞄行为
 // C 板回传的相机自运动量（相机自运动补偿用）。
 // 视觉只能测目标在**相机系**里的运动，相机自己动的那一份只能靠电控给：
 //   瞄准方向 ∝ q(t_hit) + v_cam · t_flight
@@ -113,7 +113,7 @@ class Latency {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string engine = "best_fp16.engine";
+  std::string engine = "models/encoder_512_fp16.engine";
   std::string source;
   std::string our_color;            // 空 = 用配置文件里的 aimer.ours
   std::string config_path = "config/rm_config.yaml";   // 参数总源
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
   }
   if (!use_camera && source.empty()) {
     std::cerr << "用法: " << argv[0]
-              << " --engine <engine> (--camera | --source <图|目录|视频>) [--seconds 5]"
+              << " [--engine <owl engine，默认读 config model.engine>] (--camera | --source <图|目录|视频>) [--seconds 5]"
                  " [--display] [--our-color red|blue]"
                  " [--config config/rm_config.yaml] [--protocol config/protocol.yaml]"
                  " [--mode test|stream|competition|bench]"
@@ -223,10 +223,10 @@ int main(int argc, char** argv) {
   const bool cam_motion_valid = rcfg.get_bool("camera_motion.valid", false);
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
-  auto module = std::make_shared<rm::TrtModule>();
-  if (!module->load(engine)) return 1;
+  std::shared_ptr<rm::Detector> module = rm::make_default_detector();
+  if (!module || !module->load(engine)) return 1;
 
-  rm::InferOptions opt;
+  rm::DetectOptions opt;
   opt.conf_thres = conf;
   opt.iou_thres = static_cast<float>(rcfg.get_double("model.nms_iou", opt.iou_thres));
   opt.input_w = rcfg.get_int("model.input_size", opt.input_w);
@@ -303,22 +303,26 @@ int main(int argc, char** argv) {
   if (!dbg_port.empty()) db_lc.udp_port = std::stoi(dbg_port);
 
   std::unique_ptr<rm::tx::Channel> ec_ch, db_ch;
-  // C 板链路只走串口；file 只用于离线复盘（写字节流，不连硬件）。
-  // UDP 是**监看通道**专用的，别拿它冒充电控链路 —— 那是假电控联调时期留下的口子，
-  // 2026-11-20 关掉了：真的 C 板只有串口这一条线，留着 UDP 只会让人误以为在发帧。
+  // C 板链路走 CAN（SocketCAN 0x310/0x311 分片）或旧串口；file 只用于离线复盘
+  // （写字节流，不连硬件）。UDP 是**监看通道**专用的，别拿它冒充电控链路。
   const bool ec_mode_ok = (ec_lc.mode != "udp");
   if (ec_lc.enabled && rt.send_to_ec && !ec_mode_ok) {
     std::cerr << "[io] transport.ec.mode = udp：C 板链路不支持 UDP，本轮不发电控帧\n";
-    std::cerr << "     C 板走 serial（/dev/ttyTHS1），离线复盘走 file。\n";
+    std::cerr << "     C 板走 can（SocketCAN，如 can0）或 serial，离线复盘走 file。\n";
     std::cerr << "     要在 PC 上看画面请用 --mode stream，那条走 transport.debug。\n";
   }
   if (ec_lc.enabled && rt.send_to_ec && ec_mode_ok) {
     ec_ch = rm::tx::make_link("ec", ec_lc);
-    if (!ec_ch->open()) {
+    if (!ec_ch) {
+      std::cerr << "[io] transport.ec.mode = " << ec_lc.mode
+                << " 在当前平台不可用，本轮只打印不发送\n";
+    } else if (!ec_ch->open()) {
       std::cerr << "[io] 电控链路打不开（设备 " << ec_lc.device << "），本轮只打印不发送\n";
       std::cerr << "     （模式 " << rm::run_mode_name(rt.mode)
                 << "：连不上 C 板就没有云台指令，自瞄不会生效）\n";
       ec_ch.reset();
+    } else {
+      std::printf("[io] 电控链路 → %s（%s）\n", ec_lc.device.c_str(), ec_lc.mode.c_str());
     }
   }
   if (db_lc.enabled && rt.send_to_pc) {
@@ -761,34 +765,68 @@ int main(int argc, char** argv) {
   // ---- 线程 6（P9）：IO —— 跟电控说话 ----
   //   发：vision_to_ec（云台指令 + 目标信息），按 transport.ec.tx_hz 限速
   //   收：ec_to_vision（弹速/热量/拨弹状态），收到弹速就实时覆盖配置里的 v0
+  //   模式门控：C 板是档位所有者，每帧 ec_to_vision.mode 回传当前档位
+  //     （2=AUTO 1=ASSIST 0=OFF；上电默认 2）。
+  //     2：视觉云台接管 + 检测 + 瞄准辅助，全部照常。
+  //     1：只检测 + 瞄准辅助（vision_to_ec/assist_to_ec 照常发，云台角由 C 板忽略）。
+  //     0：不输出目标、不发 assist_to_ec，只按 tx_hz 发 valid=0 的安全心跳，
+  //        让 C 板 Manifold.Get_Status() 保持 ENABLE（X 键才能继续在 C 板切回 AUTO）。
   std::thread th_io([&]() {
     umt::Subscriber<rm::TargetCmd> sub("cmd", 1);   // P7：收 MPC 之后的指令
+    umt::Subscriber<rm::AssistMsg> sub_assist("assist", 1);  // 最近一次解算（will_hit 用）
     uint64_t last_print = 0;
     rm::tx::VisionToEc v;
+    rm::AssistMsg am;
+    bool have_am = false;
+    // 电控回传的真实云台角（gun_yaw_deg / gun_pitch_deg），用来判“当前姿态开火会不会中”
+    double last_ec_rx_ms = -1.0;
+    float gun_yaw_deg = 0.f, gun_pitch_deg = 0.f;
     const rm::tx::Schema* v2e = schemas.count("vision_to_ec") ? &schemas["vision_to_ec"] : nullptr;
     const rm::tx::Schema* e2v = schemas.count("ec_to_vision") ? &schemas["ec_to_vision"] : nullptr;
     const rm::tx::Schema* ast = schemas.count("assist_to_ec") ? &schemas["assist_to_ec"] : nullptr;
     uint16_t seq = 0;
     uint16_t aseq = 0;
     double next_assist_ms = 0.0;   // 下次允许发提示帧的时刻（累加，保证频率准）
+    // mode 0（OFF）安全心跳：不给 C 板任何目标/云台指令，只让 C 板知道视觉在线。
+    // 角速度/状态/有效位全 0；yaw/pitch 填最近一次电控回传的真实云台角，避免任何潜在跳变。
+    auto fill_safe_heartbeat = [&](uint16_t s) {
+      v.yaw_deg = gun_yaw_deg;
+      v.pitch_deg = gun_pitch_deg;
+      v.yaw_rate_deg_s = 0.f;
+      v.pitch_rate_deg_s = 0.f;
+      v.distance = 0.f;
+      v.omega_deg_s = 0.f;
+      v.valid = 0;
+      v.mode = 0;
+      v.target_id = 255;
+      v.flags = 0;
+      v.seq = s;
+      v.ts_ms = static_cast<uint32_t>(now_ms());
+      v.fire_ready = 0;
+    };
     while (g_running) {
       // 1) 先收电控的回复（不阻塞）
-      if (ec_ch && e2v) {
+      while (ec_ch && e2v) {
         uint8_t c = 0;
         rm::tx::Payload p(e2v);
-        if (ec_ch->recv(&c, &p, 0) && c == e2v->cmd()) {
-          rm::tx::EcToVision msg;
-          rm::tx::decode_e2v(*e2v, p, &msg);
-          // v0 ≤ 1.0（含 0）视为裁判系统没有可用弹速，清掉旧值并回到默认 22 m/s
-          g_v0_override.store(msg.v0 > 1.0f ? msg.v0 : 0.0f);
-          g_ec_mode.store(msg.mode);
-          // 相机自运动量：电控给什么就用什么（相机系 m/s）
-          g_cam_vx.store(msg.cam_vx);
-          g_cam_vy.store(msg.cam_vy);
-          g_cam_vz.store(msg.cam_vz);
-          g_ec_data_valid.store(true);
-        }
+        if (!ec_ch->recv(&c, &p, 0)) break;
+        if (c != e2v->cmd()) continue;
+        rm::tx::EcToVision msg;
+        rm::tx::decode_e2v(*e2v, p, &msg);
+        // v0 ≤ 1.0（含 0）视为裁判系统没有可用弹速，清掉旧值并回到默认 22 m/s
+        g_v0_override.store(msg.v0 > 1.0f ? msg.v0 : 0.0f);
+        g_ec_mode.store(msg.mode);
+        // 相机自运动量：电控给什么就用什么（相机系 m/s）
+        g_cam_vx.store(msg.cam_vx);
+        g_cam_vy.store(msg.cam_vy);
+        g_cam_vz.store(msg.cam_vz);
+        g_ec_data_valid.store(true);
+        last_ec_rx_ms = now_ms();
+        gun_yaw_deg = msg.gun_yaw_deg;
+        gun_pitch_deg = msg.gun_pitch_deg;
       }
+      // 本拍生效的档位：收完 ec 帧后取 C 板回传的实际值（0=OFF 1=ASSIST 2=AUTO）
+      const int cur_mode = g_ec_mode.load();
       // 2) 等云台指令
       rm::TargetCmd cmd;
       try {
@@ -797,6 +835,12 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         continue;
       } catch (const umt::MessageError_Timeout&) {
+        // mode 0（OFF）下心跳不依赖 cmd：没有新解算结果也按 tx_hz 发安全心跳
+        if (cur_mode == 0 && ec_ch && v2e &&
+            ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
+          fill_safe_heartbeat(++seq);
+          ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+        }
         continue;
       } catch (const rm::TargetCmd&) {
         continue;
@@ -807,33 +851,43 @@ int main(int argc, char** argv) {
       if (st_io.count == 0) st_io.t_first_ms = now_ms();
       st_io.t_last_ms = now_ms();
       ++st_io.count;
+      // 刷新最近一次解算结果（不阻塞；没有新结果就沿用上一帧）
+      try { am = sub_assist.pop_for(1); have_am = true; } catch (const std::exception&) {}
       // 3) 组帧发送
       if (ec_ch && v2e && ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
-        // 位置环 / 速度环：只填要用的那一组，另一组按协议约定置 0 ——
-        // 这样电控那边"收到什么就按什么执行"，不需要自己猜是哪一种。
-        const bool pos_mode = (ec_lc.output_mode == rm::tx::OutputMode::kPosition);
-        v.yaw_deg = pos_mode ? cmd.yaw : 0.f;
-        v.pitch_deg = pos_mode ? cmd.pitch : 0.f;
-        v.yaw_rate_deg_s = pos_mode ? 0.f : cmd.yaw_rate_deg;
-        v.pitch_rate_deg_s = pos_mode ? 0.f : cmd.pitch_rate_deg;
-        v.distance = cmd.distance;
-        v.omega_deg_s = cmd.omega_deg;
-        v.valid = (cmd.distance > 0.1f) ? 1 : 0;
-        // fire_ready = 几何上现在能不能打（距离带 / 转速收敛 / 非外推帧）。
-        // ⚠ 这是**许可**不是命令：最终开火由 C 板裁决（它还要看扳机、热量、拨弹、
-        //   以及它自己算的瞄准误差）。视觉不知道热量和卡弹，别替人扣扳机。
-        v.fire_ready = cmd.shoot_flag ? 1 : 0;
-        v.mode = cmd.shoot_flag ? 1 : 0;      // 0=MANUAL 1=ASSIST（只是建议档位）
-        v.target_id = cmd.target_id;
-        v.flags = cmd.gray_flag ? 1 : 0;
-        v.seq = ++seq;
-        v.ts_ms = static_cast<uint32_t>(cmd.ts);
+        if (cur_mode == 0) {
+          // mode 0（OFF）：不向 C 板输出目标、不发云台指令，只发安全心跳。
+          // 检测/解算线程仍在跑，但结果在这里被门控掉（suppressed）。
+          fill_safe_heartbeat(++seq);
+        } else {
+          // 位置环 / 速度环：只填要用的那一组，另一组按协议约定置 0 ——
+          // 这样电控那边"收到什么就按什么执行"，不需要自己猜是哪一种。
+          const bool pos_mode = (ec_lc.output_mode == rm::tx::OutputMode::kPosition);
+          v.yaw_deg = pos_mode ? cmd.yaw : 0.f;
+          v.pitch_deg = pos_mode ? cmd.pitch : 0.f;
+          v.yaw_rate_deg_s = pos_mode ? 0.f : cmd.yaw_rate_deg;
+          v.pitch_rate_deg_s = pos_mode ? 0.f : cmd.pitch_rate_deg;
+          v.distance = cmd.distance;
+          v.omega_deg_s = cmd.omega_deg;
+          v.valid = (cmd.distance > 0.1f) ? 1 : 0;
+          // fire_ready = 几何上现在能不能打（距离带 / 转速收敛 / 非外推帧）。
+          // ⚠ 这是**许可**不是命令：最终开火由 C 板裁决（它还要看扳机、热量、拨弹、
+          //   以及它自己算的瞄准误差）。视觉不知道热量和卡弹，别替人扣扳机。
+          v.fire_ready = cmd.shoot_flag ? 1 : 0;
+          v.mode = static_cast<uint8_t>(cur_mode);   // 回显 C 板当前实际档位（0=OFF 1=ASSIST 2=AUTO）
+          v.target_id = cmd.target_id;
+          v.flags = cmd.gray_flag ? 1 : 0;
+          v.seq = ++seq;
+          v.ts_ms = static_cast<uint32_t>(cmd.ts);
+        }
         ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
       }
 
       // 4) 操作手提示帧（cmd 3）：给 C 板转发到图传链路，让操作手看到标记
       //    官方 0x0310 上限 50 Hz，这里按 transport.ec.assist_hz 限速
-      if (ec_ch && ast && ec_lc.assist_hz > 0) {
+      //    mode 0（OFF）完全跳过：不发 assist_to_ec，也不推进 next_assist_ms，
+      //    切回非 0 时不会补发或突发一堆陈旧标记。
+      if (ec_ch && ast && ec_lc.assist_hz > 0 && cur_mode != 0) {
         const double tnow = now_ms();
         // 和 Channel::should_send 一样用**累加**：生产者 86 fps、要求 25 Hz 时，
         // "距上次 ≥40 ms"只能落在 4~5 拍上，实际变成 21.6 Hz。
@@ -865,12 +919,33 @@ int main(int argc, char** argv) {
           // 等做完「视觉相机→图传相机」的双目外参标定，就能把 3D 点投影到
           // 图传相机（720P）再发，这里改成 1、img_w/h 换成图传分辨率。
           a.px_frame = 0;
+          // will_hit：按当前实际云台姿态，此刻开火会不会命中。
+          //   当前角优先用电控回传的真实云台角（300 ms 内新鲜），没有就退回到
+          //   视觉当前下发的指令角；目标解算结果同样要新鲜（≤300 ms）。
+          //   只有目标有效、非外推且距离/转速满足开火条件（cmd.shoot_flag）时才可能为 1。
+          bool will_hit = false;
+          const bool assist_fresh =
+              have_am && am.valid && (tnow - static_cast<double>(am.ts_ms) <= 300.0);
+          if (assist_fresh && (cmd.distance > 0.1f) && (cmd.shoot_flag != 0)) {
+            const bool gun_fresh = (last_ec_rx_ms >= 0.0) && (tnow - last_ec_rx_ms <= 300.0);
+            const double cur_yaw =
+                (gun_fresh ? gun_yaw_deg : cmd.yaw) * 0.017453292519943295;
+            const double cur_pitch =
+                (gun_fresh ? gun_pitch_deg : cmd.pitch) * 0.017453292519943295;
+            rm::BallisticsConfig ball_now = scfg.ball;
+            const float v0_now = g_v0_override.load();
+            if (v0_now > 1.0f) ball_now.v0 = v0_now;
+            will_hit = rm::will_hit_now(cur_yaw, cur_pitch, am.sol_yaw, am.sol_pitch,
+                                        am.tgt_cam, ball_now,
+                                        acfg.armor_half_w, acfg.armor_half_h);
+          }
+          a.will_hit = will_hit ? 1 : 0;
           ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a));
         }
       }
       if (st_io.count - last_print >= 30) {
         last_print = st_io.count;
-        if (cmd.shoot_flag) {
+        if (cur_mode != 0 && cmd.shoot_flag) {   // mode 0 不输出目标，本地也别报"开火"
           std::printf("[io] TargetCmd  yaw %+7.2f°  pitch %+6.2f°  dist %.2f m  开火\n",
                       cmd.yaw, cmd.pitch, cmd.distance);
         }
@@ -913,15 +988,22 @@ int main(int argc, char** argv) {
       rm::tx::DebugFrame f;
       f.seq = ++seq;
       f.ts_ms = static_cast<uint32_t>(dm.ts_ms);
-      f.valid = (cur.distance > 0.1f) ? 1 : 0;
-      f.mode = static_cast<uint8_t>(g_ec_mode.load());
-      // 视觉认为现在能不能打。⚠ 只是给操作手/PC 看的提示，C 板不拿它裁决开火。
-      f.fire_ready = cur.shoot_flag ? 1 : 0;
-      f.yaw_deg = cur.yaw;
-      f.pitch_deg = cur.pitch;
-      f.distance = cur.distance;
-      f.omega_deg_s = cur.omega_deg;
-      if (have_assist && have_cmd && am.valid) {
+      const int dbg_mode = g_ec_mode.load();
+      f.mode = static_cast<uint8_t>(dbg_mode);
+      if (dbg_mode == 0) {
+        // mode 0（OFF）：调试帧不显示假目标/假开火提示，valid/fire_ready 置 0
+        f.valid = 0;
+        f.fire_ready = 0;
+      } else {
+        f.valid = (cur.distance > 0.1f) ? 1 : 0;
+        // 视觉认为现在能不能打。⚠ 只是给操作手/PC 看的提示，C 板不拿它裁决开火。
+        f.fire_ready = cur.shoot_flag ? 1 : 0;
+        f.yaw_deg = cur.yaw;
+        f.pitch_deg = cur.pitch;
+        f.distance = cur.distance;
+        f.omega_deg_s = cur.omega_deg;
+      }
+      if (dbg_mode != 0 && have_assist && have_cmd && am.valid) {
         f.armor_cam[0] = am.tgt_cam[0];
         f.armor_cam[1] = am.tgt_cam[1];
         f.armor_cam[2] = am.tgt_cam[2];

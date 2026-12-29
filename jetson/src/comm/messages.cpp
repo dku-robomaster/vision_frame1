@@ -203,6 +203,7 @@ Payload encode_assist(const Schema& s, const AssistToEc& v) {
   p.set("yaw_deg", v.yaw_deg);
   p.set("pitch_deg", v.pitch_deg);
   p.set("px_frame", v.px_frame);
+  p.set("will_hit", v.will_hit);
   return p;
 }
 
@@ -226,6 +227,7 @@ bool decode_assist(const Schema& s, const Payload& p, AssistToEc* v) {
   p.get("yaw_deg", &d); v->yaw_deg = static_cast<float>(d);
   p.get("pitch_deg", &d); v->pitch_deg = static_cast<float>(d);
   p.get("px_frame", &d); v->px_frame = static_cast<uint8_t>(d);
+  p.get("will_hit", &d); v->will_hit = static_cast<uint8_t>(d);
   (void)s;
   return true;
 }
@@ -287,7 +289,7 @@ LinkConfig load_link_config(const cfg::Config& c, const std::string& section) {
 
   if (is_ec) {
     // 只有电控链路才有的：心跳/超时、位置环还是速度环、操作手提示频率
-    // ⚠ 电控链路**没有** udp 后端（C 板只有串口这一条物理线），
+    // ⚠ 电控链路**没有** udp 后端（C 板走 CAN1，旧 UART 保留为 serial 后端），
     //   所以这里也不读 udp_host/udp_port —— 配置里那两个键已经删了。
     lc.heartbeat_ms = c.get_int(p + ".heartbeat_ms", lc.heartbeat_ms);
     lc.timeout_ms = c.get_int(p + ".timeout_ms", lc.timeout_ms);
@@ -324,6 +326,13 @@ std::unique_ptr<Channel> make_link(const std::string& name, const LinkConfig& lc
     t = std::make_unique<UdpTransport>(lc.udp_host, lc.udp_port);
   } else if (lc.mode == "file") {
     t = std::make_unique<FileTransport>(lc.file_path);
+  } else if (lc.mode == "can") {
+#if defined(__linux__)
+    t = std::make_unique<CanTransport>(lc.device);
+#else
+    std::fprintf(stderr, "[can] 当前平台不支持 SocketCAN（仅 Linux/Jetson），mode: can 不可用\n");
+    return nullptr;
+#endif
   } else {
     t = std::make_unique<SerialTransport>(lc.device, lc.baud);
   }

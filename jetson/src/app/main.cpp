@@ -1,4 +1,4 @@
-// main.cpp —— P4 入口：取帧 → TensorRT 推理 → 解码 → 按阵营过滤 → 打印/画图
+// main.cpp —— 单线程检测入口：取帧 → 默认检测器（OWL-ViT + OpenCV 装甲板）→ 按阵营过滤 → 打印/画图
 //
 // 支持的输入源：
 //   --source <图|目录|视频>    离线相机（没相机也能验链路）
@@ -8,7 +8,7 @@
 //   --our-color red|blue       默认 red；只会保留**敌方颜色**的装甲板
 //
 // 用法：
-//   ./rm_infer --engine ~/rm_vision/best_fp16.engine --source ~/rm_vision/test --frames 100
+//   ./rm_infer --source ~/owlvit/100.jpg --our-color red --frames 10
 //   ./rm_infer --engine ... --camera --our-color blue --frames 300 --draw /tmp/last.jpg
 #include <opencv2/opencv.hpp>
 
@@ -20,7 +20,7 @@
 
 #include "camera.hpp"
 #include "config.hpp"
-#include "trt_module.h"
+#include "detector.hpp"
 #include "types.h"
 
 namespace {
@@ -33,16 +33,17 @@ double now_ms() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string engine = "best_fp16.engine";
+  std::string engine = "models/encoder_512_fp16.engine";
   std::string source;
   std::string draw;
   std::string our_color = "red";
   bool use_camera = false;
   int camera_index = 0;
   int exposure_us = 0;
-  float conf = 0.25f;
+  float conf = 0.085f;
   int frames = 1;
   std::string config_path = "config/rm_config.yaml";   // 参数总源
+  bool cli_conf = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
     else if (a == "--source") source = next("--source");
     else if (a == "--draw") draw = next("--draw");
     else if (a == "--our-color") our_color = next("--our-color");
-    else if (a == "--conf") conf = std::stof(next("--conf"));
+    else if (a == "--conf") { conf = std::stof(next("--conf")); cli_conf = true; }
     else if (a == "--frames") frames = std::stoi(next("--frames"));
     else if (a == "--camera") use_camera = true;
     else if (a == "--camera-index") camera_index = std::stoi(next("--camera-index"));
@@ -76,14 +77,16 @@ int main(int argc, char** argv) {
     std::cerr << "[error] 读不到配置 " << config_path << "：" << rcfg.error() << std::endl;
     return 1;
   }
+  if (!cli_conf) conf = static_cast<float>(rcfg.get_double("model.conf_thres", conf));
 
   const rm::TeamColor ours = rm::parse_team_color(our_color);
   std::printf("我方阵营：%s → 只保留敌方（%s）装甲板\n",
               rm::team_color_name(ours), ours == rm::TeamColor::kRed ? "蓝" : "红");
 
   std::cout << "[1/3] 加载 engine: " << engine << std::endl;
-  rm::TrtModule module;
-  if (!module.load(engine)) return 1;
+  auto module = rm::make_default_detector();
+  if (!module || !module->load(engine)) return 1;
+  std::cout << "      检测器: " << module->name() << std::endl;
 
   std::cout << "[2/3] 打开输入源" << std::endl;
   std::unique_ptr<rm::Camera> cam;
@@ -107,7 +110,7 @@ int main(int argc, char** argv) {
   if (!cam->open()) return 1;
 
   std::cout << "[3/3] 推理循环" << std::endl;
-  rm::InferOptions opt;
+  rm::DetectOptions opt;
   opt.conf_thres = conf;
 
   int idx = 0, shown = 0;
@@ -124,8 +127,8 @@ int main(int argc, char** argv) {
     cv::Mat view(f.height, f.width, CV_8UC3, const_cast<uint8_t*>(f.data),
                  static_cast<size_t>(f.step));
 
-    rm::InferTiming tm;
-    auto dets = module.detect(f.data, f.width, f.height, f.step, opt, &tm);
+    rm::DetectTiming tm;
+    auto dets = module->detect(f.data, f.width, f.height, f.step, opt, &tm);
     sum_pre += tm.pre_ms;
     sum_inf += tm.infer_ms;
     sum_post += tm.post_ms;

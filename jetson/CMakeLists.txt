@@ -44,7 +44,10 @@ if(NOT MVS_LIB_DIR)
   endforeach()
 endif()
 
-set(SRC_DETECTION src/algorithms/detection/trt_module.cpp)
+# 默认检测器：OWL-ViT TensorRT 提案 + OpenCV 装甲板精修（owl_detector.cpp）。
+# 旧的 YOLO26-pose TensorRT 实现 trt_module.cpp 保留供显式对照（rm_infer 默认也走工厂）。
+set(SRC_DETECTION src/algorithms/detection/owl_detector.cpp
+                  src/algorithms/detection/trt_module.cpp)
 set(SRC_PNP src/algorithms/pnp/aimer.cpp)
 set(SRC_PREDICTION src/algorithms/prediction/predictor.cpp)
 set(SRC_BALLISTICS src/algorithms/ballistics/ballistics.cpp
@@ -56,7 +59,7 @@ set(SRC_COMM src/comm/transport.cpp src/comm/messages.cpp)
 set(SRC_SYSTEM src/system/config.cpp src/system/runtime.cpp)
 set(COMMON_SOURCES ${SRC_DETECTION} ${SRC_CAPTURE} ${SRC_SYSTEM})
 
-set(TARGETS rm_infer rm_pipeline rm_predictor_test rm_selector_test rm_ballistics_test rm_mpc_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
+set(TARGETS rm_infer rm_pipeline rm_owl_detector_test rm_predictor_test rm_selector_test rm_ballistics_test rm_mpc_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
 
 if(MVS_INCLUDE_DIR AND MVS_LIB_DIR)
   message(STATUS "找到 MVS SDK：include=${MVS_INCLUDE_DIR}  lib=${MVS_LIB_DIR} → 打开相机支持")
@@ -75,6 +78,8 @@ add_executable(rm_pipeline src/app/pipeline_main.cpp
                           ${SRC_PNP} ${SRC_PREDICTION} ${SRC_BALLISTICS}
                           ${SRC_CONTROL} ${SRC_ASSIST} ${SRC_COMM}
                           ${COMMON_SOURCES})
+# OWL+OpenCV 检测器单图 / 帧率验证（默认工厂加载 OWL engine + 文本 embedding）
+add_executable(rm_owl_detector_test src/tests/owl_detector_test.cpp ${COMMON_SOURCES})
 add_executable(rm_predictor_test src/tests/predictor_test.cpp ${SRC_PREDICTION})
 add_executable(rm_selector_test src/tests/selector_test.cpp ${SRC_PNP} ${SRC_PREDICTION}
                                src/system/config.cpp)
