@@ -78,7 +78,7 @@ sudo ip link set can0 up type can bitrate 1000000
 - `thresholds.<target>`：各目标阈值（armor 0.085 / black_rect 0.080 / dot_matrix 0.045）
 - `prompts.<target>`：各目标提示词列表，顺序与 `models/owl_text_<target>.bin/.json` 行对应
 
-误检过滤在 `target_filter` 段：`min_side_px` / `min_area_px` / `max_area_frac` 是三个目标通用检查；`targets.<target>` 下每个目标各自配置 `aspect_min` / `aspect_max`、位姿门限，以及 PnP 物点 `width_mm` / `height_mm`（armor 132×54，black_rect 默认 A4 210×297，dot_matrix 默认 192×192，点阵屏实际尺寸量好后改成实测值；`allow_swap_wh: true` 自动识别纸张/屏幕横竖方向）。`armor` 额外保留灯条等长/平行检查，另外两个目标不走灯条规则。
+误检过滤在 `target_filter` 段：`min_side_px` / `min_area_px` / `max_area_frac` 是三个目标通用检查；`targets.<target>` 下每个目标各自配置 `aspect_min` / `aspect_max`、位姿门限，以及 PnP 物点 `width_mm` / `height_mm`（armor 132×54，black_rect 260×200，dot_matrix 160×160；`allow_swap_wh: true` 自动识别纸张/屏幕横竖方向）。`armor` 额外保留灯条等长/平行检查，另外两个目标不走灯条规则。
 
 改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json。查看当前配置：
 

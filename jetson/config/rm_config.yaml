@@ -208,8 +208,8 @@ target_filter:
     black_rect:                # 复写纸/深色矩形（仅 test 模式）
       aspect_min: 0.167        # 约 1/6（对应 Python 快速精修 max/min side ≤ 6）
       aspect_max: 6.0
-      width_mm: 210.0          # PnP 物点：A4 竖向 210×297；按实际纸张尺寸修改
-      height_mm: 297.0
+      width_mm: 260.0          # PnP 物点：复写纸实际宽×高 260×200 mm
+      height_mm: 200.0
       allow_swap_wh: true      # 纸张横放时按观测宽高比自动交换宽高
       min_depth_m: 0.30
       max_depth_m: 12.0
@@ -219,10 +219,10 @@ target_filter:
     dot_matrix:                # 点阵屏/LED 面板（默认目标）
       aspect_min: 0.222        # 约 1/4.5（对应 Python 面板精修 max/min side ≤ 4.5）
       aspect_max: 4.5
-      width_mm: 192.0          # PnP 物点：点阵屏实际宽/高（毫米），默认 192×192 占位，按实物量后改
-      height_mm: 192.0
+      width_mm: 160.0          # PnP 物点：点阵屏实际宽×高 160×160 mm
+      height_mm: 160.0
       allow_swap_wh: true      # 横屏/竖屏自动匹配宽高方向
-      min_depth_m: 0.30
+      min_depth_m: 0.20        # 160×160 点阵屏近距测试允许到 0.20 m（参考图约 0.28 m）
       max_depth_m: 12.0
       require_front_facing: true    # LED 面板只看得见发光面
       branch_depth_ratio: 3.0
