@@ -159,3 +159,18 @@ python pc\monitor\viewer.py --udp 5600 --seconds 5   # 跑 5 秒自动退出，�
 当前测试配置：`camera.exposure.exposure_time_us: 2800`（硬约束 <3000）、`gain_db: 14.6`、`gamma_enable: true`、`gamma: 0.60`、手动白平衡 `white_balance_manual: true`（`wb_red: 1153` / `wb_green: 1024` / `wb_blue: 2751`，实测白桌 R/G≈1.00、B/G≈1.00）；其余相机自动项保持关闭。MV-CS016-10UC 没有 `GainSelector`/`GainMode`/`HCG`、Sharpness、NoiseReduction 节点；2800 µs 无补光时用 14.6 dB 增益补亮（nf10 2.56 比 6000 µs/8 dB 的 1.83 高），加补光/开大光圈可降低增益。自启服务参数 `--mode test --target black_rect --seconds 0`；2027 新装甲板/点阵屏默认新 prompt（armor prompt 0–3、dot_matrix prompt 0–3，旧词用 `--prompt-index 3`（dot）/`4`（armor））。
 
 目标解算结果由预测线程直接推给 io 线程发 `vision_to_ec`，已删除 MPC（不再做 MPC 平滑/限幅）。`yaw_deg/pitch_deg` 始终按位置控制填解算目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 同时填相邻帧目标角差分低通得到的角速度参考；`transport.ec.output_mode` 保留只为配置兼容。
+
+## 8. 相机参数写在哪
+
+全部相机参数在 `jetson/config/rm_config.yaml` 的 `camera.exposure` 段（PC 主副本 `E:\robomaster\视觉框架\jetson\config\rm_config.yaml` 与 Jetson `~/rm_vision/jetson/config/rm_config.yaml` 同一份内容；改完重启 `sudo systemctl restart rm-vision` 生效，不用重编）。代码在 `src/capture/mvs_camera.cpp` 的 `open()` 每次打开相机时写入，`config.cpp` 里有对应键表；PC 端 `pc/camera/camera_capture.py` 也读同一段 yaml 并写同样的节点。
+
+| 键 | 当前值 | 说明 |
+| --- | --- | --- |
+| `exposure_time_us` | `2800` | 固定曝光 µs，**硬约束 <3000**（此前 6000 仅临时测试用，已作废） |
+| `gain_db` | `14.6` | 固定增益 dB（节点上限 16.981）；2800 µs 无补光时用于补亮 |
+| `exposure_auto` / `gain_auto` / `white_balance_auto` / `auto_bright` | 全 `false` | 代码强制关闭自动项 |
+| `gamma_enable` / `gamma` | `true` / `0.60` | `GammaSelector=1(User)` + `GammaEnable=true` + `Gamma`，提亮暗部；0.5–0.8 区间 |
+| `white_balance_manual` | `true` | 手动白平衡（`BalanceWhiteAuto=0`） |
+| `wb_red` / `wb_green` / `wb_blue` | `1153` / `1024` / `2751` | `BalanceRatio` int 节点（1..16376），`BalanceRatioSelector` 0/1/2=Red/Green/Blue；2026-12-30 室内白桌标定（白桌 R/G≈1.00、B/G≈1.00）。照明变化需重标 |
+
+MV-CS016-10UC 真机**没有** `GainSelector` / `GainMode` / `HCG`（不能切 HCG）、`Sharpness`、`NoiseReduction`、`BlackLevel` 数值、色温节点；有 `BalanceRatioSelector`+`BalanceRatio(int)`、`GammaSelector/GammaEnable/Gamma`、`Saturation/Hue`（默认关）。2800 µs 下 nf10 2.56 比 6000 µs/8 dB 的 1.83 高约 40%，加补光/开大光圈可降低增益；换照明后重新标定白平衡。

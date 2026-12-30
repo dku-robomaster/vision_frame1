@@ -362,6 +362,24 @@ class MvsBackend:
         if g_db is not None:
             self._try_set("Gain", float(g_db), quiet=True)
 
+        # Gamma（与 Jetson mvs_camera.cpp 一致）：GammaSelector=1(User) + GammaEnable + Gamma
+        if exp.get("gamma_enable"):
+            self._try_set("GammaSelector", 1, quiet=True, kind="enum")
+            self._try_set("GammaEnable", True, quiet=True, kind="bool")
+            gam = exp.get("gamma")
+            if gam is not None:
+                self._try_set("Gamma", float(gam), quiet=True, kind="float")
+
+        # 手动白平衡：MV-CS016 的 BalanceRatio 是 int 节点（1..16376），
+        # BalanceRatioSelector 0/1/2 = Red/Green/Blue；相机断电不保存，每次打开重写。
+        if exp.get("white_balance_manual"):
+            for sel, key in ((0, "wb_red"), (1, "wb_green"), (2, "wb_blue")):
+                val = exp.get(key)
+                if val is None:
+                    continue
+                self._try_set("BalanceRatioSelector", sel, quiet=True, kind="enum")
+                self._try_set("BalanceRatio", int(val), quiet=True, kind="int")
+
         # 自动调亮已禁用，配置和命令行都不能打开。
         cfg = getattr(self, "auto_bright_cfg", None)
         if isinstance(cfg, dict):
@@ -379,6 +397,12 @@ class MvsBackend:
                 % (got_wb,
                    ("%.0f" % got_t) if isinstance(got_t, (int, float)) else got_t,
                    ("%.2f" % got_g) if isinstance(got_g, (int, float)) else got_g))
+            got_gam = self._try_get("Gamma", "float")
+            log("[cam] Gamma=%s  GammaEnable=%s  手动白平衡=%s (R=%s G=%s B=%s)"
+                % (("%.2f" % got_gam) if isinstance(got_gam, (int, float)) else got_gam,
+                   exp.get("gamma_enable"),
+                   exp.get("white_balance_manual"),
+                   exp.get("wb_red"), exp.get("wb_green"), exp.get("wb_blue")))
 
     def _pick_pixel_format(self, prefer=None):
         """设置像素格式，返回最终的**符号名**。
