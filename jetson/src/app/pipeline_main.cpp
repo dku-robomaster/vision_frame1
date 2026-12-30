@@ -16,6 +16,13 @@
 //   ./rm_pipeline --camera --seconds 5
 //   ./rm_pipeline --camera --seconds 10 --display --our-color red
 //   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 3 --mode bench
+//
+// 运行期阵营与配置：
+//   电控 ec_to_vision.self_color（0=红 1=蓝）由 io 线程写入原子变量 g_our_color；
+//   predict 线程每帧 aimer.set_ours(cur_ours)，并在送 Aimer 前只保留敌方检测
+//   （同色/未知颜色不进 PnP/EKF/云台）；overlay 也只画敌方框。
+//   --our-color 显式指定时固定阵营（测试/bench 用），不再被电控改写。
+//   当前 --config 路径经 RM_OWL_CONFIG 交给检测器（在 module->load 之前设置）。
 #include <opencv2/opencv.hpp>
 
 #include <atomic>
@@ -24,6 +31,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -44,6 +53,7 @@
 #include "camera.hpp"
 #include "pipeline_msgs.hpp"
 #include "detector.hpp"
+#include "owl_detector.hpp"
 #include "types.h"
 #include "umt/umt.hpp"
 
@@ -58,6 +68,13 @@ std::atomic<bool> g_running{true};
 // 裁判系统弹速（由 C 板转发；0 = 没有有效值，用配置里的默认 22 m/s）
 std::atomic<float> g_v0_override{0.0f};
 std::atomic<int> g_ec_mode{2};       // C 板回传的档位（0=OFF 1=ASSIST 2=AUTO）；默认 2，没收到 C 板帧时保持原自瞄行为
+// 我方阵营（TeamColor 整型值；运行期由电控 ec_to_vision.self_color 更新）。
+// 初值在 main 里取 aimer.ours（或 --our-color）；predict/overlay 每帧 load。
+std::atomic<int> g_our_color{static_cast<int>(rm::TeamColor::kRed)};
+// --our-color 显式指定时 = 测试强制覆盖：io 线程不再用 ec self_color 改写阵营。
+std::atomic<bool> g_our_color_forced{false};
+// ec self_color 非 0/1 只告警一次，避免每帧刷屏。
+std::atomic<bool> g_self_color_warned{false};
 // C 板回传的相机自运动量（相机自运动补偿用）。
 // 视觉只能测目标在**相机系**里的运动，相机自己动的那一份只能靠电控给：
 //   瞄准方向 ∝ q(t_hit) + v_cam · t_flight
@@ -223,6 +240,10 @@ int main(int argc, char** argv) {
   const bool cam_motion_valid = rcfg.get_bool("camera_motion.valid", false);
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
+  // 检测器（OWL-ViT）也读统一配置：把当前 --config 路径经 RM_OWL_CONFIG 交给它，
+  // 保证给了自定义配置时 prompt_mode/prompts/prompt/prompt_threshold 也从同一份
+  // 参数总源里读，而不是退回默认的 config/rm_config.yaml。必须在 load() 之前设置。
+  setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
   std::shared_ptr<rm::Detector> module = rm::make_default_detector();
   if (!module || !module->load(engine)) return 1;
 
@@ -234,7 +255,7 @@ int main(int argc, char** argv) {
   opt.num_classes = rcfg.get_int("model.num_classes", opt.num_classes);
 
   rm::ThreadStats st_sens, st_det, st_ovl;
-  Latency lat_grab, lat_infer, lat_e2e;
+  Latency lat_grab, lat_infer, lat_e2e, lat_age, lat_pre, lat_post;
 
   // ★ publisher 必须在起线程之前建好。
   //   UMT 的 Subscriber 在绑定那一刻如果消息上没有 publisher，pop_for 会抛
@@ -252,9 +273,17 @@ int main(int argc, char** argv) {
   // ---- P5：目标状态估计与决策 ----
   rm::AimerConfig acfg = rm::load_aimer_config(rcfg);
   if (!our_color.empty()) acfg.ours = rm::parse_team_color(our_color);
-  const rm::TeamColor ours = acfg.ours;
-  std::printf("我方阵营：%s → 只保留敌方（%s）装甲板\n",
-              rm::team_color_name(ours), ours == rm::TeamColor::kRed ? "蓝" : "红");
+  // 运行期我方阵营：初值取配置 aimer.ours（--our-color 给定时用命令行值）；
+  // 之后 io 线程收到电控 ec_to_vision.self_color 就更新 g_our_color，
+  // predict / overlay 每帧读它（不再有固定的 const ours）。
+  const bool our_color_forced = !our_color.empty();
+  g_our_color.store(static_cast<int>(acfg.ours));
+  g_our_color_forced.store(our_color_forced);
+  std::printf("我方阵营：%s → 只保留敌方（%s）装甲板（%s）\n",
+              rm::team_color_name(acfg.ours),
+              acfg.ours == rm::TeamColor::kRed ? "蓝" : "红",
+              our_color_forced ? "--our-color 固定，忽略电控 self_color"
+                               : "初值来自配置，运行时跟随电控 self_color");
   rm::Aimer aimer(acfg);
 
   // P6：弹道与枪口外参
@@ -386,6 +415,10 @@ int main(int argc, char** argv) {
   }
 
   rm::ThreadStats st_pred, st_io, st_ctrl;
+  // 电控帧实际发送统计（should_send 通过且 send 成功才计入；CAN/file/serial 通用）
+  Latency lat_tx_gap;
+  uint64_t tx_v2e_ok = 0, tx_assist_ok = 0;
+  double tx_first_ms = 0.0, tx_last_ms = 0.0;
   Latency lat_predict, lat_target_age;
   std::atomic<int> n_valid_target{0};
   double total_hit_ms = 0.0;   // 命中时刻累计（predict 线程写）
@@ -434,51 +467,174 @@ int main(int argc, char** argv) {
   });
 
   // ---- 线程 2：检测 ----
+  // 默认检测器是 OWL-ViT：TensorRT 推理 ~15.5 ms 是 GPU 硬上限，但 CPU 侧的预处理
+  // (~2.4 ms) 和后处理 (~5-7 ms) 原本串行排在同一帧里，单线程同步 detect 只能到 ~49 fps。
+  // 这里用 OwlDetector 的双槽异步流水：submit 一帧（预处理 + 入队 GPU）后立刻准备
+  // 下一帧，GPU 忙的时候 CPU 做上一帧的后处理；单 worker 按提交顺序（FIFO）collect
+  // 并发布 DetsMsg，seq/ts 严格保持帧顺序，不丢帧、不乱序。单帧仍是
+  // 预处理 → 推理 → 后处理完整走完才发布，只是相邻帧的 GPU/CPU 工作重叠。
+  // 其它检测器（非 OwlDetector）回退原来的同步路径。
   std::thread th_det([&]() {
-    umt::Subscriber<rm::FrameMsg> sub("frames", 2);
+    // 容量 1：UMT 队列满时新消息覆盖最旧。相机 ~79 fps、检测 ~60-65 fps，必然丢帧；
+    // 容量 2 时 pop 取到的是"两帧里较旧的那帧"（帧龄 12.7~25 ms），容量 1 只保留最新帧
+    // （帧龄 0~12.7 ms），处理吞吐不变、排队延迟少约一帧。
+    umt::Subscriber<rm::FrameMsg> sub("frames", 1);
+    // 第一帧：输入尺寸和标定尺寸不一致时，把内参按比例缩放一次。
+    // 用离线视频跑管线时必然遇到（视频 640×480、标定 1440×1080）。
+    // ⚠ 只有**同一颗镜头**换分辨率时这个缩放才对；换成别的相机（视角不同），
+    //    缩放只能让几何自洽，绝对距离不可信 —— 会在日志里警告。
+    bool intrinsics_scaled = false;
+    auto scale_intrinsics_once = [&](const rm::FrameMsg& fm) {
+      if (intrinsics_scaled) return;
+      intrinsics_scaled = true;
+      const double s = static_cast<double>(fm.img.cols) / std::max(1, calib_w);
+      if (std::fabs(s - 1.0) > 1e-3) {
+        aimer.scale_intrinsics(s);
+        std::cerr << "[aimer] ⚠ 输入是 " << fm.img.cols << "×" << fm.img.rows
+                  << "，标定是 " << calib_w << "×" << calib_h
+                  << "。几何已按比例对齐，但如果这不是同一颗镜头，"
+                     "绝对距离不可信（只适合功能验证）。\n";
+      }
+    };
+    rm::OwlDetector* owl = dynamic_cast<rm::OwlDetector*>(module.get());
+    if (!owl) {
+      // ---- 同步回退路径（非 OWL 检测器）----
+      while (g_running) {
+        rm::FrameMsg fm;
+        try {
+          fm = sub.pop_for(200);
+        } catch (const umt::MessageError_Stopped&) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));   // 还没就绪
+          continue;
+        } catch (const umt::MessageError_Timeout&) {
+          continue;
+        } catch (const umt::MessageError_Empty&) {
+          continue;
+        } catch (const std::exception& e) {
+          std::cerr << "[det] 退出：" << e.what() << std::endl;
+          break;
+        }
+        const double t0 = now_ms();
+        rm::DetsMsg dm;
+        dm.img = fm.img;
+        dm.ts_ms = fm.ts_ms;
+        dm.seq = fm.seq;
+        scale_intrinsics_once(fm);
+        dm.dets = module->detect(fm.img.data, fm.img.cols, fm.img.rows,
+                                 static_cast<int>(fm.img.step), opt, &dm.timing);
+        dm.t_detect_end_ms = static_cast<uint64_t>(now_ms());
+        lat_infer.add(dm.timing.infer_ms);
+        lat_pre.add(dm.timing.pre_ms);
+        lat_post.add(dm.timing.post_ms);
+        lat_age.add(now_ms() - static_cast<double>(fm.ts_ms));   // 取帧时间戳 → 检测完成
+        if (st_det.count == 0) st_det.t_first_ms = now_ms();
+        st_det.t_last_ms = now_ms();
+        ++st_det.count;
+        lat_e2e.add(now_ms() - t0);
+        pub_dets.push(dm);
+      }
+      return;
+    }
+    // ---- OWL 双槽异步流水（深度 2，FIFO 发布）----
+    struct Inflight {
+      rm::FrameMsg fm;     // 直到 collect 完成都保持有效（后处理还要读原图）
+      double t0_ms = 0.0;  // 交给检测器的时刻（原检测线程处理耗时的起点）
+    };
+    std::deque<Inflight> inflight;
+    // 延迟感知调度：GPU 在跑最早一帧时，下一帧不立刻预处理入队（那会让它排在 GPU 队列前
+    // 空等一个推理周期，端到端延迟多 ~14 ms），而是等到「预计 GPU 完成前 kPreReserveMs」
+    // 的窗口才 pop + 预处理 + 入队：预处理刚好在 GPU 空出来时收尾，GPU 不饿，
+    // 下一帧也几乎不排队。
+    // next_done_ms 是当前在途帧的 GPU 预计完成时刻：collect 同步返回的壁钟时刻就是
+    // 上一帧实际完成时刻，加上实测 GPU 区间 gpu_est_ms（H2D+推理+D2H，CUDA event 计时）
+    // 就是下一帧的预期完成时刻；首次入队（GPU 当时空闲）时用入队返回时刻 + gpu_est_ms。
+    // ⚠ 不能用"入队时刻 + gpu_est_ms"：那没算新帧在 GPU 队列里等前一帧的时间。
+    double gpu_est_ms = 15.0;
+    double last_enq_ms = -1.0;
+    double next_done_ms = -1.0;
+    constexpr double kPreReserveMs = 7.5;
+    auto collect_and_publish = [&]() {
+      Inflight cur = std::move(inflight.front());
+      inflight.pop_front();
+      rm::DetsMsg dm;
+      dm.img = cur.fm.img;
+      dm.ts_ms = cur.fm.ts_ms;
+      dm.seq = cur.fm.seq;
+      dm.dets = owl->collect_async(&dm.timing);
+      dm.t_detect_end_ms = static_cast<uint64_t>(now_ms());
+      // 首帧包含 TensorRT/CUDA 冷启动（可达 ~90 ms），不参与节拍估计
+      if (dm.timing.infer_ms > 5.0f && dm.timing.infer_ms < 40.0f) {
+        gpu_est_ms = static_cast<double>(dm.timing.infer_ms);
+      }
+      next_done_ms = now_ms() + gpu_est_ms;   // 下一帧（已在 GPU 队列里）的预计完成时刻
+      lat_infer.add(dm.timing.infer_ms);
+      lat_pre.add(dm.timing.pre_ms);
+      lat_post.add(dm.timing.post_ms);
+      lat_age.add(now_ms() - static_cast<double>(cur.fm.ts_ms));   // 取帧时间戳 → 检测完成
+      if (st_det.count == 0) st_det.t_first_ms = now_ms();
+      st_det.t_last_ms = now_ms();
+      ++st_det.count;
+      lat_e2e.add(now_ms() - cur.t0_ms);
+      pub_dets.push(dm);
+    };
     while (g_running) {
+      // 流水线满（2 帧在途）：先按顺序收最早一帧并发布
+      if (inflight.size() >= 2) {
+        collect_and_publish();
+        continue;
+      }
+      if (inflight.size() == 1) {
+        // GPU 已完成最早一帧 → 先收它发布
+        if (owl->is_ready_async()) {
+          collect_and_publish();
+          continue;
+        }
+        // GPU 还在跑：没到「下一帧该准备」的窗口就再等等，不空占流水线
+        const double now = now_ms();
+        const double done_est = (next_done_ms > 0.0) ? next_done_ms : (last_enq_ms + gpu_est_ms);
+        const double window_ms = done_est - kPreReserveMs;
+        if (now < window_ms) {
+          const double slack_ms = std::min(2.0, window_ms - now);
+          std::this_thread::sleep_for(
+              std::chrono::microseconds(static_cast<int>(slack_ms * 1000.0)));
+          continue;
+        }
+      }
+      // 有空槽：取下一帧；已有在途帧时只等很短，不耽误收集已完成的帧
       rm::FrameMsg fm;
+      bool got = false;
       try {
-        fm = sub.pop_for(200);
+        fm = sub.pop_for(inflight.empty() ? 200 : 1);
+        got = true;
       } catch (const umt::MessageError_Stopped&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));   // 还没就绪
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         continue;
       } catch (const umt::MessageError_Timeout&) {
-        continue;
       } catch (const umt::MessageError_Empty&) {
-        continue;
       } catch (const std::exception& e) {
         std::cerr << "[det] 退出：" << e.what() << std::endl;
         break;
       }
-      const double t0 = now_ms();
-      rm::DetsMsg dm;
-      dm.img = fm.img;
-      dm.ts_ms = fm.ts_ms;
-      dm.seq = fm.seq;
-      // 第一帧：输入尺寸和标定尺寸不一致时，把内参按比例缩放一次。
-      // 用离线视频跑管线时必然遇到（视频 640×480、标定 1440×1080）。
-      // ⚠ 只有**同一颗镜头**换分辨率时这个缩放才对；换成别的相机（视角不同），
-      //    缩放只能让几何自洽，绝对距离不可信 —— 会在日志里警告。
-      if (st_det.count == 0) {
-        const double s = static_cast<double>(fm.img.cols) / std::max(1, calib_w);
-        if (std::fabs(s - 1.0) > 1e-3) {
-          aimer.scale_intrinsics(s);
-          std::cerr << "[aimer] ⚠ 输入是 " << fm.img.cols << "×" << fm.img.rows
-                    << "，标定是 " << calib_w << "×" << calib_h
-                    << "。几何已按比例对齐，但如果这不是同一颗镜头，"
-                       "绝对距离不可信（只适合功能验证）。\n";
+      if (got) {
+        scale_intrinsics_once(fm);
+        const double t0 = now_ms();
+        if (owl->submit_async(fm.img.data, fm.img.cols, fm.img.rows,
+                              static_cast<int>(fm.img.step), opt)) {
+          last_enq_ms = now_ms();
+          if (inflight.empty()) {   // GPU 当时空闲：这一帧从入队返回时刻起算
+            next_done_ms = last_enq_ms + gpu_est_ms;
+          }
+          Inflight inf;
+          inf.fm = std::move(fm);
+          inf.t0_ms = t0;
+          inflight.push_back(std::move(inf));
         }
+        continue;
       }
-      dm.dets = module->detect(fm.img.data, fm.img.cols, fm.img.rows,
-                               static_cast<int>(fm.img.step), opt, &dm.timing);
-      dm.t_detect_end_ms = static_cast<uint64_t>(now_ms());
-      lat_infer.add(dm.timing.infer_ms);
-      if (st_det.count == 0) st_det.t_first_ms = now_ms();
-      st_det.t_last_ms = now_ms();
-      ++st_det.count;
-      lat_e2e.add(now_ms() - t0);
-      pub_dets.push(dm);
+      // 没取到新帧：最早一帧若已完成就先收集发布，不等下一帧到达
+      if (!inflight.empty() && owl->is_ready_async()) {
+        collect_and_publish();
+      }
     }
   });
 
@@ -539,8 +695,11 @@ int main(int argc, char** argv) {
       cv::Mat canvas = dm.img.clone();
       g_frame_w.store(canvas.cols);
       g_frame_h.store(canvas.rows);
+      // 当前我方阵营（每帧读一次原子量，本帧内保持一致）
+      const rm::TeamColor cur_ours =
+          static_cast<rm::TeamColor>(g_our_color.load());
       for (const auto& d : dm.dets) {
-        if (!d.is_enemy(ours)) continue;
+        if (!d.is_enemy(cur_ours)) continue;
         ++enemy_total;
         cv::rectangle(canvas, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
                       cv::Point(static_cast<int>(d.bbox[2]), static_cast<int>(d.bbox[3])),
@@ -648,6 +807,11 @@ int main(int argc, char** argv) {
         break;
       }
       const double t0 = now_ms();
+      // 当前我方阵营：初值来自配置/命令行，运行时由 io 线程按电控 self_color 更新。
+      // 每帧取一次，本帧内 set_ours / 过滤 / 板号映射都用同一个 cur_ours。
+      const rm::TeamColor cur_ours =
+          static_cast<rm::TeamColor>(g_our_color.load());
+      aimer.set_ours(cur_ours);
       // 弹速：用 C 板转发的裁判系统 0x0207 初速度；没有有效值（裁判系统离线/还没收到）
       // 就回到配置里的默认 22 m/s
       const float v0 = g_v0_override.load();
@@ -658,7 +822,14 @@ int main(int argc, char** argv) {
         solver.config().cam_vel_y = g_cam_vy.load();
         solver.config().cam_vel_z = g_cam_vz.load();
       }
-      auto dec = aimer.step(dm.dets, dm.ts_ms);
+      // 只把敌方检测送进 Aimer（在 PnP/EKF 之前显式过滤）：
+      // 我方同色与未知颜色的检测完全不进 PnP/EKF，也就不会产生云台/开火指令。
+      std::vector<rm::Detection> enemy_dets;
+      enemy_dets.reserve(dm.dets.size());
+      for (const auto& d : dm.dets) {
+        if (d.is_enemy(cur_ours)) enemy_dets.push_back(d);
+      }
+      auto dec = aimer.step(enemy_dets, dm.ts_ms);
 
       rm::TargetCmd cmd;
       cmd.ts = dm.ts_ms;
@@ -678,7 +849,7 @@ int main(int argc, char** argv) {
         cmd.omega_deg = dec.omega_deg;          // 目标角速度（给电控判反陀螺）
         // 类别 → 板号：模型类别是 B1..B5,BO,BS,R1..R5,RO,RS；
         // 敌方那一组的类别序号 +1 就是板号（BO/BS = 大装甲/英雄，算 6/7）
-        const int enemy_base = (ours == rm::TeamColor::kRed) ? 0 : 7;
+        const int enemy_base = (cur_ours == rm::TeamColor::kRed) ? 0 : 7;
         cmd.target_id = (dec.class_id >= enemy_base && dec.class_id < enemy_base + 7)
                             ? static_cast<uint8_t>(dec.class_id - enemy_base + 1)
                             : static_cast<uint8_t>(255);
@@ -804,6 +975,15 @@ int main(int argc, char** argv) {
       v.ts_ms = static_cast<uint32_t>(now_ms());
       v.fire_ready = 0;
     };
+    // 实际发送成功的 vision_to_ec 帧计入统计（含 mode 0 心跳），用于核对 tx_hz 上限下
+    // 的真实组帧/发送节奏（CAN/file/serial 都一样；should_send 拒绝或 send 失败不计）。
+    auto record_v2e_tx = [&]() {
+      const double t = now_ms();
+      if (tx_v2e_ok > 0) lat_tx_gap.add(t - tx_last_ms);
+      else tx_first_ms = t;
+      tx_last_ms = t;
+      ++tx_v2e_ok;
+    };
     while (g_running) {
       // 1) 先收电控的回复（不阻塞）
       while (ec_ch && e2v) {
@@ -816,6 +996,25 @@ int main(int argc, char** argv) {
         // v0 ≤ 1.0（含 0）视为裁判系统没有可用弹速，清掉旧值并回到默认 22 m/s
         g_v0_override.store(msg.v0 > 1.0f ? msg.v0 : 0.0f);
         g_ec_mode.store(msg.mode);
+        // 我方阵营：电控回传的 self_color（0=红 1=蓝）实时覆盖配置初值。
+        // --our-color 显式指定 = 测试强制固定，不再被电控改写。
+        // 非法值（非 0/1）忽略并保留旧阵营，只告警一次。
+        if (!g_our_color_forced.load()) {
+          if (msg.self_color <= 1) {
+            const rm::TeamColor next = (msg.self_color == 0) ? rm::TeamColor::kRed
+                                                             : rm::TeamColor::kBlue;
+            const int prev = g_our_color.exchange(static_cast<int>(next));
+            if (prev != static_cast<int>(next)) {
+              std::printf("[vision] 我方阵营切换：%s（ec self_color=%u）\n",
+                          rm::team_color_name(next),
+                          static_cast<unsigned>(msg.self_color));
+              std::fflush(stdout);
+            }
+          } else if (!g_self_color_warned.exchange(true)) {
+            std::cerr << "[vision] ⚠ 电控 self_color=" << static_cast<int>(msg.self_color)
+                      << " 非法（只接受 0=红方 1=蓝方），忽略并保留当前阵营" << std::endl;
+          }
+        }
         // 相机自运动量：电控给什么就用什么（相机系 m/s）
         g_cam_vx.store(msg.cam_vx);
         g_cam_vy.store(msg.cam_vy);
@@ -839,7 +1038,7 @@ int main(int argc, char** argv) {
         if (cur_mode == 0 && ec_ch && v2e &&
             ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
           fill_safe_heartbeat(++seq);
-          ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+          if (ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v))) record_v2e_tx();
         }
         continue;
       } catch (const rm::TargetCmd&) {
@@ -880,7 +1079,7 @@ int main(int argc, char** argv) {
           v.seq = ++seq;
           v.ts_ms = static_cast<uint32_t>(cmd.ts);
         }
-        ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+        if (ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v))) record_v2e_tx();
       }
 
       // 4) 操作手提示帧（cmd 3）：给 C 板转发到图传链路，让操作手看到标记
@@ -940,7 +1139,7 @@ int main(int argc, char** argv) {
                                         acfg.armor_half_w, acfg.armor_half_h);
           }
           a.will_hit = will_hit ? 1 : 0;
-          ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a));
+          if (ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a))) ++tx_assist_ok;
         }
       }
       if (st_io.count - last_print >= 30) {
@@ -1112,6 +1311,14 @@ int main(int argc, char** argv) {
     std::printf("  CRC 错 %llu   重同步 %llu   发送失败 %llu\n",
                 (unsigned long long)st.crc_errors, (unsigned long long)st.resyncs,
                 (unsigned long long)st.tx_fail);
+    if (tx_v2e_ok > 0) {
+      const double span_s = (tx_last_ms - tx_first_ms) / 1000.0;
+      const double tx_fps = (span_s > 0.0) ? (static_cast<double>(tx_v2e_ok - 1) / span_s) : 0.0;
+      std::printf("  vision_to_ec 实发 %llu 帧（首末跨度 %.2f s → %.1f fps），assist_to_ec 实发 %llu 帧\n",
+                  (unsigned long long)tx_v2e_ok, span_s, tx_fps,
+                  (unsigned long long)tx_assist_ok);
+      lat_tx_gap.summary("vision_to_ec 发送间隔");
+    }
   }
   if (db_ch) {
     const auto& st = db_ch->stats();
@@ -1139,7 +1346,10 @@ int main(int argc, char** argv) {
   std::printf("  端到端（采集→检测完成）：\n");
   lat_grab.summary("取帧耗时");
   lat_infer.summary("推理耗时");
+  lat_pre.summary("检测-预处理");
+  lat_post.summary("检测-后处理");
   lat_e2e.summary("检测线程处理耗时");
+  lat_age.summary("取帧→检测完成");
   lat_predict.summary("预测线程处理耗时");
   return 0;
 }

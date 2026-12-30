@@ -36,9 +36,30 @@ std::string strip_comment(const std::string& in) {
 
 std::string unquote(const std::string& in) {
   std::string s = trim(in);
-  if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') ||
-                        (s.front() == '\'' && s.back() == '\''))) {
-    s = s.substr(1, s.size() - 2);
+  if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+    // 双引号字符串：支持 YAML 常见的转义（\" \\ \n \t \r）
+    std::string out;
+    for (size_t i = 1; i + 1 < s.size(); ++i) {
+      if (s[i] == '\\' && i + 2 < s.size()) {
+        const char e = s[++i];
+        if (e == 'n') out += '\n';
+        else if (e == 't') out += '\t';
+        else if (e == 'r') out += '\r';
+        else out += e;
+      } else {
+        out += s[i];
+      }
+    }
+    return out;
+  }
+  if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'') {
+    // 单引号字符串：'' 表示一个 '
+    std::string out;
+    for (size_t i = 1; i + 1 < s.size(); ++i) {
+      out += s[i];
+      if (s[i] == '\'' && i + 2 < s.size() && s[i + 1] == '\'') ++i;
+    }
+    return out;
   }
   return s;
 }
@@ -567,6 +588,10 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"model.conf_thres", "置信度阈值", true},
       {"model.nms_iou", "NMS IoU", true},
       {"model.num_classes", "类别数", true},
+      {"model.prompt_mode", "OWL 提示词模式（必须 armor）", true},
+      {"model.prompts", "OWL 提示词列表（顺序与 bin 行一一对应）", true},
+      {"model.prompt", "挂载第几条提示词（0 起）", true},
+      {"model.prompt_threshold", "当前提示词阈值 (0,1)", true},
       // ---- 底盘 / 相机自运动补偿 ----
       {"camera_motion.valid", "有没有可信的相机运动速度（真值从 C 板回传）", true},
       {"camera_motion.self_motion_compensation", "要不要做相机自运动补偿", true},

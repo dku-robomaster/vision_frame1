@@ -105,6 +105,16 @@ int main(int argc, char** argv) {
       for (const auto& f : s.fields()) sum += rm::tx::field_width(f.type);
       check(s.size() == sum, "固定区长度 = 字段宽度之和");
     }
+    if (schemas.count("ec_to_vision")) {
+      const auto& s = schemas["ec_to_vision"];
+      check(s.cmd() == 2, "ec_to_vision cmd=2");
+      check(s.ver() == 8, "ec_to_vision VER 8");
+      check(s.size() == 33, "ec_to_vision 固定区 33 字节");
+      const int idx = s.index_of("self_color");
+      check(idx >= 0 && idx == static_cast<int>(s.fields().size()) - 1 &&
+                s.offset_of(idx) == 32,
+            "self_color 在字段末尾（偏移 32）");
+    }
   }
 
   if (!schemas.count("vision_to_ec") || !schemas.count("ec_to_vision") ||
@@ -250,6 +260,7 @@ int main(int argc, char** argv) {
     e.gun_yaw_deg = 11.f;
     e.gun_pitch_deg = -5.f;
     e.ts_ms = 999999;
+    e.self_color = 1;
     const std::vector<uint8_t> frame = rm::tx::encode_frame(s.cmd(), rm::tx::encode_e2v(s, e));
 
     auto tr = std::make_unique<rm::tx::FileTransport>("/tmp/rm_transport_test.bin");
@@ -262,8 +273,38 @@ int main(int argc, char** argv) {
     check(got && cmd == s.cmd(), "通道收帧");
     rm::tx::EcToVision e2;
     rm::tx::decode_e2v(s, out, &e2);
-    check(near(e2.v0, 15.5) && e2.mode == 2 && e2.shoot_count == 88,
+    check(near(e2.v0, 15.5) && e2.mode == 2 && e2.shoot_count == 88 && e2.self_color == 1,
           "通道解出的字段正确");
+
+    // VER 8 新增 self_color：0=红方 1=蓝方，位于固定区最后一个字节（偏移 32）
+    for (int color = 0; color <= 1; ++color) {
+      rm::tx::EcToVision c;
+      c.self_color = static_cast<uint8_t>(color);
+      const rm::tx::Payload pc = rm::tx::encode_e2v(s, c);
+      check(pc.size() == 33 && pc.data()[32] == static_cast<uint8_t>(color),
+            color == 0 ? "self_color=0 写在载荷偏移 32" : "self_color=1 写在载荷偏移 32");
+      rm::tx::EcToVision c2;
+      c2.self_color = static_cast<uint8_t>(1 - color);
+      rm::tx::decode_e2v(s, pc, &c2);
+      check(c2.self_color == static_cast<uint8_t>(color),
+            color == 0 ? "self_color=0 编解码往返一致" : "self_color=1 编解码往返一致");
+    }
+    {
+      rm::tx::EcToVision d;
+      const rm::tx::Payload pd = rm::tx::encode_e2v(s, d);
+      check(d.self_color == 0 && pd.data()[32] == 0, "self_color 默认 0（红方）");
+    }
+    {
+      // 旧 C 板 VER 7 的 32 B 载荷（没有 self_color 这一字节）：
+      // 解码必须降级为 0（红方），不能被前一个字段 cam_vz 的残值污染。
+      rm::tx::Payload old(&s);
+      old.resize(32);
+      old.set("cam_vz", 3.0);
+      rm::tx::EcToVision legacy;
+      legacy.self_color = 1;
+      rm::tx::decode_e2v(s, old, &legacy);
+      check(legacy.self_color == 0, "旧 32 B 载荷缺 self_color → 默认 0（红方）");
+    }
   }
 
   // ⑨ CAN 分片层（与 C 板 dvc_manifold.cpp 同一套规则）
@@ -283,6 +324,7 @@ int main(int argc, char** argv) {
     rm::tx::Payload p_e2v(&s_e2v);
     p_e2v.set("v0", 15.5);
     p_e2v.set("gun_yaw_deg", -3.25);
+    p_e2v.set("self_color", 1);
     const std::vector<uint8_t> f_e2v = rm::tx::encode_frame(s_e2v.cmd(), p_e2v);
     rm::tx::Payload p_ast(&s_ast);
     p_ast.set("seq", 9);
@@ -293,7 +335,7 @@ int main(int argc, char** argv) {
     const auto frags_e2v = rm::tx::can_fragment_frame(f_e2v.data(), f_e2v.size());
     const auto frags_ast = rm::tx::can_fragment_frame(f_ast.data(), f_ast.size());
     check(f_v2e.size() == 42 && frags_v2e.size() == 6, "vision_to_ec 42 B → 6 片");
-    check(f_e2v.size() == 39 && frags_e2v.size() == 6, "ec_to_vision(VER7) 39 B → 6 片");
+    check(f_e2v.size() == 40 && frags_e2v.size() == 6, "ec_to_vision(VER8) 40 B → 6 片");
     check(f_ast.size() == 61 && frags_ast.size() == 9, "assist_to_ec(VER3) 61 B → 9 片");
     check(frags_v2e[0][0] == 0 && frags_v2e[0][1] == 0xA5 && frags_v2e[0][2] == s_v2e.cmd() &&
               frags_v2e[0][4] == static_cast<uint8_t>(s_v2e.size()),
@@ -303,8 +345,9 @@ int main(int argc, char** argv) {
       if (frags_v2e[i][0] != static_cast<uint8_t>(i)) frag_ok = false;
     }
     check(frag_ok, "分片序号从 0 连续递增");
-    check(frags_e2v.back()[5] == 0 && frags_e2v.back()[6] == 0 && frags_e2v.back()[7] == 0,
-          "ec_to_vision 最后一帧补 0（有效 4 字节）");
+    check(frags_e2v.back()[0] == 5 && frags_e2v.back()[3] == 1 &&
+              frags_e2v.back()[6] == 0 && frags_e2v.back()[7] == 0,
+          "ec_to_vision 最后一帧 idx=5、self_color=1 在 Data[3]、补 2 字节 0");
     check(frags_ast.back()[0] == 8 &&
               frags_ast.back()[3] == 1 && frags_ast.back()[6] == 0 && frags_ast.back()[7] == 0,
           "assist_to_ec 最后一帧 idx=8、will_hit=1、补 2 字节 0");

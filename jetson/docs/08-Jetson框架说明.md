@@ -136,11 +136,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 
 检测线程只通过 `rm::Detector` 接口调用检测器，输出契约是 `rm::Detection`（`types.h`）：`pts[4]` 四个灯条角点（左上 → 左下 → 右下 → 右上，原图像素）、`class_id`（装甲板类别编号 0..13）、`conf`、`bbox`（调试/叠加用）。后面的 PnP/选板/EKF/弹道/MPC/传输/叠加只认 `Detection`，不依赖具体检测算法。
 
-当前默认检测器已换为 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine` 并读取同目录 `owl_text_armor.json`（提示词、逐条阈值、NMS/面积上限等参数）与 `owl_text_armor.bin`（[Q,512] float32 文本 embedding）；`detect()` 做 512×512 letterbox + 归一化（与 `owl_rt.preprocess_bgr(fast=True)` 数值一致，含其 blobFromImage 均值通道顺序）→ TRT 同步推理 → 图像/文本相似度 sigmoid + argmax + 逐提示词阈值 → 跨提示词 IoU 0.55 NMS（最多 4 个提案，最小边 16px，面积上限 0.62 全图）→ 每个提案框内移植 `target_refiner.py` 的 armor 路径（ROI 外扩 15%/至少 8px、缩到 ≤256、V/W 双通道竖直开运算、连通域 minAreaRect、灯条配对含数字亮度硬条件 frac≥0.012、前 2 对、可选梯度亚像素）→ 灯条内部高彩度像素（chroma≥24）按 B−R 加权均值判蓝/红，蓝 `class_id=6`（BS）、红 `13`（RS），`conf=clamp(refine_score,0,1)`，`bbox` 为四角外接框，`pts` 顺序 TL→BL→BR→TR。颜色样本不足（<8 个彩度像素）或信号弱（|B−R|≤12）时丢弃该检测。
-
-主循环只支持 **armor** 模式：下游 PnP 按 132×54 mm 物点解算且用类别颜色判敌我；`black_rect` / `dot_matrix` 没有物理尺寸和颜色语义，不接入主循环（元数据若 `mode != "armor"`，`load()` 或热加载会直接拒绝/保留旧配置）。提示词热加载：`OwlDetector::detect()` 开头（`maybe_reload()`）每帧用 `last_write_time`+`file_size` 检查 `owl_text_armor.json` 与 `owl_text_armor.bin`（含 `RM_OWL_TEXT_META`/`RM_OWL_TEXT_EMBED` 覆盖路径）；变化时在栈上重建一份 `TextState` 并完整校验（mode=armor、prompts/thresholds 数量、`Q×embed_dim×4` 字节、json 的 `embed_md5` 与 bin 实际 MD5、数值范围），全部通过才加锁一次性换入 prompts/thresholds/te_norm/NMS 等，失败保留旧配置并打印 `[owl] reload failed (...) keep old`（同一失败签名 ≥2s 限频，每帧重试直到成功）；成功打印 `[owl] reloaded prompts (N, md5=...): "..."@thr ...`。`OwlDetector::prompts()/thresholds()` getter 加锁返回拷贝，跨线程也不会引用悬空。日常换词在 Jetson `~/rm_vision/jetson` 下执行 `./set_prompt.sh ...`（包装 `tools/owl_prompt.py`：生成新 embedding → 先原子替换 bin 再替换 json → 默认同步写回 `~/owlvit/owl_targets.py` 和 `final_prompts.json`，`--no-sync-owl-targets` 关闭；`--show` 看当前挂载、`--from-owl-targets` 按源文件生成、`--file` 从文件读）；`tools/gen_owl_text_embed.py` 保留兼容并与 `owl_prompt.py` 共用函数。改 `rm_config.yaml`（如 `model.conf_thres`）仍需重启。亚像素默认关（`owl_text_armor.json` 的 `"subpixel": false`，环境变量 `RM_OWL_SUBPIXEL=1` 优先可临时打开）。旧的 YOLO26 + TensorRT 实现 `TrtModule` 仍在 `trt_module.cpp`，供对照/显式回退；`rm_infer` 也通过 `make_default_detector()` 使用默认检测器。
-
-更换主循环挂载提示词的快捷命令与日志说明见 [../README.md](../README.md) 的「更换主循环挂载的提示词（OWL armor）」（`./set_prompt.sh "p1" "p2" [--threshold 0.085]` / `--show` / `--file` / `--from-owl-targets`；运行中的进程自动热加载，无需重启）。
+当前默认检测器是 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，并从 `rm_config.yaml` 的 `model.prompt_mode / prompts / prompt / prompt_threshold` 读取提示词配置（`RM_OWL_CONFIG` 可覆盖 yaml 路径，默认 `config/rm_config.yaml`），只挂载 `prompts[prompt]` 这一条和 `owl_text_armor.bin` 对应行；改 prompt 索引或阈值后重启主循环生效，不再热加载。`owl_text_armor.json` 提供 embedding/NMS/面积等参数并校验 prompt 列表与 yaml 一致，改 prompt 文本后用 `tools/gen_owl_text_embed.py` 或 `./set_prompt.sh` 重新生成 bin/json。主循环只支持 `armor` 模式，输出 `class_id` 6=BS（蓝）/13=RS（红）。
 
 ---
 
@@ -255,7 +251,7 @@ sudo ip link set can0 up type can bitrate 1000000
 candump can0        # 可选：应能看到 0x310（Jetson→C 板）和 0x311（C 板→Jetson）
 ```
 
-`rm_config.yaml` 里 `transport.ec.mode: can`、`device: can0`、`tx_hz: 50`、`output_mode: position`。
+`rm_config.yaml` 里 `transport.ec.mode: can`、`device: can0`、`tx_hz: 75`、`output_mode: position`。
 帧格式是 A5 帧按 7 字节分片：0x310 发 cmd1/cmd3，0x311 收 cmd2；细节见 C 板工程 `USER_Files/2_Device/Manifold/README.md`。
 旧 UART（`transport.ec.mode: serial`，40-pin 排针 `/dev/ttyTHS1`，115200）仅作兼容保留。
 ### 7.1 编译
@@ -288,6 +284,12 @@ cd ~/rm_vision/jetson
 # 台架模式：不往外发，存图看
 ./build/rm_pipeline --camera --mode bench --save-dir /tmp/bench
 ```
+
+### 7.2a 主循环检测吞吐与发送频率（2026-12-30）
+
+默认 OWL 检测器在 `rm_pipeline` 里走双槽异步流水（`OwlDetector::submit_async/collect_async`）：GPU 推理当前帧时，CPU 预处理下一帧、后处理上一帧；单 worker 按提交顺序 FIFO 发布 `DetsMsg`，`seq/ts` 不乱序。延迟感知调度只在预计 GPU 完成前约 7.5 ms 才准备下一帧（`gpu_est_ms` 用上一帧 CUDA event 实测的 GPU 区间）；`frames` 队列容量为 1（相机 78.9 fps > 检测 ~68 fps，必然丢帧时只保留最新帧，排队少约一帧）。相机 1440×1080、固定曝光 2 ms / 增益 8 dB、`prompt: 0` / 0.085、512 letterbox、OpenCV 精修与颜色阈值全部不变，异步路径与同步 `detect()` 共用同一 `preprocess/postprocess`，三张回归图检测结果与基线一致。
+
+15 W 模式实测（`./run_camera.sh ./build/rm_pipeline --camera --mode bench --seconds 6`，两次）：sensors 78.9 fps，detection 67.9 fps，GPU 区间 p50 14.5 ms，预处理 p50 4.0 ms / 后处理 p50 0.76 ms；「取帧→检测完成」p50 29.3 ms / p95 34.9 ms（同二进制同步回退 + 容量 2 队列对照：39.8 / 46.6 ms，吞吐 48.8 fps）。`transport.ec.tx_hz: 75`（`Channel::should_send` 取整节拍 13 ms ≈ 76.9 Hz 上限）；file 后端（不碰 CAN）实测 vision_to_ec 实发 68.0 fps、间隔 p50 14.7 ms / p95 14.8 ms，assist_to_ec 实发 25 Hz、`assist_hz` 未动。CAN 1 Mbps 负载估计：vision_to_ec 42 B/帧 = 6 片 × 68 fps + assist_to_ec 61 B/帧 = 9 片 × 25 fps ≈ 634 片/s ≈ 7–8% 总线（含位填充上界）。真实 C 板与 CAN 物理总线未在环。
 
 ### 7.2b 用别人的视频跑
 分辨率不一致的注意事项和自己录视频的命令见 [08-Jetson踩坑与排错.md](08-Jetson踩坑与排错.md)「分辨率和镜头不一致」。

@@ -1,4 +1,4 @@
-// aimer.cpp —— PnP + 目标选择 + 切换策略
+// aimer.cpp —— PnP + 最近目标选择 + 一致性门
 #include "aimer.hpp"
 
 #include <algorithm>
@@ -89,9 +89,9 @@ AimerConfig load_aimer_config(const cfg::Config& c) {
   cfg.pred.r_yaw = static_cast<float>(c.get_double("ekf.r_yaw", cfg.pred.r_yaw));
   cfg.pred.max_dt = static_cast<float>(c.get_double("ekf.max_dt", cfg.pred.max_dt));
   std::printf("[aimer] 参数：内参 fx=%.1f fy=%.1f cx=%.1f cy=%.1f，我方=%s，"
-              "换板阈值 %.1f°，EKF q_pos=%.4f\n",
+              "外推 %d 帧，EKF q_pos=%.4f\n",
               cfg.fx, cfg.fy, cfg.cx, cfg.cy, team_color_name(cfg.ours),
-              cfg.switch_deg, cfg.pred.q_pos);
+              cfg.extrapolate_frames, cfg.pred.q_pos);
   return cfg;
 }
 
@@ -272,6 +272,7 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
   out->pos[0] = static_cast<float>(tx);
   out->pos[1] = static_cast<float>(ty);
   out->pos[2] = static_cast<float>(tz);
+  out->depth = static_cast<float>(dist);
   out->face_rad = static_cast<float>(face);
   out->class_id = det.class_id;
   out->conf = det.conf;
@@ -288,6 +289,17 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
 
 Aimer::Aimer(const AimerConfig& cfg) : cfg_(cfg), ekf_(cfg.pred) {}
 
+void Aimer::set_ours(TeamColor c) {
+  if (cfg_.ours == c) return;
+  cfg_.ours = c;
+  std::printf("[aimer] 我方阵营切换为 %s → 只打 %s装甲板\n",
+              team_color_name(c), c == TeamColor::kRed ? "蓝方" : "红方");
+  // 旧锁定目标现在属于我方；清掉状态，不能继续外推或输出
+  ekf_.reset();
+  locked_class_ = -1;
+  lost_ = 0;
+}
+
 bool Aimer::predict_armor_at(double t_ms, float out[3]) const {
   if (!ekf_.initialized() || locked_class_ < 0) return false;
   ekf_.predict_armor_ms(static_cast<float>(t_ms),
@@ -295,8 +307,19 @@ bool Aimer::predict_armor_at(double t_ms, float out[3]) const {
   return true;
 }
 
-// 统一入口：切到某块板。所有改动 locked_class_ 的地方都走这里，
-// 这样 since_switch_ 和日志不会漏。
+// 统一入口：切到某个目标。所有改动 locked_class_ 的地方都走这里，保证日志一致。
+void Aimer::lock_to(int class_id, float face_deg, float dist_m, const char* reason) {
+  if (class_id == locked_class_) return;
+  if (locked_class_ >= 0) {
+    std::printf("[aimer] 切换目标 %s → %s（%s，正对 %.1f°，%.2f m）\n",
+                kClassNames[locked_class_], kClassNames[class_id], reason, face_deg, dist_m);
+  } else {
+    std::printf("[aimer] 锁定 %s（%s，正对 %.1f°，%.2f m）\n",
+                kClassNames[class_id], reason, face_deg, dist_m);
+  }
+  locked_class_ = class_id;
+}
+
 // 输入帧和标定尺寸不一致时按比例缩放内参（见 aimer.hpp 的说明）
 void Aimer::scale_intrinsics(double s) {
   if (s <= 0.0 || s == 1.0) return;
@@ -307,21 +330,6 @@ void Aimer::scale_intrinsics(double s) {
   std::fprintf(stderr, "[aimer] 输入尺寸和标定尺寸不一致，内参按 %.4f 缩放："
                        "fx=%.1f fy=%.1f cx=%.1f cy=%.1f\n",
                s, cfg_.fx, cfg_.fy, cfg_.cx, cfg_.cy);
-}
-
-void Aimer::lock_to(int class_id, float face_deg, float dist_m, const char* reason) {
-  if (class_id == locked_class_) return;
-  if (locked_class_ >= 0) {
-    std::printf("[aimer] 切板 %s → %s（%s，正对 %.1f°，%.2f m）\n",
-                kClassNames[locked_class_], kClassNames[class_id], reason, face_deg, dist_m);
-  } else {
-    std::printf("[aimer] 锁定 %s（%s，正对 %.1f°，%.2f m）\n",
-                kClassNames[class_id], reason, face_deg, dist_m);
-  }
-  locked_class_ = class_id;
-  since_switch_ = 0;
-  pending_class_ = -1;
-  pending_count_ = 0;
 }
 
 TargetDecision Aimer::step(const std::vector<Detection>& dets, uint64_t ts_ms) {
@@ -338,7 +346,6 @@ TargetDecision Aimer::step(const std::vector<Detection>& dets, uint64_t ts_ms) {
     ms.push_back(m);
   }
   out.n_obs = static_cast<int>(ms.size());
-  if (since_switch_ < 1000000) ++since_switch_;
   if (ms.empty()) {
     ++lost_;
     if (lost_ <= cfg_.extrapolate_frames && ekf_.initialized()) {
@@ -365,94 +372,22 @@ TargetDecision Aimer::step(const std::vector<Detection>& dets, uint64_t ts_ms) {
       }
       ekf_.reset();
       locked_class_ = -1;
-      pending_class_ = -1;
-      pending_count_ = 0;
       out.valid = false;
     }
     return out;
   }
 
-  // ---- ② 选观测：正对优先，同类优先 ----
-  auto best_of = [&](int cls) -> const MeasArmor* {
-    const MeasArmor* b = nullptr;
-    for (const auto& m : ms) {
-      if (cls >= 0 && m.class_id != cls) continue;
-      if (!b || m.face_rad < b->face_rad) b = &m;
-    }
-    return b;
-  };
-
-  const MeasArmor* chosen = nullptr;
-  if (locked_class_ >= 0) {
-    const MeasArmor* keep = best_of(locked_class_);
-    const MeasArmor* cand = best_of(-1);
-    if (keep && cand && cand->class_id != locked_class_) {
-      const float gain = (keep->face_rad - cand->face_rad) * kRad2Deg;
-      // 锁的板太斜时，不再要求「改善 switch_deg」，直接按 confirm_frames 换
-      // 迟滞 + 连续确认 + 最短驻留，三者一起防抖
-      const bool can_switch = since_switch_ >= cfg_.min_dwell_frames;
-      if (gain > cfg_.switch_deg && can_switch) {
-        // 双阈值：连续 confirm_frames 帧都占优才真换
-        if (pending_class_ == cand->class_id) ++pending_count_;
-        else { pending_class_ = cand->class_id; pending_count_ = 1; }
-        if (pending_count_ >= cfg_.confirm_frames) {
-          char why[64];
-          std::snprintf(why, sizeof(why), "正对度改善 %.1f°，连续 %d 帧", gain, pending_count_);
-          lock_to(cand->class_id, cand->face_rad * kRad2Deg,
-                  std::sqrt(cand->pos[0]*cand->pos[0] + cand->pos[1]*cand->pos[1] +
-                            cand->pos[2]*cand->pos[2]), why);
-          chosen = cand;
-          out.switched = true;
-        } else {
-          chosen = keep;
-        }
-      } else {
-        pending_class_ = -1;
-        pending_count_ = 0;
-        if (keep) {
-          chosen = keep;
-        } else if (cand) {
-          // 锁的那块这一帧不可见 → 改锁。必须走 lock_to，否则会出现
-          // 「报出来的类别变了、locked_class_ 没变」的静默换板，表现为每帧抖（实测 0.03s）
-          chosen = cand;
-          lock_to(cand->class_id, cand->face_rad * kRad2Deg,
-                  std::sqrt(cand->pos[0]*cand->pos[0] + cand->pos[1]*cand->pos[1] +
-                            cand->pos[2]*cand->pos[2]), "原锁定不可见");
-        }
-      }
-    } else {
-      pending_class_ = -1;
-      pending_count_ = 0;
-      if (keep) {
-        chosen = keep;
-      } else if (cand) {
-        chosen = cand;
-        lock_to(cand->class_id, cand->face_rad * kRad2Deg,
-                std::sqrt(cand->pos[0]*cand->pos[0] + cand->pos[1]*cand->pos[1] +
-                          cand->pos[2]*cand->pos[2]), "原锁定不可见");
-      }
-    }
-  } else {
-    chosen = best_of(-1);
-    if (chosen) {
-      lock_to(chosen->class_id, chosen->face_rad * kRad2Deg,
-              std::sqrt(chosen->pos[0]*chosen->pos[0] + chosen->pos[1]*chosen->pos[1] +
-                        chosen->pos[2]*chosen->pos[2]), "首次锁定");
-      out.switched = (locked_class_ != chosen->class_id);
-    }
+  // ---- ② 选观测：PnP 距离最近（离相机最近），每帧重新确定，无滞回 ----
+  const MeasArmor* chosen = &ms[0];
+  for (const auto& m : ms) {
+    if (m.depth < chosen->depth) chosen = &m;
   }
-  if (!chosen) {          // 锁的那类这一帧没有 → 正常改锁（以前这里是静默换板，抖动的根源）
-    chosen = best_of(-1);
-    if (chosen) {
-      lock_to(chosen->class_id, chosen->face_rad * kRad2Deg,
-              std::sqrt(chosen->pos[0]*chosen->pos[0] + chosen->pos[1]*chosen->pos[1] +
-                        chosen->pos[2]*chosen->pos[2]), "原锁定不可见");
-    }
+  const bool changed = (chosen->class_id != locked_class_);
+  if (changed) {
+    // 换目标统一走 lock_to，类别/日志与 locked_class_ 保持同步
+    lock_to(chosen->class_id, chosen->face_rad * kRad2Deg, chosen->depth, "最近目标");
   }
-  if (!chosen) {
-    ++lost_;
-    return out;
-  }
+  out.switched = changed;
 
   // ---- ③ 一致性门 + 喂给 EKF ----
   // 平面 PnP 的法线有 180° 二义性：如果观测到的板角与 EKF 预测差太多，

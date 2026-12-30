@@ -63,6 +63,8 @@ Payload encode_e2v(const Schema& s, const EcToVision& v) {
   p.set("cam_vx", v.cam_vx);
   p.set("cam_vy", v.cam_vy);
   p.set("cam_vz", v.cam_vz);
+  // VER 8 新增：我方阵营（0=红 1=蓝）
+  p.set("self_color", v.self_color);
   return p;
 }
 
@@ -81,6 +83,12 @@ bool decode_e2v(const Schema& s, const Payload& p, EcToVision* v) {
   p.get("cam_vx", &d); v->cam_vx = static_cast<float>(d);
   p.get("cam_vy", &d); v->cam_vy = static_cast<float>(d);
   p.get("cam_vz", &d); v->cam_vz = static_cast<float>(d);
+  // 我方阵营（VER 8 新增）。⚠ 先置 0（红方）再读：老版本 C 板发的 32 B 帧里
+  // 没有这一位，p.get 失败时 d 还留着上一个字段 cam_vz 的值，不能直接拿来用。
+  v->self_color = 0;
+  if (p.get("self_color", &d)) {
+    v->self_color = static_cast<uint8_t>(d);
+  }
   (void)s;
   return true;
 }

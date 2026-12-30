@@ -7,31 +7,21 @@ python3 jetson/tools/uart_probe.py
 python3 jetson/tools/uart_probe.py --port /dev/ttyTHS1 --seconds 3
 ```
 
-## OWL armor 提示词工具（主循环热加载）
-在 Jetson 上运行（需要 torch + transformers + 已缓存的 `google/owlvit-base-patch32`；在 `~/rm_vision/jetson` 下）：
+## OWL armor 提示词工具（入口：rm_config.yaml，改完需重启）
+主循环提示词/阈值/选择写在 `config/rm_config.yaml` 的 `model` 段：`prompt_mode: armor`、`prompts`（块列表，顺序 = `owl_text_armor.bin` 的行）、`prompt`（挂载第几条，0 开始）、`prompt_threshold`。`OwlDetector::load()` 启动时读一次，运行中不热加载；改 yaml 后重启 `rm_pipeline`/`rm_infer` 生效。
 
+在 Jetson `~/rm_vision/jetson` 下（需要 python3 + PyYAML；改词/阈值还需要 torch + transformers + 缓存的 `google/owlvit-base-patch32`）：
 ```bash
-# 一条命令换词：生成 embedding + 原子更新 models/owl_text_armor.{bin,json}
-# 运行中的 rm_pipeline / rm_infer 检测线程自动热加载，无需重启/重编
-./set_prompt.sh "prompt 1" "prompt 2" --threshold 0.085
-./set_prompt.sh --show                 # 看当前挂载的 prompts/thresholds/md5/mtime，并与 owl_targets.py 对比
-./set_prompt.sh --file prompts.txt     # 每行一条，# 后为注释
-./set_prompt.sh --from-owl-targets     # 按当前 ~/owlvit/owl_targets.py 的 armor 提示词/阈值重新生成
+./set_prompt.sh --select 1                              # 只改 yaml model.prompt，不重生成 bin（重启生效）
+./set_prompt.sh "prompt 1" "prompt 2" --threshold 0.085 # 写 yaml prompts/prompt_threshold + 重生成 bin/json
+./set_prompt.sh --file prompts.txt                      # 每行一条，# 后为注释
+./set_prompt.sh --threshold 0.09                        # 只改阈值（yaml + json thresholds，bin 不变）
+./set_prompt.sh --show                                  # 只读：yaml 模式/索引/全部 prompts/当前挂载文本 + bin/json md5 与一致性
 ```
-`set_prompt.sh` 只是 `python3 tools/owl_prompt.py "$@"` 的包装。`tools/owl_prompt.py` 的选项：
+`set_prompt.sh` 是 `python3 tools/owl_prompt.py "$@"` 的包装。常用选项：`--config`（默认脚本相对 `../config/rm_config.yaml`）、`--select N`、`--threshold`（须在 (0,1)，默认沿用 yaml）、`--prompt`（可重复）/`--file`、`--out-dir`（默认 `../models`）、`--name`、`--show`。写 prompts 时先校验 token（每条含首尾 ≤16）与 YAML，再原子更新 `owl_text_armor.bin` → `.json` → `rm_config.yaml`（只改 model 段对应键，保留注释和其他段）；`--select N` 只原子改 yaml 的 `model.prompt`。`--show` 显示 yaml 的 `prompt_mode`/`prompt`/全部 prompts/当前挂载文本，以及 bin 实际 md5、json `embed_md5`、yaml 与 json prompts/阈值是否一致。
 
-| 选项 | 含义 |
-| --- | --- |
-| 位置参数 / `--prompt`（可重复） / `--file` | 提示词来源；每条含首尾特殊 token 必须 ≤16，超长报错并列出 token 数 |
-| `--threshold` | 所有提示条目的阈值，默认 0.085，必须在 (0,1) |
-| `--out-dir` | 模型目录，默认脚本相对 `../models`（`~/rm_vision/jetson/models`）；`--name` 改文件名前缀（默认 `owl_text_armor`） |
-| `--show` | 只显示当前挂载的 prompts/thresholds/md5/文件 mtime，并核对 bin 实际 md5 与源文件一致性 |
-| `--from-owl-targets` | 按 `--owl-targets`（默认 `~/owlvit/owl_targets.py`）里的 `TARGET_PROMPTS["armor"]`/`THRESH_BY_MODE["armor"]` 生成 |
-| `--owl-targets` / `--final-prompts` | 默认同步写回的源文件路径（`~/owlvit/owl_targets.py`、`~/owlvit/final_prompts.json`）；存在/权限问题计算前报清楚 |
-| `--no-sync-owl-targets` | 只更新模型文件，不写回 `owl_targets.py` / `final_prompts.json` |
+`python3 tools/gen_owl_text_embed.py [--config config/rm_config.yaml] [--out-dir models]` 默认从 yaml 的 `model.prompts` 读取全部提示词、从 `model.prompt_threshold` 读取阈值，生成 `[Q,512]` float32 bin + json（prompts 与 yaml 同步；保留已有 json 的 nms/面积/框数等参数）。json 的 `prompts` 必须与 yaml 完全一致，检测器启动时校验行数/`embed_md5`，不一致会明确报错并提示重新生成。旧 `--from-owl-targets` 仍可按 `~/owlvit/owl_targets.py` 临时生成（不写 yaml）；`--sync-owl-targets` 才写回 `owl_targets.py`/`final_prompts.json`，默认不再写回（`--no-sync-owl-targets` 保留兼容）。
 
-默认写回 `owl_targets.py` 的 `TARGET_PROMPTS["armor"]`/`THRESH_BY_MODE["armor"]` 和 `final_prompts.json` 的 `armor`/`thresholds.armor`（仅替换对应片段，保留其余内容和注释），防止 `gen_owl_text_embed.py` 下次运行覆盖回旧词。模型文件更新顺序是**先 bin 后 json**（各用同目录临时文件 + fsync + `os.replace`）；检测器每帧按 mtime+size 轮询、校验 `embed_md5` 后原子换入内存，失败保留旧配置并打印 `[owl] reload failed (...) keep old`。元数据 `source` 会标明 `owl_prompt.py CLI` / `owl_prompt.py --file <路径>` / `TARGET_PROMPTS['armor'] in <路径>`，`created` 为当前时间。
-
-旧脚本 `tools/gen_owl_text_embed.py --out-dir models` 保留兼容：按 `~/owlvit/owl_targets.py` 的 armor 词/阈值生成（与 `owl_prompt.py` 共用 `load_processor/validate_prompt_tokens/compute_embeddings/build_meta/write_embedding_atomic`），`final_prompts.json` 不一致时告警并以 `owl_targets.py` 为准；超长同样报错。换词后可用 `./build/rm_owl_detector_test --image ~/owlvit/100.jpg --iters 10 --draw /tmp/owl_100.jpg` 验收分数/角点；改 `rm_config.yaml`（例如 `model.conf_thres`）仍需重启。
+验收：`./build/rm_owl_detector_test --image ~/owlvit/100.jpg --iters 5 [--config xxx.yaml]`（启动日志打印 `prompt_config/prompt_mode/prompt_index/prompt_selected/threshold/md5`；`--config` 会设为 `RM_OWL_CONFIG`，也可直接 `RM_OWL_CONFIG=/tmp/x.yaml ./build/...`）。换词/重启后用该测试核对分数与角点；改 `model.conf_thres`、`model.prompt` 等 yaml 参数均需重启。
 
 板卡部署、上传、探测环境这些从 PC 触发的脚本在 `pc\deploy\`，不要和板端脚本混在一起。其它板端运行代码在 `jetson\src`、`include`、`config`。

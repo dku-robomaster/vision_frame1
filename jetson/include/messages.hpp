@@ -56,6 +56,9 @@ struct EcToVision {
   float cam_vx = 0.f;
   float cam_vy = 0.f;
   float cam_vz = 0.f;
+  // VER 8 新增：C 板当前我方阵营，0=红方（上电默认），1=蓝方（Y 键切换）。
+  // 视觉只处理敌方 = 与 self_color 相反颜色的目标。
+  uint8_t self_color = 0;
 };
 
 // ---------------------------------------------------------------- 操作手提示 → C 板

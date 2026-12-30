@@ -869,21 +869,25 @@ def selftest(protocol_path: Optional[str] = None) -> int:
     #     VER 4 起没有 heat / enemy_hp（血量和热量由 C 板直接发给操作手端）
     #     VER 5 起没有 chassis_yaw_rate_deg_s（视觉不用底盘角速度）
     #     VER 6 起没有 friction_omega_rad_s（弹速改用裁判系统 0x0207 的初速度）
+    #     VER 8 末尾新增 self_color（u8，偏移 +32，0=红方 1=蓝方）
     e2v = {"v0": 15.0, "dial_ready": 1, "mode": 2,
            "shoot_count": 1234, "gun_yaw_deg": 12.5, "gun_pitch_deg": -3.25,
            "ts_ms": 555555,
            # VER 3 新增相机自运动补偿；VER 7 字段改名 cam_vx/vy/vz
-           "cam_vx": 1.5, "cam_vy": -0.5, "cam_vz": 3.0}
+           "cam_vx": 1.5, "cam_vy": -0.5, "cam_vz": 3.0,
+           "self_color": 1}
     ef = encode_ec_to_vision(e2v, proto)
     eres = decode_ec_to_vision(ef, 0, proto)
     ok6 = eres is not None and abs(eres[0].get("v0", 0) - 15.0) < 1e-6 \
-        and eres[0].get("mode") == 2 and eres[0].get("shoot_count") == 1234
+        and eres[0].get("mode") == 2 and eres[0].get("shoot_count") == 1234 \
+        and eres[0].get("self_color") == 1
     check("ec_to_vision 往返一致", ok6)
 
     # ⑥c VER 3 的相机自运动补偿（VER 5/6 分别删了底盘角速度和摩擦轮转速）
     e2v_schema = proto.schema("ec_to_vision")
-    check("ec_to_vision 固定区 32 字节（VER 6 删了 friction_omega_rad_s）",
-          e2v_schema.size == 32, "实测 %d" % e2v_schema.size)
+    check("ec_to_vision VER 8", e2v_schema.ver == 8, "实测 VER %d" % e2v_schema.ver)
+    check("ec_to_vision 固定区 33 字节（VER 8 末尾加了 self_color）",
+          e2v_schema.size == 33, "实测 %d" % e2v_schema.size)
     if eres is not None:
         got = eres[0]
         check("ec_to_vision 相机平动速度往返一致（cam_vx/vy/vz）",
@@ -892,6 +896,8 @@ def selftest(protocol_path: Optional[str] = None) -> int:
               and abs(float(got.get("cam_vz", 0)) - 3.0) < 1e-6,
               "实测 x=%r y=%r z=%r" % (got.get("cam_vx"), got.get("cam_vy"),
                                       got.get("cam_vz")))
+        check("ec_to_vision.self_color 往返一致（1=蓝方）",
+              got.get("self_color") == 1, "实测 %r" % (got.get("self_color"),))
 
     # ⑥b 删掉的字段不能再回来：heat/enemy_hp 归 C 板直接发给操作手端；
     #     chassis_yaw_rate_deg_s 视觉不用，云台自己反向抵消底盘转动；

@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -77,6 +78,8 @@ int main(int argc, char** argv) {
     std::cerr << "[error] 读不到配置 " << config_path << "：" << rcfg.error() << std::endl;
     return 1;
   }
+  // 检测器（OwlDetector::load）按 RM_OWL_CONFIG 找提示词配置；与 --config 保持一致。
+  setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
   if (!cli_conf) conf = static_cast<float>(rcfg.get_double("model.conf_thres", conf));
 
   const rm::TeamColor ours = rm::parse_team_color(our_color);

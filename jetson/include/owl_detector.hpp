@@ -10,8 +10,11 @@
 //
 // 只支持 armor 模式（下游 PnP 用 132×54mm、类别颜色决定敌我）；black_rect / dot_matrix 不进主循环。
 // 文本 embedding 与元数据默认放在 engine 同目录：owl_text_armor.json + owl_text_armor.bin。
-// 热加载：detect() 每帧按这两个文件的 mtime+size 检测变化（含 RM_OWL_TEXT_META/_EMBED 覆盖路径），
-// 重新读取并校验 mode/数量/字节数/md5 后原子替换内存配置；失败保留旧配置并打印 [owl] reload failed。
+// 提示词与选择只在 load() 时从 rm_config.yaml 的 model.prompt_mode/prompts/prompt/prompt_threshold
+// 读取（YAML 路径可用 RM_OWL_CONFIG 覆盖，默认 config/rm_config.yaml，相对启动 cwd）；
+// 主循环只挂载 prompts[prompt] 一条，使用 bin 第 prompt 行 embedding。改 YAML 后需重启程序生效。
+// json 只提供 embed_file/embed_dim/md5/nms/面积/框数等参数，其 prompts 必须与 YAML 完全一致。
+// 运行中不热加载 prompts/阈值（json/bin 变化也要重启后生效）。
 #pragma once
 
 #include <memory>
@@ -30,7 +33,8 @@ class OwlDetector : public Detector {
   OwlDetector& operator=(const OwlDetector&) = delete;
 
   // model_path：OWL encoder 的 TensorRT engine（如 models/encoder_512_fp16.engine）。
-  // 文本 embedding / 阈值元数据从 engine 同目录读取（可用 RM_OWL_TEXT_META / RM_OWL_TEXT_EMBED 覆盖）。
+  // 提示词/选择/阈值读 RM_OWL_CONFIG（默认 config/rm_config.yaml）；文本 embedding 与元数据
+  // 从 engine 同目录读取（可用 RM_OWL_TEXT_META / RM_OWL_TEXT_EMBED 覆盖）。
   bool load(const std::string& model_path) override;
   bool ok() const override;
 
@@ -38,10 +42,27 @@ class OwlDetector : public Detector {
                                 int step, const DetectOptions& opt,
                                 DetectTiming* timing = nullptr) override;
 
+  // ---- 异步流水接口（主循环用）：CPU 预处理/后处理与 GPU 推理重叠，结果顺序不变 ----
+  // submit_async：预处理后用当前 CUDA stream 入队 H2D → TensorRT → D2H，立刻返回。
+  //   调用方必须保证 bgr 在对应 collect_async() 返回前保持有效（后处理还会读原图）；
+  //   最多 2 帧在途（双 host 槽），满了返回 false。不要和同一实例上的同步 detect() 混用。
+  // is_ready_async：最早提交的一帧 GPU 是否已完成（不阻塞）。
+  // collect_async：按提交顺序（FIFO）等最早一帧完成，做后处理并返回该帧结果；
+  //   timing->infer_ms 是该帧在 GPU 上的 H2D+推理+D2H 区间（CUDA event 计时，不含排队）。
+  bool submit_async(const unsigned char* bgr, int width, int height, int step,
+                    const DetectOptions& opt);
+  bool is_ready_async() const;
+  std::vector<Detection> collect_async(DetectTiming* timing = nullptr);
+
   const char* name() const override { return "owl_vit_opencv_armor"; }
 
-  // 日志 / 测试用：实际加载的路径、当前生效的提示词/阈值。
-  // 提示词与阈值会在 detect() 里按文件变化热重载；getter 加锁返回拷贝，避免跨线程引用悬空。
+  // 日志 / 测试用：实际加载的路径、YAML 选择与当前生效的单条提示词/阈值。
+  // 只在 load() 时写入，运行中不变；getter 加锁返回拷贝。
+  const std::string& config_path() const;
+  const std::string& prompt_mode() const;
+  int prompt_index() const;
+  int prompt_count() const;
+  float prompt_threshold() const;
   const std::string& engine_path() const;
   const std::string& text_meta_path() const;
   const std::string& text_embed_path() const;

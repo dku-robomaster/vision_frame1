@@ -2,10 +2,13 @@
 //
 // 用法：
 //   ./rm_owl_detector_test --engine models/encoder_512_fp16.engine --image ~/owlvit/100.jpg
-//                          [--iters 30] [--conf 0.085] [--subpixel] [--draw /tmp/owl_draw.jpg]
+//                          [--iters 30] [--conf 0.085] [--config config/rm_config.yaml]
+//                          [--subpixel] [--draw /tmp/owl_draw.jpg]
 //
 // 输出每条检测的 class_id / 名称 / conf / 四角点 / bbox，以及平均 pre/infer/post 耗时与 FPS。
 // 不带敌方颜色过滤，方便核对蓝/红两块板；下游 aimer 才会按 aimer.ours 过滤。
+// 提示词/模式/索引/prompt_threshold 来自 --config（默认 config/rm_config.yaml，也认 RM_OWL_CONFIG；
+// --config 会覆盖环境变量）。改 YAML 后重新运行本程序即可看到所选提示词的效果。
 #include <opencv2/opencv.hpp>
 
 #include <chrono>
@@ -35,6 +38,7 @@ int main(int argc, char** argv) {
   int iters = 30;
   float conf = 0.085f;
   bool subpixel = false;
+  std::string config_path;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&](const char* what) -> std::string {
@@ -46,10 +50,12 @@ int main(int argc, char** argv) {
     else if (a == "--iters") iters = std::stoi(next("--iters"));
     else if (a == "--conf") conf = std::stof(next("--conf"));
     else if (a == "--draw") draw_path = next("--draw");
+    else if (a == "--config") config_path = next("--config");
     else if (a == "--subpixel") subpixel = true;
     else if (a == "--help" || a == "-h") {
       std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
-                   " [--conf 0.085] [--subpixel] [--draw out.jpg]" << std::endl;
+                   " [--conf 0.085] [--config config/rm_config.yaml] [--subpixel] [--draw out.jpg]"
+                << std::endl;
       return 0;
     } else {
       std::cerr << "[error] 未知参数 " << a << std::endl;
@@ -58,9 +64,11 @@ int main(int argc, char** argv) {
   }
   if (image_path.empty()) {
     std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
-                 " [--conf 0.085] [--subpixel] [--draw out.jpg]" << std::endl;
+                 " [--conf 0.085] [--config config/rm_config.yaml] [--subpixel] [--draw out.jpg]"
+              << std::endl;
     return 2;
   }
+  if (!config_path.empty()) setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
   if (subpixel) setenv("RM_OWL_SUBPIXEL", "1", 1);
 
   cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
@@ -81,8 +89,13 @@ int main(int argc, char** argv) {
   }
   const auto* owl = dynamic_cast<const rm::OwlDetector*>(detector.get());
   if (owl) {
+    const auto active = owl->prompts();
+    std::cout << "[test] config=" << owl->config_path() << " prompt_mode=" << owl->prompt_mode()
+              << " prompt_index=" << owl->prompt_index() << " prompt_total=" << owl->prompt_count()
+              << " prompt_threshold=" << owl->prompt_threshold() << " prompt=\""
+              << (active.empty() ? "" : active[0]) << "\"" << std::endl;
     std::cout << "[test] text_meta=" << owl->text_meta_path() << " text_embed=" << owl->text_embed_path()
-              << " prompts=" << owl->prompts().size() << " thresholds=" << owl->thresholds().size() << std::endl;
+              << " active_prompts=" << active.size() << " thresholds=" << owl->thresholds().size() << std::endl;
   }
 
   rm::DetectOptions opt;

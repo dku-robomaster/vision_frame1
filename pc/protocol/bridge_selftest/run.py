@@ -198,21 +198,24 @@ def build_case(proto):
         "A_YAW": fmt(-2.5), "A_PITCH": fmt(1.75), "A_PX_FRAME": "1",
         "A_SEQ": "10", "A_VER": "3", "A_TS": "333444555", "A_WILL_HIT": "1",
         "TX_RATE_1S": "50",        # 20 ms 周期、邮箱全空 → 正好 50 帧
-        "TX_FRAGS_1S": "300",      # 39 B = 6 片 × 50 帧
+        "TX_FRAGS_1S": "300",      # 40 B = 6 片 × 50 帧
         "TX_IDS_OK_1S": "1",
         "TX_FRAMES": "1",
-        "TX_FRAG_COUNT": "6",      # VER 7：39 B → 6 片
+        "TX_FRAG_COUNT": "6",      # VER 8：40 B → 6 片
         "TX_FRAG_ORDER_OK": "1",
+        "SELF_COLOR_DEFAULT": "0", # 上电默认红方
+        "TX_SELF_COLOR": "1",      # Set_Self_Color(1) 后读回蓝方
         "TX_SKIPPED_BUSY_NONZERO": "1",
         "TX_SENT_WHEN_BUSY": "0",
         "TX_RECOVERED": "1",
     }
 
-    # C 板 → 视觉那一帧（VER 7 全部字段）：两边编出来的字节必须一模一样
+    # C 板 → 视觉那一帧（VER 8 全部字段）：两边编出来的字节必须一模一样
     p = Payload(e2v)
     for k, v in (("v0", 15.5), ("dial_ready", 1), ("mode", 2), ("shoot_count", 1234),
                  ("gun_yaw_deg", 12.5), ("gun_pitch_deg", -3.25), ("ts_ms", 600000),
-                 ("cam_vx", 1.5), ("cam_vy", -0.5), ("cam_vz", 3.0)):
+                 ("cam_vx", 1.5), ("cam_vy", -0.5), ("cam_vz", 3.0),
+                 ("self_color", 1)):
         assert p.set(k, v), k
     exp["TX_HEX"] = encode_frame(e2v.cmd, p).hex().upper()
     return bytes(stream), exp

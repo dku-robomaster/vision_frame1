@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include "config.hpp"
+
 namespace rm {
 namespace {
 
@@ -45,7 +47,8 @@ constexpr float kInvStdRgb[3] = {1.0f / 68.50053f, 1.0f / 66.63216f, 1.0f / 70.3
 constexpr int kClassBlueSmall = 6;   // BS（types.h：0..6 蓝方 B1..B5, BO, BS）
 constexpr int kClassRedSmall = 13;   // RS（7..13 红方 R1..R5, RO, RS）
 
-// 默认值；若 owl_text_armor.json 里写了同名键则以 json 为准。
+// 默认值；NMS/面积/框数等若 owl_text_armor.json 里写了同名键则以 json 为准；
+// 生效阈值来自 rm_config.yaml 的 model.prompt_threshold（缺省用 kDefaultThreshold），不是 json thresholds。
 constexpr float kDefaultThreshold = 0.085f;
 constexpr float kDefaultNmsIou = 0.55f;
 constexpr float kDefaultMaxAreaFrac = 0.62f;
@@ -912,30 +915,6 @@ std::string md5_hex(const void* data, size_t len) {
   return m.final_hex();
 }
 
-// ------------------------------------------------------------------ 文件变化检测（mtime+size）
-struct FileSig {
-  bool exists = false;
-  long long mtime_ns = 0;
-  unsigned long long size = 0;
-  bool operator==(const FileSig& o) const {
-    return exists == o.exists && mtime_ns == o.mtime_ns && size == o.size;
-  }
-  bool operator!=(const FileSig& o) const { return !(*this == o); }
-};
-
-FileSig stat_file_sig(const std::string& path) {
-  FileSig s;
-  std::error_code ec;
-  const auto t = std::filesystem::last_write_time(path, ec);
-  if (ec) return s;
-  const auto sz = std::filesystem::file_size(path, ec);
-  if (ec) return s;
-  s.exists = true;
-  s.mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-  s.size = static_cast<unsigned long long>(sz);
-  return s;
-}
-
 // ------------------------------------------------------------------ TensorRT logger
 class TrtLogger : public nvinfer1::ILogger {
  public:
@@ -957,11 +936,17 @@ struct OwlDetector::Impl {
     size_t bytes = 0;
     void* dev = nullptr;
     float* host = nullptr;
+    float* host2 = nullptr;   // 异步流水第 2 槽的 pinned 输出
   };
 
   std::string engine_path;
   std::string meta_path;
   std::string embed_path;
+  std::string yaml_path;
+  std::string prompt_mode;
+  int active_prompt = -1;
+  int prompt_total = 0;
+  float yaml_threshold = kDefaultThreshold;
 
   nvinfer1::IRuntime* runtime = nullptr;
   nvinfer1::ICudaEngine* engine = nullptr;
@@ -973,7 +958,33 @@ struct OwlDetector::Impl {
   size_t in_elems = 0, in_bytes = 0;
   float* dev_in = nullptr;
   float* host_in = nullptr;
+  float* host_in2 = nullptr;   // 异步流水第 2 槽的 pinned 输入
   std::vector<TensorBuf> outputs;
+
+  // 异步流水（CPU 预处理/后处理 与 GPU 推理重叠）：
+  //   submit_async 用空闲槽的 host_in 做预处理并入队 H2D→K→D2H，立即返回；
+  //   collect_async 按提交顺序等最早一帧完成（事件），做后处理返回结果。
+  //   device 侧（dev_in / outputs[].dev）只有一份：入队和 D2H 都在同一个 CUDA stream
+  //   上顺序执行，前一帧的 kernel/D2H 完成后下一帧的 H2D 才会覆盖 device 缓冲；
+  //   host 侧必须双槽（GPU 还在读第 1 槽的 host_in 时，CPU 已经可以准备第 2 槽）。
+  static constexpr int kPipeSlots = 2;
+  cudaEvent_t ev_start[kPipeSlots] = {nullptr, nullptr};
+  cudaEvent_t ev_done[kPipeSlots] = {nullptr, nullptr};
+  struct PipeSlot {
+    bool failed = false;
+    bool dump_outputs = false;
+    const unsigned char* bgr = nullptr;
+    int width = 0, height = 0, step = 0;
+    int nw = 0, nh = 0, left = 0, top = 0;
+    float conf_floor = 0.f;
+    float pre_ms = 0.f;
+    double t_enq_ms = 0.0;
+  };
+  PipeSlot pipe[kPipeSlots];
+  int pipe_head = 0;
+  int pipe_tail = 0;
+  int pipe_count = 0;
+  unsigned long long submitted_frames = 0;
 
   const float* ce_host = nullptr;
   const float* shift_host = nullptr;
@@ -984,8 +995,8 @@ struct OwlDetector::Impl {
 
   std::vector<std::string> prompts;
   std::vector<float> thresholds;
-  std::vector<float> text_embeds;   // [Q, D] raw
-  std::vector<float> te_norm;       // [Q, D] L2 归一化
+  std::vector<float> text_embeds;   // 仅生效行 [D] raw
+  std::vector<float> te_norm;       // 仅生效行 [D] L2 归一化
   float nms_iou = kDefaultNmsIou;
   float max_area_frac = kDefaultMaxAreaFrac;
   int min_box_px = kDefaultMinBoxPx;
@@ -995,12 +1006,16 @@ struct OwlDetector::Impl {
   bool ok = false;
   unsigned long long frames = 0;
 
-  // 可热重载的文本配置（先在栈上完整校验，再一次性换入；失败保留旧值）
+  // 启动时一次性校验并换入的生效配置（不再热重载）
   struct TextState {
     std::vector<std::string> prompts;
     std::vector<float> thresholds;
     std::vector<float> text_embeds;
     std::vector<float> te_norm;
+    std::string prompt_mode;
+    int active_prompt = -1;
+    int prompt_total = 0;
+    float prompt_threshold = kDefaultThreshold;
     float nms_iou = kDefaultNmsIou;
     float max_area_frac = kDefaultMaxAreaFrac;
     int min_box_px = kDefaultMinBoxPx;
@@ -1011,22 +1026,27 @@ struct OwlDetector::Impl {
   };
   mutable std::mutex state_mu;
   std::string active_md5;
-  FileSig meta_sig;
-  FileSig embed_sig;
-  std::string last_fail_sig;
-  double last_fail_log_ms = -1e9;
 
   ~Impl() { release(); }
 
   void release() {
+    for (int i = 0; i < kPipeSlots; ++i) {
+      if (ev_start[i]) { cudaEventDestroy(ev_start[i]); ev_start[i] = nullptr; }
+      if (ev_done[i]) { cudaEventDestroy(ev_done[i]); ev_done[i] = nullptr; }
+    }
     if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
     if (dev_in) { cudaFree(dev_in); dev_in = nullptr; }
     if (host_in) { cudaFreeHost(host_in); host_in = nullptr; }
+    if (host_in2) { cudaFreeHost(host_in2); host_in2 = nullptr; }
     for (auto& t : outputs) {
       if (t.dev) { cudaFree(t.dev); t.dev = nullptr; }
       if (t.host) { cudaFreeHost(t.host); t.host = nullptr; }
+      if (t.host2) { cudaFreeHost(t.host2); t.host2 = nullptr; }
     }
     outputs.clear();
+    pipe_head = pipe_tail = pipe_count = 0;
+    submitted_frames = 0;
+    for (auto& s : pipe) s = PipeSlot();
     delete context; context = nullptr;
     delete engine; engine = nullptr;
     delete runtime; runtime = nullptr;
@@ -1045,6 +1065,10 @@ struct OwlDetector::Impl {
     thresholds = std::move(st.thresholds);
     text_embeds = std::move(st.text_embeds);
     te_norm = std::move(st.te_norm);
+    prompt_mode = std::move(st.prompt_mode);
+    active_prompt = st.active_prompt;
+    prompt_total = st.prompt_total;
+    yaml_threshold = st.prompt_threshold;
     nms_iou = st.nms_iou;
     max_area_frac = st.max_area_frac;
     min_box_px = st.min_box_px;
@@ -1054,7 +1078,9 @@ struct OwlDetector::Impl {
     active_md5 = std::move(st.embed_md5);
   }
 
-  bool read_and_validate_text(const std::string& js, TextState* out, std::string* err) const {
+  bool read_and_validate_text(const std::string& js, const std::vector<std::string>& yaml_prompts,
+                              int prompt_index, float prompt_threshold, TextState* out,
+                              std::string* err) const {
     auto bad = [&](const std::string& m) {
       if (err) *err = m;
       return false;
@@ -1066,28 +1092,50 @@ struct OwlDetector::Impl {
       return bad("mode=" + mode + "（主循环只支持 armor，black_rect / dot_matrix 不接入）");
     }
     std::vector<std::string> pr;
-    if (!json_get_string_array(js, "prompts", &pr) || pr.empty()) return bad("缺少 prompts 数组或为空");
+    if (!json_get_string_array(js, "prompts", &pr) || pr.empty()) {
+      return bad("json 缺少 prompts 数组或为空（请重新生成 owl_text_armor.bin/.json）");
+    }
+    if (pr != yaml_prompts) {
+      std::ostringstream os;
+      os << "model.prompts 与 json 的 prompts 不一致（yaml " << yaml_prompts.size() << " 条 / json "
+         << pr.size() << " 条）：请用 tools/owl_prompt.py 或 tools/gen_owl_text_embed.py 重新生成 bin/json"
+         << "（yaml=" << yaml_path << " meta=" << meta_path << "）";
+      return bad(os.str());
+    }
     for (const auto& p : pr) {
       if (p.empty()) return bad("prompts 里有空字符串");
     }
     const size_t q = pr.size();
-    std::vector<float> thr;
+    if (prompt_index < 0 || static_cast<size_t>(prompt_index) >= q) {
+      return bad("model.prompt=" + std::to_string(prompt_index) + " 越界（有效范围 0.." +
+                 std::to_string(q - 1) + "）");
+    }
+    // json thresholds 仅做结构校验；生效阈值来自 rm_config.yaml 的 model.prompt_threshold。
     std::vector<double> thr_d;
     if (json_get_number_array(js, "thresholds", &thr_d)) {
       if (thr_d.size() != q) return bad("thresholds 数量与 prompts 不一致");
-      thr.reserve(q);
       for (double v : thr_d) {
         if (!std::isfinite(v) || v <= 0.0 || v >= 1.0) return bad("threshold 超出 (0,1)");
-        thr.push_back(static_cast<float>(v));
       }
-    } else {
-      thr.assign(q, kDefaultThreshold);
+    }
+    double dv = 0.0;
+    if (json_get_number(js, "embed_dim", &dv)) {
+      if (static_cast<int>(dv) != embed_dim) {
+        return bad("json embed_dim=" + std::to_string(static_cast<int>(dv)) + " 与 engine 的 embed_dim=" +
+                   std::to_string(embed_dim) + " 不一致");
+      }
+    }
+    if (json_get_number(js, "num_prompts", &dv)) {
+      if (dv < 0 || static_cast<size_t>(dv) != q) return bad("json num_prompts 与 prompts 数量不一致");
     }
 
     TextState st;
-    st.prompts = std::move(pr);
-    st.thresholds = std::move(thr);
-    double dv = 0.0;
+    st.prompt_mode = "armor";
+    st.active_prompt = prompt_index;
+    st.prompt_total = static_cast<int>(q);
+    st.prompt_threshold = prompt_threshold;
+    st.prompts = {yaml_prompts[static_cast<size_t>(prompt_index)]};
+    st.thresholds = {prompt_threshold};
     if (json_get_number(js, "nms_iou", &dv)) {
       if (!(dv > 0.0 && dv < 1.0)) return bad("nms_iou 非法");
       st.nms_iou = static_cast<float>(dv);
@@ -1118,12 +1166,12 @@ struct OwlDetector::Impl {
     std::ifstream f(embed_path, std::ios::binary | std::ios::ate);
     if (!f) return bad("打不开文本 embedding：" + embed_path);
     const std::streamsize sz = f.tellg();
-    const size_t qn = st.prompts.size();
-    const size_t expect = qn * static_cast<size_t>(embed_dim) * sizeof(float);
+    const size_t dim = static_cast<size_t>(embed_dim);
+    const size_t expect = q * dim * sizeof(float);
     if (sz < 0 || static_cast<size_t>(sz) != expect) {
       std::ostringstream os;
       os << "文本 embedding 大小不匹配：" << embed_path << " 实际 " << sz << " 字节，应为 " << expect
-         << "（" << qn << "×" << embed_dim << " float32）";
+         << "（" << q << "×" << embed_dim << " float32）";
       return bad(os.str());
     }
     std::vector<unsigned char> raw(expect);
@@ -1139,17 +1187,16 @@ struct OwlDetector::Impl {
       }
     }
     st.embed_md5 = actual_md5;
-    st.text_embeds.resize(qn * static_cast<size_t>(embed_dim));
-    std::memcpy(st.text_embeds.data(), raw.data(), expect);
-    st.te_norm.resize(st.text_embeds.size());
-    for (size_t qi = 0; qi < qn; ++qi) {
-      const float* src = st.text_embeds.data() + qi * static_cast<size_t>(embed_dim);
-      float* dst = st.te_norm.data() + qi * static_cast<size_t>(embed_dim);
-      double sum = 0.0;
-      for (int k = 0; k < embed_dim; ++k) sum += static_cast<double>(src[k]) * src[k];
-      const float inv = 1.0f / (static_cast<float>(std::sqrt(sum)) + 1e-6f);
-      for (int k = 0; k < embed_dim; ++k) dst[k] = src[k] * inv;
-    }
+    // 只保留 YAML 选中的那一行 embedding 及其 L2 归一化结果。
+    st.text_embeds.resize(dim);
+    std::memcpy(st.text_embeds.data(),
+                raw.data() + static_cast<size_t>(prompt_index) * dim * sizeof(float),
+                dim * sizeof(float));
+    st.te_norm.resize(dim);
+    double sum = 0.0;
+    for (size_t k = 0; k < dim; ++k) sum += static_cast<double>(st.text_embeds[k]) * st.text_embeds[k];
+    const float inv = 1.0f / (static_cast<float>(std::sqrt(sum)) + 1e-6f);
+    for (size_t k = 0; k < dim; ++k) st.te_norm[k] = st.text_embeds[k] * inv;
     *out = std::move(st);
     return true;
   }
@@ -1172,6 +1219,10 @@ struct OwlDetector::Impl {
     context = engine->createExecutionContext();
     if (!context) return fail("createExecutionContext 失败");
     if (cudaStreamCreate(&stream) != cudaSuccess) return fail("cudaStreamCreate 失败");
+    for (int i = 0; i < kPipeSlots; ++i) {
+      if (cudaEventCreate(&ev_start[i]) != cudaSuccess) return fail("cudaEventCreate(start) 失败");
+      if (cudaEventCreate(&ev_done[i]) != cudaSuccess) return fail("cudaEventCreate(done) 失败");
+    }
 
     const int n_io = engine->getNbIOTensors();
     for (int i = 0; i < n_io; ++i) {
@@ -1199,6 +1250,8 @@ struct OwlDetector::Impl {
           return fail("cudaMalloc(input) 失败");
         if (cudaHostAlloc(reinterpret_cast<void**>(&host_in), in_bytes, cudaHostAllocDefault) != cudaSuccess)
           return fail("cudaHostAlloc(input) 失败");
+        if (cudaHostAlloc(reinterpret_cast<void**>(&host_in2), in_bytes, cudaHostAllocDefault) != cudaSuccess)
+          return fail("cudaHostAlloc(input2) 失败");
       } else {
         TensorBuf tb;
         tb.name = name;
@@ -1207,6 +1260,8 @@ struct OwlDetector::Impl {
         if (cudaMalloc(&tb.dev, tb.bytes) != cudaSuccess) return fail("cudaMalloc(" + tb.name + ") 失败");
         if (cudaHostAlloc(reinterpret_cast<void**>(&tb.host), tb.bytes, cudaHostAllocDefault) != cudaSuccess)
           return fail("cudaHostAlloc(" + tb.name + ") 失败");
+        if (cudaHostAlloc(reinterpret_cast<void**>(&tb.host2), tb.bytes, cudaHostAllocDefault) != cudaSuccess)
+          return fail("cudaHostAlloc(" + tb.name + " #2) 失败");
         outputs.push_back(tb);
       }
     }
@@ -1271,73 +1326,75 @@ struct OwlDetector::Impl {
 
   bool load_text_meta() {
     std::string err;
+    const char* env_cfg = std::getenv("RM_OWL_CONFIG");
+    yaml_path = (env_cfg && *env_cfg) ? std::string(env_cfg) : std::string("config/rm_config.yaml");
+    cfg::Config rcfg;
+    if (!rcfg.load(yaml_path)) {
+      return fail("读不到 OWL 提示词配置 " + yaml_path + "：" + rcfg.error());
+    }
+    const std::string pm = rcfg.get_string("model.prompt_mode", "");
+    if (pm.empty()) return fail("OWL 配置缺少 model.prompt_mode（必须 armor）：" + yaml_path);
+    if (pm != "armor") {
+      return fail("model.prompt_mode=" + pm + "（主循环只支持 armor，black_rect / dot_matrix 不接入）：" +
+                  yaml_path);
+    }
+    const cfg::Node* pnode = rcfg.get("model.prompts");
+    if (!pnode || !pnode->is_list()) return fail("model.prompts 缺失或不是 YAML 列表：" + yaml_path);
+    for (const auto& item : pnode->list) {
+      if (!item.is_scalar()) return fail("model.prompts 里有非字符串条目：" + yaml_path);
+    }
+    const std::vector<std::string> all_prompts = rcfg.get_strings("model.prompts");
+    if (all_prompts.empty()) return fail("model.prompts 为空：" + yaml_path);
+    for (size_t i = 0; i < all_prompts.size(); ++i) {
+      bool blank = true;
+      for (unsigned char c : all_prompts[i]) {
+        if (!std::isspace(c)) { blank = false; break; }
+      }
+      if (blank) {
+        return fail("model.prompts 第 " + std::to_string(i) + " 条为空：" + yaml_path);
+      }
+    }
+    if (!rcfg.has("model.prompt")) {
+      return fail("缺少 model.prompt（提示词索引从 0 开始）：" + yaml_path);
+    }
+    const int prompt_index = rcfg.get_int("model.prompt", 0);
+    if (prompt_index < 0 || static_cast<size_t>(prompt_index) >= all_prompts.size()) {
+      return fail("model.prompt=" + std::to_string(prompt_index) + " 越界（有效范围 0.." +
+                  std::to_string(all_prompts.size() - 1) + "，共 " + std::to_string(all_prompts.size()) +
+                  " 条）：" + yaml_path);
+    }
+    const double thr = rcfg.get_double("model.prompt_threshold", kDefaultThreshold);
+    if (!std::isfinite(thr) || thr <= 0.0 || thr >= 1.0) {
+      std::ostringstream os;
+      os << "model.prompt_threshold=" << thr << " 非法（必须在 (0,1) 内）：" << yaml_path;
+      return fail(os.str());
+    }
+
     if (!init_text_paths(&err)) return fail(err);
     std::string js;
     if (!read_text_file(meta_path, &js)) return fail("读不到 OWL 文本元数据：" + meta_path);
     TextState st;
-    if (!read_and_validate_text(js, &st, &err)) return fail("OWL 文本配置无效：" + err);
+    if (!read_and_validate_text(js, all_prompts, prompt_index, static_cast<float>(thr), &st, &err)) {
+      return fail("OWL 文本配置无效：" + err);
+    }
     apply_state(std::move(st));
-    meta_sig = stat_file_sig(meta_path);
-    embed_sig = stat_file_sig(embed_path);
-    std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompts.size() << "," << embed_dim
-              << "] md5=" << active_md5 << " meta=" << meta_path
+    std::cout << "  [owl] prompt_config=" << yaml_path << " prompt_mode=" << prompt_mode
+              << " prompt_index=" << active_prompt << " prompt_total=" << prompt_total
+              << " prompt_threshold=" << yaml_threshold << std::endl;
+    std::cout << "  [owl] prompt_selected=\"" << prompts[0] << "\" threshold=" << thresholds[0]
+              << "（实际取 max(它, DetectOptions.conf_thres)）" << std::endl;
+    std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompt_total << "," << embed_dim
+              << "] active_row=" << active_prompt << " md5=" << active_md5 << " meta=" << meta_path
               << " subpixel=" << (subpixel ? "true" : "false")
               << " nms_iou=" << nms_iou << " max_area_frac=" << max_area_frac
               << " min_box_px=" << min_box_px << " max_props=" << max_props << std::endl;
-    std::cout << "  [owl] prompts:";
-    for (size_t i = 0; i < prompts.size(); ++i) {
-      std::cout << " \"" << prompts[i] << "\"@" << thresholds[i];
+    std::cout << "  [owl] prompts_yaml:";
+    for (size_t i = 0; i < all_prompts.size(); ++i) {
+      std::cout << " [" << i << (static_cast<int>(i) == active_prompt ? "*" : "") << "]=\""
+                << all_prompts[i] << "\"";
     }
     std::cout << std::endl;
     return true;
-  }
-
-  std::string sig_key(const FileSig& ms, const FileSig& es) const {
-    std::ostringstream os;
-    os << (ms.exists ? ms.mtime_ns : -1) << ":" << ms.size << "|"
-       << (es.exists ? es.mtime_ns : -1) << ":" << es.size;
-    return os.str();
-  }
-
-  // 每帧检查 meta/bin 的 mtime+size；有变化才重新读取并完整校验，失败保留旧配置。
-  // 只在检测线程（detect 开头）调用；getter 用 state_mu 保护拷贝。
-  void maybe_reload() {
-    if (meta_path.empty() || embed_path.empty()) return;
-    const FileSig ms = stat_file_sig(meta_path);
-    const FileSig es = stat_file_sig(embed_path);
-    if (ms == meta_sig && es == embed_sig) return;
-    std::string err;
-    std::string js;
-    TextState st;
-    bool good = read_text_file(meta_path, &js);
-    if (!good) err = "读不到元数据：" + meta_path;
-    else good = read_and_validate_text(js, &st, &err);
-    if (!good) {
-      // 同一失败签名不反复刷屏；持久错误 ≥2s 才再打一条（仍每帧重试，成功即恢复）
-      const std::string fsig = sig_key(ms, es);
-      const double now = now_ms();
-      if (fsig != last_fail_sig || now - last_fail_log_ms >= 2000.0) {
-        std::cerr << "[owl] reload failed (" << err << ") keep old; meta=" << meta_path
-                  << " embed=" << embed_path << std::endl;
-        last_fail_sig = fsig;
-        last_fail_log_ms = now;
-      }
-      return;
-    }
-    apply_state(std::move(st));
-    // 读完后再 stat 一次记录实际生效的版本，避免 reader 与 writer 交错时漏掉后续更新
-    meta_sig = stat_file_sig(meta_path);
-    embed_sig = stat_file_sig(embed_path);
-    last_fail_sig.clear();
-    last_fail_log_ms = -1e9;
-    std::cout << "  [owl] reloaded prompts (" << prompts.size() << ", md5=" << active_md5
-              << ", subpixel=" << (subpixel ? "true" : "false") << "):";
-    for (size_t i = 0; i < prompts.size(); ++i) {
-      std::cout << " \"" << prompts[i] << "\"@" << thresholds[i];
-    }
-    std::cout << " | embed=" << embed_path << " nms_iou=" << nms_iou
-              << " max_area_frac=" << max_area_frac << " min_box_px=" << min_box_px
-              << " max_props=" << max_props << " max_targets=" << max_targets << std::endl;
   }
 
   bool load(const std::string& path) {
@@ -1392,7 +1449,9 @@ struct OwlDetector::Impl {
   };
 
   std::vector<PropCand> decode(const int nw, const int nh, const int left, const int top,
-                               const int img_w, const int img_h, float conf_floor) {
+                               const int img_w, const int img_h, float conf_floor,
+                               const float* ce_h, const float* sh_h, const float* sc_h,
+                               const float* bx_h) {
     const int Q = static_cast<int>(prompts.size());
     std::vector<float> thr(Q);
     for (int q = 0; q < Q; ++q) thr[q] = std::max(thresholds[q], conf_floor);
@@ -1400,7 +1459,7 @@ struct OwlDetector::Impl {
     std::vector<RawCand> cands;
     cands.reserve(32);
     for (int i = 0; i < num_boxes; ++i) {
-      const float* row = ce_host + static_cast<size_t>(i) * embed_dim;
+      const float* row = ce_h + static_cast<size_t>(i) * embed_dim;
       double sum = 0.0;
       for (int k = 0; k < embed_dim; ++k) sum += static_cast<double>(row[k]) * row[k];
       const float inv_ce = 1.0f / (static_cast<float>(std::sqrt(sum)) + 1e-6f);
@@ -1410,12 +1469,12 @@ struct OwlDetector::Impl {
         const float* tq = te_norm.data() + static_cast<size_t>(q) * embed_dim;
         float dot = 0.f;
         for (int k = 0; k < embed_dim; ++k) dot += (row[k] * inv_ce) * tq[k];
-        const float z = (dot + shift_host[i]) * scale_host[i];
+        const float z = (dot + sh_h[i]) * sc_h[i];
         const float s = sigmoid_clip(z);
         if (s > best_s) { best_s = s; best_q = q; }
       }
       if (best_q < 0 || !(best_s > thr[best_q])) continue;
-      const float* b = boxes_host + static_cast<size_t>(i) * 4;
+      const float* b = bx_h + static_cast<size_t>(i) * 4;
       RawCand c;
       c.box[0] = std::max(0.f, std::min(static_cast<float>(img_w),
                                        (b[0] * in_w - left) * (static_cast<float>(img_w) / nw)));
@@ -1453,64 +1512,14 @@ struct OwlDetector::Impl {
     return props;
   }
 
-  std::vector<Detection> detect(const unsigned char* bgr, int width, int height, int step,
-                                const DetectOptions& opt, DetectTiming* timing) {
-    std::vector<Detection> empty;
-    if (!ok || !bgr || width <= 0 || height <= 0 || step < width * 3) return empty;
-    // 热加载：每帧检查 models/owl_text_armor.json 与 .bin 的 mtime+size（RM_OWL_TEXT_META/_EMBED 覆盖时同样监视）
-    maybe_reload();
-    const double t0 = now_ms();
-    const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
-                        static_cast<size_t>(step));
-    int nw = 0, nh = 0, left = 0, top = 0;
-    preprocess(frame, host_in, &nw, &nh, &left, &top);
-    if (frames == 0) {
-      if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
-        auto dump = [&](const std::string& name, const void* data, size_t bytes) {
-          std::string p = std::string(dump_dir) + "/" + name;
-          std::FILE* fp = std::fopen(p.c_str(), "wb");
-          if (fp) { std::fwrite(data, 1, bytes, fp); std::fclose(fp); }
-        };
-        dump("owl_in.bin", host_in, in_bytes);
-        std::fprintf(stderr, "[owl][dump] input -> %s/owl_in.bin (nw=%d nh=%d left=%d top=%d)\n",
-                     dump_dir, nw, nh, left, top);
-      }
-    }
-    const double t1 = now_ms();
-
-    const cudaError_t e1 = cudaMemcpyAsync(dev_in, host_in, in_bytes, cudaMemcpyHostToDevice, stream);
-    const bool enq = context->enqueueV3(stream);
-    cudaError_t e2 = cudaSuccess;
-    if (enq) {
-      for (auto& t : outputs) {
-        e2 = cudaMemcpyAsync(t.host, t.dev, t.bytes, cudaMemcpyDeviceToHost, stream);
-        if (e2 != cudaSuccess) break;
-      }
-    }
-    const cudaError_t e3 = cudaStreamSynchronize(stream);
-    const double t2 = now_ms();
-    if (e1 != cudaSuccess || !enq || e2 != cudaSuccess || e3 != cudaSuccess) {
-      static bool warned = false;
-      if (!warned) {
-        warned = true;
-        std::cerr << "[owl][error] TensorRT/CUDA 推理失败：memcpy=" << static_cast<int>(e1)
-                  << " enqueue=" << (enq ? 0 : 1) << " d2h=" << static_cast<int>(e2)
-                  << " sync=" << static_cast<int>(e3) << std::endl;
-      }
-      return empty;
-    }
-    if (frames == 0) {
-      if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
-        for (const auto& t : outputs) {
-          std::string p = std::string(dump_dir) + "/owl_" + t.name + ".bin";
-          std::FILE* fp = std::fopen(p.c_str(), "wb");
-          if (fp) { std::fwrite(t.host, 1, t.bytes, fp); std::fclose(fp); }
-        }
-      }
-    }
-
-    const float conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
-    auto props = decode(nw, nh, left, top, width, height, conf_floor);
+  // 后处理（CPU）：proposal 解码 + 框内精修 + 去重 + 颜色分类。
+  // 同步 detect() 与异步 collect_async() 共用；ce/sh/sc/bx 指向本次推理槽的 host 输出。
+  std::vector<Detection> postprocess(const cv::Mat& frame, const float conf_floor,
+                                     const int nw, const int nh, const int left, const int top,
+                                     const float* ce_h, const float* sh_h, const float* sc_h,
+                                     const float* bx_h) {
+    const int width = frame.cols, height = frame.rows;
+    auto props = decode(nw, nh, left, top, width, height, conf_floor, ce_h, sh_h, sc_h, bx_h);
 
     struct CandWithProp {
       RefinedArmor armor;
@@ -1581,6 +1590,67 @@ struct OwlDetector::Impl {
       d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
       dets.push_back(d);
     }
+    return dets;
+  }
+
+  std::vector<Detection> detect(const unsigned char* bgr, int width, int height, int step,
+                                const DetectOptions& opt, DetectTiming* timing) {
+    std::vector<Detection> empty;
+    if (!ok || !bgr || width <= 0 || height <= 0 || step < width * 3) return empty;
+    // 提示词/阈值/embedding 在 load() 时固定；改 rm_config.yaml 或模型文件后需重启程序。
+    const double t0 = now_ms();
+    const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
+                        static_cast<size_t>(step));
+    int nw = 0, nh = 0, left = 0, top = 0;
+    preprocess(frame, host_in, &nw, &nh, &left, &top);
+    if (frames == 0) {
+      if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
+        auto dump = [&](const std::string& name, const void* data, size_t bytes) {
+          std::string p = std::string(dump_dir) + "/" + name;
+          std::FILE* fp = std::fopen(p.c_str(), "wb");
+          if (fp) { std::fwrite(data, 1, bytes, fp); std::fclose(fp); }
+        };
+        dump("owl_in.bin", host_in, in_bytes);
+        std::fprintf(stderr, "[owl][dump] input -> %s/owl_in.bin (nw=%d nh=%d left=%d top=%d)\n",
+                     dump_dir, nw, nh, left, top);
+      }
+    }
+    const double t1 = now_ms();
+
+    const cudaError_t e1 = cudaMemcpyAsync(dev_in, host_in, in_bytes, cudaMemcpyHostToDevice, stream);
+    const bool enq = context->enqueueV3(stream);
+    cudaError_t e2 = cudaSuccess;
+    if (enq) {
+      for (auto& t : outputs) {
+        e2 = cudaMemcpyAsync(t.host, t.dev, t.bytes, cudaMemcpyDeviceToHost, stream);
+        if (e2 != cudaSuccess) break;
+      }
+    }
+    const cudaError_t e3 = cudaStreamSynchronize(stream);
+    const double t2 = now_ms();
+    if (e1 != cudaSuccess || !enq || e2 != cudaSuccess || e3 != cudaSuccess) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        std::cerr << "[owl][error] TensorRT/CUDA 推理失败：memcpy=" << static_cast<int>(e1)
+                  << " enqueue=" << (enq ? 0 : 1) << " d2h=" << static_cast<int>(e2)
+                  << " sync=" << static_cast<int>(e3) << std::endl;
+      }
+      return empty;
+    }
+    if (frames == 0) {
+      if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
+        for (const auto& t : outputs) {
+          std::string p = std::string(dump_dir) + "/owl_" + t.name + ".bin";
+          std::FILE* fp = std::fopen(p.c_str(), "wb");
+          if (fp) { std::fwrite(t.host, 1, t.bytes, fp); std::fclose(fp); }
+        }
+      }
+    }
+
+    const float conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
+    auto dets = postprocess(frame, conf_floor, nw, nh, left, top,
+                            ce_host, shift_host, scale_host, boxes_host);
     const double t3 = now_ms();
     if (timing) {
       timing->pre_ms = static_cast<float>(t1 - t0);
@@ -1588,6 +1658,131 @@ struct OwlDetector::Impl {
       timing->post_ms = static_cast<float>(t3 - t2);
     }
     ++frames;
+    return dets;
+  }
+
+  // ---- 异步流水：submit 预处理 + 入队；collect 等最早一帧并后处理 ----
+  bool submit_async(const unsigned char* bgr, int width, int height, int step,
+                    const DetectOptions& opt) {
+    if (!ok || !bgr || width <= 0 || height <= 0 || step < width * 3) return false;
+    if (pipe_count >= kPipeSlots) return false;
+    const int slot = pipe_tail;
+    PipeSlot& s = pipe[slot];
+    s = PipeSlot();
+    s.bgr = bgr;
+    s.width = width; s.height = height; s.step = step;
+    s.conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
+    const double t0 = now_ms();
+    const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
+                        static_cast<size_t>(step));
+    float* hin = (slot == 0) ? host_in : host_in2;
+    preprocess(frame, hin, &s.nw, &s.nh, &s.left, &s.top);
+    const bool first = (submitted_frames == 0);
+    ++submitted_frames;
+    if (first) {
+      if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
+        auto dump = [&](const std::string& name, const void* data, size_t bytes) {
+          std::string p = std::string(dump_dir) + "/" + name;
+          std::FILE* fp = std::fopen(p.c_str(), "wb");
+          if (fp) { std::fwrite(data, 1, bytes, fp); std::fclose(fp); }
+        };
+        dump("owl_in.bin", hin, in_bytes);
+        std::fprintf(stderr, "[owl][dump] input -> %s/owl_in.bin (nw=%d nh=%d left=%d top=%d)\n",
+                     dump_dir, s.nw, s.nh, s.left, s.top);
+      }
+    }
+    const double t1 = now_ms();
+    s.pre_ms = static_cast<float>(t1 - t0);
+    s.t_enq_ms = t1;
+    s.dump_outputs = first;
+
+    const cudaError_t e1 = cudaMemcpyAsync(dev_in, hin, in_bytes, cudaMemcpyHostToDevice, stream);
+    cudaEventRecord(ev_start[slot], stream);
+    bool enq = false;
+    if (e1 == cudaSuccess) enq = context->enqueueV3(stream);
+    cudaError_t e2 = cudaSuccess;
+    if (enq) {
+      for (auto& t : outputs) {
+        float* dst = (slot == 0) ? t.host : t.host2;
+        e2 = cudaMemcpyAsync(dst, t.dev, t.bytes, cudaMemcpyDeviceToHost, stream);
+        if (e2 != cudaSuccess) break;
+      }
+    }
+    cudaEventRecord(ev_done[slot], stream);
+    if (e1 != cudaSuccess || !enq || e2 != cudaSuccess) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        std::cerr << "[owl][error] TensorRT/CUDA 异步推理入队失败：memcpy=" << static_cast<int>(e1)
+                  << " enqueue=" << (enq ? 0 : 1) << " d2h=" << static_cast<int>(e2) << std::endl;
+      }
+      s.failed = true;
+    }
+    pipe_tail = (pipe_tail + 1) % kPipeSlots;
+    ++pipe_count;
+    return true;
+  }
+
+  bool is_ready_async() const {
+    if (!ok || pipe_count <= 0) return false;
+    return cudaEventQuery(ev_done[pipe_head]) == cudaSuccess;
+  }
+
+  std::vector<Detection> collect_async(DetectTiming* timing) {
+    std::vector<Detection> empty;
+    if (!ok || pipe_count <= 0) return empty;
+    const int slot = pipe_head;
+    PipeSlot& s = pipe[slot];
+    const cudaError_t es = cudaEventSynchronize(ev_done[slot]);
+    float gpu_ms = -1.f;
+    if (es == cudaSuccess) {
+      if (cudaEventElapsedTime(&gpu_ms, ev_start[slot], ev_done[slot]) != cudaSuccess) gpu_ms = -1.f;
+    }
+    const double t2 = now_ms();
+    const float* ce_h = nullptr;
+    const float* sh_h = nullptr;
+    const float* sc_h = nullptr;
+    const float* bx_h = nullptr;
+    for (const auto& t : outputs) {
+      const float* hp = (slot == 0) ? t.host : t.host2;
+      if (t.name == "image_class_embeds") ce_h = hp;
+      else if (t.name == "logit_shift") sh_h = hp;
+      else if (t.name == "logit_scale") sc_h = hp;
+      else if (t.name == "pred_boxes") bx_h = hp;
+    }
+    std::vector<Detection> dets;
+    if (!s.failed && es == cudaSuccess && ce_h && sh_h && sc_h && bx_h) {
+      if (s.dump_outputs) {
+        if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
+          for (const auto& t : outputs) {
+            const float* hp = (slot == 0) ? t.host : t.host2;
+            std::string p = std::string(dump_dir) + "/owl_" + t.name + ".bin";
+            std::FILE* fp = std::fopen(p.c_str(), "wb");
+            if (fp) { std::fwrite(hp, 1, t.bytes, fp); std::fclose(fp); }
+          }
+        }
+      }
+      const cv::Mat frame(s.height, s.width, CV_8UC3, const_cast<unsigned char*>(s.bgr),
+                          static_cast<size_t>(s.step));
+      dets = postprocess(frame, s.conf_floor, s.nw, s.nh, s.left, s.top,
+                         ce_h, sh_h, sc_h, bx_h);
+    } else if (es != cudaSuccess) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        std::cerr << "[owl][error] 异步推理等待失败：sync=" << static_cast<int>(es) << std::endl;
+      }
+    }
+    const double t3 = now_ms();
+    if (timing) {
+      timing->pre_ms = s.pre_ms;
+      timing->infer_ms = (gpu_ms > 0.f) ? gpu_ms : static_cast<float>(t2 - s.t_enq_ms);
+      timing->post_ms = static_cast<float>(t3 - t2);
+    }
+    ++frames;
+    pipe_head = (pipe_head + 1) % kPipeSlots;
+    --pipe_count;
+    s = PipeSlot();
     return dets;
   }
 };
@@ -1605,9 +1800,30 @@ std::vector<Detection> OwlDetector::detect(const unsigned char* bgr, int width, 
   return impl_->detect(bgr, width, height, step, opt, timing);
 }
 
+bool OwlDetector::submit_async(const unsigned char* bgr, int width, int height, int step,
+                               const DetectOptions& opt) {
+  if (!impl_ || !impl_->ok) return false;
+  return impl_->submit_async(bgr, width, height, step, opt);
+}
+
+bool OwlDetector::is_ready_async() const {
+  if (!impl_ || !impl_->ok) return false;
+  return impl_->is_ready_async();
+}
+
+std::vector<Detection> OwlDetector::collect_async(DetectTiming* timing) {
+  if (!impl_ || !impl_->ok) return {};
+  return impl_->collect_async(timing);
+}
+
 const std::string& OwlDetector::engine_path() const { return impl_->engine_path; }
 const std::string& OwlDetector::text_meta_path() const { return impl_->meta_path; }
 const std::string& OwlDetector::text_embed_path() const { return impl_->embed_path; }
+const std::string& OwlDetector::config_path() const { return impl_->yaml_path; }
+const std::string& OwlDetector::prompt_mode() const { return impl_->prompt_mode; }
+int OwlDetector::prompt_index() const { return impl_->active_prompt; }
+int OwlDetector::prompt_count() const { return impl_->prompt_total; }
+float OwlDetector::prompt_threshold() const { return impl_->yaml_threshold; }
 std::vector<std::string> OwlDetector::prompts() const {
   if (!impl_) return {};
   std::lock_guard<std::mutex> lk(impl_->state_mu);

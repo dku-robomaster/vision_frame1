@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""生成 OWL-ViT armor 提示词的文本 embedding（C++ 检测器用）。
+"""按 rm_config.yaml 的 model.prompts 生成 OWL-ViT armor 文本 embedding（C++ 检测器用）。
 
 在 Jetson 上运行（需要 torch + transformers + 已缓存的 google/owlvit-base-patch32 模型）：
-  python3 tools/gen_owl_text_embed.py --out-dir models
+  python3 tools/gen_owl_text_embed.py [--config config/rm_config.yaml] [--out-dir models]
 输出：
   owl_text_armor.bin   [Q,512] float32 raw（行主序，小端；与 owl_rt.load_text_embeds 的 embeds 相同）
-  owl_text_armor.json  元数据：prompts / 每条阈值 / 尺寸 / NMS 参数 / 模式（armor）
+  owl_text_armor.json  元数据：prompts / 阈值 / 尺寸 / NMS 参数 / 模式（armor）
 
 本文件同时提供可复用函数给 tools/owl_prompt.py：
   load_processor / load_detection_model / validate_prompt_tokens / compute_embeddings /
-  build_meta / write_embedding_atomic
+  build_meta / write_embedding_atomic / read_config_model
 
-prompts 读取规则（兼容旧流程）：
-  1) 若 --final-prompts（默认 ~/owlvit/final_prompts.json）存在，读它的 armor 列表；
-  2) 同时用 ast 读 --owl-targets（默认 ~/owlvit/owl_targets.py）的 TARGET_PROMPTS["armor"]；
-  3) 两者不一致时以 owl_targets.py 为准并打印警告（C++ 运行的是 owl_targets.py 的逻辑）。
+prompts 与阈值读取规则：
+  默认读 --config（脚本相对 ../config/rm_config.yaml）的 model.prompts 全部条目与
+  model.prompt_threshold；生成的 json prompts 与 yaml 完全同步（bin 行顺序 = yaml 顺序）。
+  旧流程 --from-owl-targets 仍可从 ~/owlvit/owl_targets.py 的 TARGET_PROMPTS["armor"] 生成
+  （只用于临时/离线文件；检测器要求 json.prompts 与 yaml model.prompts 一致）。
 
-日常换词优先用 tools/owl_prompt.py（或 jetson/set_prompt.sh）：一条命令生成并热加载，不必重启。
+日常换词/换阈值/选索引优先用 tools/owl_prompt.py（或 jetson/set_prompt.sh）：改 yaml 并重新
+生成 bin/json；改完 rm_config.yaml 后需重启主循环程序才生效（不再热加载）。
 """
 import argparse
 import ast
@@ -34,6 +36,9 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 MODEL_NAME = "google/owlvit-base-patch32"
 DEFAULT_THRESH_ARMOR = 0.085
 MAX_PROMPT_TOKENS = 16
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG = os.path.normpath(os.path.join(HERE, "..", "config", "rm_config.yaml"))
+PRESERVE_META_KEYS = ("nms_iou", "max_area_frac", "min_box_px", "max_props", "max_targets", "subpixel")
 
 
 # --------------------------------------------------------------------- owl_targets / 元数据读写
@@ -78,6 +83,61 @@ def file_md5(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def load_yaml_module():
+    try:
+        import yaml
+    except ImportError as e:
+        raise ValueError("需要 PyYAML（python3 -c 'import yaml' 检查）：%s" % e)
+    return yaml
+
+
+def read_config_model(config_path):
+    """读 rm_config.yaml 的 model 段并校验 prompt_mode/prompts/prompt_threshold。"""
+    if not config_path or not os.path.isfile(config_path):
+        raise ValueError("读不到 rm_config.yaml：%s" % config_path)
+    yaml = load_yaml_module()
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            obj = yaml.safe_load(f)
+    except Exception as e:
+        raise ValueError("解析 %s 失败：%s" % (config_path, e))
+    if not isinstance(obj, dict) or not isinstance(obj.get("model"), dict):
+        raise ValueError("%s 缺少 model 段" % config_path)
+    m = obj["model"]
+    mode = m.get("prompt_mode")
+    if mode != "armor":
+        raise ValueError("model.prompt_mode=%r 非法（主循环只支持 armor）：%s" % (mode, config_path))
+    prompts = m.get("prompts")
+    if not isinstance(prompts, list) or not prompts:
+        raise ValueError("model.prompts 缺失、不是列表或为空：%s" % config_path)
+    out = []
+    for i, p in enumerate(prompts):
+        if not isinstance(p, str):
+            raise ValueError("model.prompts[%d] 不是字符串：%r" % (i, p))
+        if not p.strip():
+            raise ValueError("model.prompts[%d] 是空字符串：%s" % (i, config_path))
+        out.append(p)
+    threshold = validate_threshold(m.get("prompt_threshold", DEFAULT_THRESH_ARMOR))
+    raw_idx = m.get("prompt")
+    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+        raw_idx = None
+    return {"prompt_mode": mode, "prompts": out, "prompt": raw_idx, "prompt_threshold": threshold}
+
+
+def existing_meta_overrides(json_path):
+    """保留已有 json 的检测后处理参数（nms/面积/框数等），避免重新生成时悄悄改掉行为。"""
+    if not os.path.isfile(json_path):
+        return {}
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    return {k: meta[k] for k in PRESERVE_META_KEYS if k in meta}
 
 
 # --------------------------------------------------------------------- tokenizer / embedding（复用入口）
@@ -229,41 +289,49 @@ def write_embedding_atomic(out_dir, name, emb, meta, verbose=True):
     return bin_path, json_path
 
 
-# --------------------------------------------------------------------- CLI（兼容旧流程）
+# --------------------------------------------------------------------- CLI
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     default_out = os.path.normpath(os.path.join(here, "..", "models"))
-    ap = argparse.ArgumentParser(description="按 owl_targets.py 的 armor 提示词生成 OWL 文本 embedding（兼容旧流程；日常换词用 owl_prompt.py）")
+    ap = argparse.ArgumentParser(description="按 rm_config.yaml 的 model.prompts 生成 OWL 文本 embedding（改 yaml 后重启生效）")
+    ap.add_argument("--config", default=DEFAULT_CONFIG,
+                    help="rm_config.yaml 路径（默认脚本相对 ../config/rm_config.yaml）")
+    ap.add_argument("--from-owl-targets", action="store_true",
+                    help="旧流程：改从 --owl-targets 的 TARGET_PROMPTS['armor'] 生成（不写 yaml；默认读 yaml）")
     ap.add_argument("--owl-targets", default=os.path.expanduser("~/owlvit/owl_targets.py"))
     ap.add_argument("--final-prompts", default=os.path.expanduser("~/owlvit/final_prompts.json"))
     ap.add_argument("--out-dir", default=default_out)
     ap.add_argument("--name", default="owl_text_armor")
     args = ap.parse_args()
 
-    tp = read_literal_assign(args.owl_targets, "TARGET_PROMPTS") if os.path.isfile(args.owl_targets) else None
-    th = read_literal_assign(args.owl_targets, "THRESH_BY_MODE") if os.path.isfile(args.owl_targets) else None
-    if not tp or "armor" not in tp:
-        raise SystemExit("读不到 TARGET_PROMPTS['armor']：" + args.owl_targets)
-    armor_prompts = [str(x) for x in tp["armor"]]
-    armor_thr = validate_threshold((th or {}).get("armor", DEFAULT_THRESH_ARMOR))
-
-    final_prompts = prompts_from_final(args.final_prompts)
-    src_note = "TARGET_PROMPTS['armor'] in %s" % args.owl_targets
-    if final_prompts is not None:
-        if final_prompts != armor_prompts:
+    max_area_frac = 0.62
+    if args.from_owl_targets:
+        tp = read_literal_assign(args.owl_targets, "TARGET_PROMPTS") if os.path.isfile(args.owl_targets) else None
+        th = read_literal_assign(args.owl_targets, "THRESH_BY_MODE") if os.path.isfile(args.owl_targets) else None
+        if not tp or "armor" not in tp:
+            raise SystemExit("读不到 TARGET_PROMPTS['armor']：" + args.owl_targets)
+        armor_prompts = [str(x) for x in tp["armor"]]
+        armor_thr = validate_threshold((th or {}).get("armor", DEFAULT_THRESH_ARMOR))
+        final_prompts = prompts_from_final(args.final_prompts)
+        src_note = "TARGET_PROMPTS['armor'] in %s" % args.owl_targets
+        if final_prompts is not None and final_prompts != armor_prompts:
             print("[warn] %s 的 armor prompts 与 %s 不一致；以 owl_targets.py 为准" % (
                 args.final_prompts, args.owl_targets), flush=True)
-            print("       final_prompts:", final_prompts, flush=True)
-            print("       owl_targets  :", armor_prompts, flush=True)
-        else:
-            print("[ok] final_prompts.json 与 owl_targets.py 的 armor prompts 一致", flush=True)
+        print("[warn] --from-owl-targets 是旧流程：不会写回 %s；若 json.prompts 与 yaml 不一致，检测器会拒绝加载" % args.config,
+              flush=True)
+        ma = read_literal_assign(args.owl_targets, "MAX_AREA_FRAC") if os.path.isfile(args.owl_targets) else None
+        if isinstance(ma, dict) and "armor" in ma:
+            max_area_frac = float(ma["armor"])
     else:
-        print("[info] 没找到 final_prompts.json，直接用 owl_targets.py 的 armor prompts", flush=True)
-
-    max_area_frac = 0.62
-    ma = read_literal_assign(args.owl_targets, "MAX_AREA_FRAC") if os.path.isfile(args.owl_targets) else None
-    if isinstance(ma, dict) and "armor" in ma:
-        max_area_frac = float(ma["armor"])
+        try:
+            cm = read_config_model(args.config)
+        except ValueError as e:
+            raise SystemExit("[error] " + str(e))
+        armor_prompts = cm["prompts"]
+        armor_thr = cm["prompt_threshold"]
+        src_note = "model.prompts in %s" % os.path.abspath(args.config)
+        print("[text] config=%s prompt_mode=%s prompt_index=%s prompt_threshold=%s" % (
+            args.config, cm["prompt_mode"], cm["prompt"], cm["prompt_threshold"]), flush=True)
 
     print("[text] prompts =", armor_prompts, flush=True)
     proc = load_processor()
@@ -273,8 +341,10 @@ def main():
         raise SystemExit("[error] " + str(e))
     model = load_detection_model()
     emb = compute_embeddings(model, proc, armor_prompts, verbose=True)
+    json_path_existing = os.path.join(args.out_dir, args.name + ".json")
+    extra = existing_meta_overrides(json_path_existing)
     meta = build_meta(emb, armor_prompts, [armor_thr] * len(armor_prompts),
-                      args.name + ".bin", src_note, max_area_frac=max_area_frac)
+                      args.name + ".bin", src_note, max_area_frac=max_area_frac, extra=extra)
     write_embedding_atomic(args.out_dir, args.name, emb, meta, verbose=True)
     print(json.dumps(meta, ensure_ascii=False, indent=2), flush=True)
 

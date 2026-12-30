@@ -362,10 +362,19 @@ model:
   # ⚠ engine 与芯片型号 + TensorRT 版本绑定；旧的 YOLO best_fp16.engine 仍保留供 TrtModule 对照。
   engine: models/encoder_512_fp16.engine
   input_size: 512           # OWL encoder 固定输入边长 512（engine 里烤死；DetectOptions.input_w 对 OWL 不生效）
-  conf_thres: 0.085         # OWL 全局最低分下限：每条提示词实际阈值取 owl_text_armor.json 的 thresholds
-                            # 与此值的较大者。调高 → 更干净但远处小目标会丢
+  conf_thres: 0.085         # OWL 全局最低分下限：实际阈值取 max(prompt_threshold, conf_thres)。
+                            # 调高 → 更干净但远处小目标会丢
   nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_armor.json（默认 0.55）
   num_classes: 14           # 类别编号仍按 types.h：0..13；OWL 装甲板只输出 6=BS（蓝）/ 13=RS（红）
+  # ── OWL 主循环提示词（只挂载 prompts[prompt] 这一条；改完 YAML 需重启程序生效，不再热加载）──
+  prompt_mode: armor        # 主循环只支持 armor；其他值启动 load() 直接报错
+  prompts:                  # 顺序与 models/owl_text_armor.bin 的行一一对应；改文本后必须重新生成 bin/json
+    - "a robot vehicle with a white number and glowing LED lights"
+    - "a robot vehicle with glowing lights on both sides of a white number"
+    - "a robot vehicle with glowing lights in a competition"
+    - "a glowing robot vehicle in a competition"
+  prompt: 0                 # 挂载第几条提示词（0 开始）；只改这里 + 重启程序即可切换，无需重生成
+  prompt_threshold: 0.085   # 当前提示词阈值，必须在 (0,1)；与 conf_thres 取较大者作为实际阈值
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -458,7 +467,10 @@ transport:
                             #   总线两端各 120 Ω 终端电阻并共地。
                             # mode=serial：旧 UART 设备（如 /dev/ttyTHS1），保留兼容。
     baud: 115200          # 仅 mode=serial 用；mode=can 忽略（波特率在 ip link 里设 1 Mbps）
-    tx_hz: 50             # 发送频率（Hz）。50 Hz = 每 20 ms 一帧。
+    tx_hz: 75             # 发送频率（Hz）。75 Hz → should_send 取整 period = round(1000/75) = 13 ms
+                          # （约 76.9 Hz 的上限节拍；实际发送还受检测/解算出帧率限制）。
+                          # 50 Hz 会把主循环输出封顶在 50 fps；OWL 异步流水线检测 >60 fps 后提到 75，
+                          # 给输出留余量。C 板 10 ms 周期（100 Hz）可收；CAN 1 Mbps 负载见 08 文档。
                           # 太低电控的云台会一顿一顿；太高没必要还占带宽
     heartbeat_ms: 100     # 心跳间隔（毫秒）。"没有目标也照发帧"就是这个作用：
                           # 电控靠"连续收到帧"判断视觉还活着

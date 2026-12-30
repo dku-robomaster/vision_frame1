@@ -133,6 +133,7 @@ int main(int argc, char **argv)
 
     Class_Manifold manifold;
     manifold.Init(&hcan1);
+    printf("SELF_COLOR_DEFAULT %u\n", manifold.Get_Self_Color());
 
     /* ② 收：把 CAN 帧序列逐条喂给 0x310 接收回调 */
     std::vector<uint8_t> stream = read_file(stream_path);
@@ -222,7 +223,7 @@ int main(int argc, char **argv)
     printf("A_WILL_HIT %u\n", manifold.Get_Assist_Will_Hit());
 
     /* ⑥ 发送节流：虚拟 1 秒、每 1 ms 调一次（真机主循环就是这么调的），
-     *    默认周期 20 ms → 正好 50 帧；每帧 39 B = 6 片 → 300 片。 */
+     *    默认周期 20 ms → 正好 50 帧；每帧 40 B = 6 片 → 300 片。 */
     g_tx_frags.clear();
     g_tx_ids.clear();
     g_mailboxes_busy = false;
@@ -246,7 +247,7 @@ int main(int argc, char **argv)
         printf("TX_IDS_OK_1S %d\n", ids_ok ? 1 : 0);
     }
 
-    /* ⑦ 发一帧 cmd 2（VER 7 全部字段），和 PC 侧编码器逐字节比 */
+    /* ⑦ 发一帧 cmd 2（VER 8 全部字段），和 PC 侧编码器逐字节比 */
     g_tx_frags.clear();
     g_tx_ids.clear();
     manifold.Set_Bullet_Speed(15.5f);
@@ -258,6 +259,8 @@ int main(int argc, char **argv)
     manifold.Set_Cam_Velocity_X(1.5f);
     manifold.Set_Cam_Velocity_Y(-0.5f);
     manifold.Set_Cam_Velocity_Z(3.0f);
+    manifold.Set_Self_Color(1);
+    printf("TX_SELF_COLOR %u\n", manifold.Get_Self_Color());
     const uint32_t tx_before = manifold.Get_Tx_Frame_Count();
     for (int i = 0; i < 32 && manifold.Get_Tx_Frame_Count() == tx_before; ++i)
     {
@@ -279,9 +282,10 @@ int main(int argc, char **argv)
                 ok = false;
             }
         }
-        /* VER 7 整帧 39 B：第 6 片 idx=5，Data[1..4] 有效，Data[5..7] 补 0 */
+        /* VER 8 整帧 40 B：第 6 片 idx=5，Data[1..5] 有效（Data[3] 是 self_color，
+         * 偏移 32），Data[6..7] 补 0 */
         if (g_tx_frags.size() == 6U &&
-            (g_tx_frags[5][5] != 0U || g_tx_frags[5][6] != 0U || g_tx_frags[5][7] != 0U))
+            (g_tx_frags[5][3] != 1U || g_tx_frags[5][6] != 0U || g_tx_frags[5][7] != 0U))
         {
             ok = false;
         }

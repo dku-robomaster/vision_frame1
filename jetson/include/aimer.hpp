@@ -1,15 +1,16 @@
-// aimer.hpp —— P5：PnP + 目标选择 + 切换策略（"打哪块板"）
+// aimer.hpp —— P5：PnP + 最近目标选择（"打哪块板"）
 //
 // 分工：
 //   solve_armor_pnp   4 个灯条角点 → 相机系位姿（OpenCV solvePnP，IPPE 优先）
-//   Aimer::step       观测 → EKF → 选板 → 输出 TargetDecision
+//   Aimer::step       敌方检测全部 PnP → 选离相机最近的一块 → EKF → 输出 TargetDecision
 //
-// 选板规则（1v1）：
-//   ① 只考虑**敌方颜色**的板（我方红 → 只打蓝）
-//   ② 在同类候选里挑**最正对相机**的那块（face_rad 最小），正对 = 打得准
-//   ③ 已经锁定时，新候选的 face 要小 **switch_deg 以上**才切板（防抖）
-//   ④ 切板还要连续 **confirm_frames** 帧都占优才执行（双阈值）
-//   ⑤ 丢目标后外推 **extrapolate_frames** 帧；超过就判无效（回中）
+// 选板规则（多目标）：
+//   ① 只考虑**敌方颜色**的板（我方阵营 cfg_.ours 运行期可切；我方红 → 只打蓝）
+//   ② 每个敌方检测都做 PnP（保留尺寸/位姿过滤）；同色检测在这里直接跳过，不做 PnP
+//   ③ 从 PnP 成功的候选里选**离相机最近**的一块（tvec 欧氏距离 depth 最小），
+//      每帧按最近距离重新确定，不设正对度/确认帧/驻留滞回；切换走 lock_to 记日志
+//   ④ 只有最近目标的观测喂 EKF 并进入输出；其它 PnP 目标不更新滤波器状态
+//   ⑤ 丢目标后继续用上次锁定的 class 外推 **extrapolate_frames** 帧；超过就 reset 并判无效
 //   ⑥ 被击打变灰的板不追（hit 标志由上层给，当前检测器没有这个能力，先留接口）
 #pragma once
 
@@ -31,12 +32,12 @@ struct AimerConfig {
   double armor_half_w = 0.066, armor_half_h = 0.027;
   // 按真实装甲尺寸筛误检（容差来自训练集实测，见 armor_filter.hpp）
   ArmorFilterConfig filter;
-  // 我方阵营
+  // 我方阵营（set_ours 可在运行期按电控回传更新）
   TeamColor ours = TeamColor::kRed;
-  // 选板
-  float switch_deg = 8.f;         // 新板要正对这么多度以上才换（15° 对 120°/s 太钝，锁的板会斜到 60°+）
-  int confirm_frames = 2;         // 连续占优多少帧才真换
-  int min_dwell_frames = 3;      // 换板后至少驻留多少帧（防抖）
+  // 旧版选板滞回参数：选择已改为按 PnP 距离取最近，保留字段仅兼容现有配置与调用方
+  float switch_deg = 8.f;         // 已不参与选板
+  int confirm_frames = 2;         // 已不参与选板
+  int min_dwell_frames = 3;      // 已不参与选板
   int extrapolate_frames = 10;    // 丢目标后外推多少帧
   int lead_ms = 30;               // 打提前量：预测量取多少毫秒后
   // EKF 参数
@@ -44,13 +45,15 @@ struct AimerConfig {
 };
 
 // 从统一配置文件（rm_config.yaml）读参数。
-// 内参在 intrinsics 段、物点在 armor 段、选板阈值在 aimer 段、EKF 噪声在 ekf 段。
+// 内参在 intrinsics 段、物点在 armor 段、aimer 段（外推帧数等；旧选板阈值仍读取兼容）、
+// EKF 噪声在 ekf 段。
 AimerConfig load_aimer_config(const cfg::Config& c);
 
 // 一次带类别的观测
 struct MeasArmor {
   ArmorObs obs;          // EKF 要的部分（位置 + 朝向角）
-  float pos[3] = {0};    // 板心（相机系，米）
+  float pos[3] = {0};    // 板心（相机系，米，PnP 平移向量 tvec）
+  float depth = 0.f;     // 板心到相机中心的欧氏距离（米，||tvec||），选最近目标比较它
   float face_rad = 0.f;  // 板法线与视线的夹角，0 = 正对
   int class_id = -1;
   float conf = 0.f;
@@ -69,14 +72,17 @@ struct TargetDecision {
   float omega_deg = 0.f;    // 转速估计（反陀螺）
   float distance = 0.f;     // 到板心距离
   int hold_frames = 0;      // 丢目标后外推了几帧
-  bool switched = false;    // 本帧是否切了板
-  int n_obs = 0;            // 本帧可用观测数
+  bool switched = false;    // 本帧是否切换了锁定目标（含首次锁定）
+  int n_obs = 0;            // 本帧 PnP 成功的敌方目标数（多目标全部解算，仅最近者进 EKF）
 };
 
 class Aimer {
  public:
   explicit Aimer(const AimerConfig& cfg);
   TargetDecision step(const std::vector<Detection>& dets, uint64_t ts_ms);
+  // 运行期更新我方阵营（每帧可由上层调用）；阵营确实变化时清空锁定与 EKF，
+  // 避免把已变成我方的旧目标继续外推或输出。
+  void set_ours(TeamColor c);
   const SpinningTargetEkf& ekf() const { return ekf_; }
   // 把当前锁定板外推到 t_ms 毫秒后的相机系位置（P6 延迟补偿用）
   bool predict_armor_at(double t_ms, float out[3]) const;
@@ -95,9 +101,6 @@ class Aimer {
   SpinningTargetEkf ekf_;
   int locked_class_ = -1;
   int lost_ = 0;
-  int pending_class_ = -1;
-  int pending_count_ = 0;
-  int since_switch_ = 999;   // 距上次切板过了多少帧
 };
 
 }  // namespace rm
