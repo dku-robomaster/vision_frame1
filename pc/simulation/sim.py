@@ -29,7 +29,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-WIN = "RM 仿真"
+WIN = "RM Sim"
 
 # 四块装甲板相对车体的角度偏移（度），顺序 = 真值里的板顺序：前/右/后/左。
 # 相机系里板的法线方位角 = A - 车体朝向，A = 前180° / 右90° / 后0° / 左-90°；
@@ -228,6 +228,48 @@ def rd_rgba(p):
         prev = sz
         time.sleep(0.006)
     return None
+
+
+_CJK_FONT = {"checked": False, "path": None, "cache": {}}
+
+
+def _cjk_font_path():
+    if not _CJK_FONT["checked"]:
+        _CJK_FONT["checked"] = True
+        for cand in (os.environ.get("RM_SIM_FONT", ""),
+                     r"C:\Windows\Fonts\msyh.ttc",
+                     r"C:\Windows\Fonts\simhei.ttf",
+                     r"C:\Windows\Fonts\simsun.ttc",
+                     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"):
+            if cand and os.path.isfile(cand):
+                _CJK_FONT["path"] = cand
+                break
+    return _CJK_FONT["path"]
+
+
+def draw_overlay_lines(vis, lines, x=10, y0=8, line_h=24, size=20, color=(0, 255, 0)):
+    """左上角状态文字：cv2.putText 的 Hershey 字体只有 ASCII，中文要先改用 PIL 画。"""
+    font_path = _cjk_font_path()
+    if font_path:
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            key = (font_path, int(size))
+            font = _CJK_FONT["cache"].get(key)
+            if font is None:
+                font = ImageFont.truetype(font_path, int(size))
+                _CJK_FONT["cache"][key] = font
+            pil = Image.fromarray(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB))
+            dr = ImageDraw.Draw(pil)
+            fill = (color[2], color[1], color[0])
+            for k, s in enumerate(lines):
+                dr.text((x, y0 + k * line_h), s, font=font, fill=fill)
+            vis[:] = cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
+            return
+        except Exception:
+            pass
+    for k, s in enumerate(lines):
+        cv2.putText(vis, s, (x, y0 + 20 + k * line_h), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65, color, 2)
 
 
 def order_quad(q):
@@ -860,9 +902,8 @@ def main():
                          % (sum(st["rej"].values()),
                             " ".join("%s×%d" % (k, v) for k, v in sorted(st["rej"].items()))))
         lines.append("%.1f fps" % (total_shown / max(0.1, el)))
-        for i, s in enumerate(lines):
-            cv2.putText(vis, s, (10, 28 + i * 24), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.65, (0, 255, 0), 2)
+        draw_overlay_lines(vis, lines, x=10, y0=8, line_h=24, size=20,
+                           color=(0, 255, 0))
 
         if a.video:
             if vw is None:

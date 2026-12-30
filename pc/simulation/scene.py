@@ -172,13 +172,30 @@ if not CACHED:
     car.location = (-cx, -cy, -cz)
     bpy.context.view_layer.update()
 
-# 车心偏移（缓存和新建都要用）
+# 车心偏移（缓存和新建都要用）：先把 car 归正为原点无旋转，确保四块板都以 car 为父，
+# 再量四块板整体包围盒中心在 car 局部坐标里的位置。
+# 旧缓存里 car 可能没被正确居中/父子关系缺失（板子整体偏高约 0.17 m），读缓存时一并修正。
+bpy.context.view_layer.update()
+car.rotation_euler = (0.0, 0.0, 0.0)
+car.location = (0.0, 0.0, 0.0)
+if car.animation_data is not None:
+    # 缓存里可能留着上次非实时渲染写的关键帧；实时模式不插关键帧，
+    # frame_set 会把这些旧关键帧重新套到 car 上，把居中/姿态修正全部覆盖。
+    car.animation_data_clear()
+bpy.context.view_layer.update()
+for p in plates:
+    if p.parent is not car:
+        mw = p.matrix_world.copy()
+        p.parent = car
+        p.matrix_world = mw
+bpy.context.view_layer.update()
 _pts = []
 for p in plates:
     _pts += [p.matrix_world @ Vector(c) for c in p.bound_box]
 cx = (min(p.x for p in _pts) + max(p.x for p in _pts)) / 2
 cy = (min(p.y for p in _pts) + max(p.y for p in _pts)) / 2
 cz = (min(p.z for p in _pts) + max(p.z for p in _pts)) / 2
+car_center_local = Vector((cx, cy, cz))
 
 # ---------------------------------------------------------------- 相机
 for _o in list(bpy.data.objects):
@@ -617,8 +634,9 @@ for i in (range(a.frames) if not a.live else ()):
                            else a.speed * t)
     else:
         x_off, d = 0.0, a.dist
-    # 车心的世界位置 = 板心位置 - 模型自身偏移；板心要落在 (x_off, -dist+d, 0)
-    car.location = (x_off - cx, (d - a.dist) - cy, -cz)
+    # 车心的世界位置 = 目标板心位置 - 旋转后的模型中心偏移；板心落在 (x_off, -dist+d, 0)
+    coff = car.rotation_euler.to_matrix() @ car_center_local
+    car.location = (x_off - coff.x, (d - a.dist) - coff.y, -coff.z)
     car.keyframe_insert("rotation_euler", frame=i)
     car.keyframe_insert("location", frame=i)
 
@@ -671,7 +689,8 @@ while True:
                                else a.speed * t)
         else:
             x_off, d = 0.0, a.dist
-        car.location = (x_off - cx, (d - a.dist) - cy, -cz)
+        coff = car.rotation_euler.to_matrix() @ car_center_local
+        car.location = (x_off - coff.x, (d - a.dist) - coff.y, -coff.z)
         if bg_lights:
             per = 1.0 / a.light_hz
             tt = i * dt
@@ -736,6 +755,9 @@ if not a.live:
                    "speed": a.speed, "t0": a.t0, "frames": gt}, f, ensure_ascii=False, indent=1)
 
 if a.save_cache and not CACHED:
+    car.rotation_euler = (0.0, 0.0, 0.0)
+    car.location = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
     bpy.ops.wm.save_as_mainfile(filepath=BLEND_CACHE)
     print("CACHED %s" % BLEND_CACHE)
 

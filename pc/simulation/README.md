@@ -46,7 +46,7 @@ python pc\simulation\sim.py --dist 2.0 ^
 ```powershell
 python pc\simulation\sim.py --motion spin --speed 360 --dist 2.0 --frames 20 --batch 20 --fast --cmd "python pc\simulation\owl_sim_bridge.py --frames {frames} --out {out}"
 ```
-终端先打印 `外部框架：...` 和桥接进度：上传多少帧、Jetson 上 `[owl_sim_detector]` 报的帧数/目标数/每帧耗时、总耗时。之后弹出 `RM 仿真` 窗口回放这一批，绿框是和真值对上的检测，品红框是没对上的，蓝框是真值，左上角照常显示 `det / match`、角点误差和距离误差。这批看完窗口不会自己关，按 ESC 或 Q 退出；不想弹窗口就加 `--no-window`，终端照样打印检测与打分结果。本机用这条 20 帧 `--fast` 命令加 `--no-window` 实测整轮 10.5 秒（Blender 渲染、上传、Jetson 检测、下载、回放）；Jetson 检测 20 帧 0.55 秒，约 27 ms/帧，16 个检测全部通过尺寸过滤，匹配 16 个。
+终端先打印 `外部框架：...` 和桥接进度：上传多少帧、Jetson 上 `[owl_sim_detector]` 报的帧数/目标数/每帧耗时、总耗时。之后弹出 `RM Sim` 窗口回放这一批，绿框是和真值对上的检测，品红框是没对上的，蓝框是真值，左上角照常显示 `det / match`、角点误差和距离误差。这批看完窗口不会自己关，按 ESC 或 Q 退出；不想弹窗口就加 `--no-window`，终端照样打印检测与打分结果。本机用这条 20 帧 `--fast` 命令加 `--no-window` 实测整轮 10.5 秒（Blender 渲染、上传、Jetson 检测、下载、回放）；Jetson 检测 20 帧 0.55 秒，约 27 ms/帧，16 个检测全部通过尺寸过滤，匹配 16 个。
 桥接参数接在 `--cmd` 的引号里面，例如 `... --frames {frames} --out {out} --threshold 0.04`：
 | 参数 | 含义 | 默认 |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ python pc\simulation\sim.py --motion spin --speed 360 --dist 2.0 --frames 20 --b
 ```powershell
 python pc\simulation\sim.py --live --motion spin --speed 360 --dist 2.0 --fast --cmd "python pc\simulation\owl_sim_bridge.py --frames {frames} --out {out}"
 ```
-默认一直跑到在 `RM 仿真` 窗口按 ESC 或 Q（终端里按 Ctrl+C 也行）；加 `--frames 60` 跑满 60 帧就结束，窗口会保留到按 ESC/Q，加 `--no-window` 则不弹窗直接退出；只想看终端数据和 FPS 就加 `--no-window`。`--live` 只配合外部 `--cmd`，用默认 `--ours__`、`--cmd ""` 或不给 `--cmd` 会直接报错退出；`--batch` 在实时模式下忽略。Jetson 目录和 `RM_JETSON_PASSWORD` 的要求跟上面的批处理一样，桥接会把 `owl_sim_stream_server.py` 和 `owl_sim_detector.py` 一起覆盖上传到 `~/owlvit`。
+默认一直跑到在 `RM Sim` 窗口按 ESC 或 Q（终端里按 Ctrl+C 也行）；加 `--frames 60` 跑满 60 帧就结束，窗口会保留到按 ESC/Q，加 `--no-window` 则不弹窗直接退出；只想看终端数据和 FPS 就加 `--no-window`。`--live` 只配合外部 `--cmd`，用默认 `--ours__`、`--cmd ""` 或不给 `--cmd` 会直接报错退出；`--batch` 在实时模式下忽略。Jetson 目录和 `RM_JETSON_PASSWORD` 的要求跟上面的批处理一样，桥接会把 `owl_sim_stream_server.py` 和 `owl_sim_detector.py` 一起覆盖上传到 `~/owlvit`。
 终端先打印 `实时模式：...`、`Blender 启动中（PID ...），桥接进程 PID ...`，之后桥接打印 `首帧完成：frame 0，N 目标，det xx ms，端到端 xx ms；启动到首帧 x.x s ...`，再每 30 帧打印一次 `frame 30：... det ... ms，端到端 ... ms，平均 x.x fps`。窗口在第一帧检测结果（`<out>\dets_live\frame_000000.json`）回来后才出现，之后每来一帧 `png + gt + dets_live` 就立刻叠加显示：绿/品红/蓝框和批处理一样，左上角 `fps` 是实时已处理帧数除以启动以来秒数。按 ESC/Q 或 Ctrl+C 会连同 Blender 和桥接进程树一起清掉，并打印和批处理一样的「结果」。
 这条命令在本机（Jetson `10.203.55.231`，640×480，spin 360，dist 2.0）实测：加 `--frames 40 --no-window` 时，启动到首帧结果 1.6 秒，40 帧全部处理完 8.9 秒（含启动 4.5 fps）；桥接侧检测流平均 5.6 fps，Jetson 单帧 det 平均 75.4 ms，PNG 写完到 `dets_live` 落盘的端到端平均 123 ms；产出 40 张 PNG、40 份 gt、40 份 `dets_live`，80 个检测全部通过尺寸过滤，匹配 62 / 真值 71，角点误差 14.7 px，距离误差 -111 mm。无限模式无窗口跑 20 秒：持续出 101 张 PNG、100 帧检测结果，进度显示平均 5.8 fps，中断后本机没有残留 Blender/桥接，板子上没有残留流服务 python 和远程日志。带窗口无限跑：首帧约 1.7 秒出结果并弹窗，按 ESC 后显示 16 帧即退出（退出码 0），不再等第二次按键。
 实时模式把 Blender 只启动一次持续渲染（`scene.py --live` 不写关键帧、不保留历史 `ground_truth.json`，每帧直接按 t 算姿态和灯光并原子写 gt），桥接只启动一次并用一个常开的 SSH 通道跑 Jetson 常驻流服务，每帧只发当前 PNG、等这一帧回包。`--blur` 的运动模糊在实时模式关掉（没有关键帧，拿不到帧内速度）。桥接实时模式认 `--live`，也认 `sim.py` 设的环境变量 `RM_SIM_LIVE=1`；`RM_SIM_LIVE_FRAMES` 是总帧数（0 或不设=一直跑）。`--target/--conf/--threshold/--engine/--subpixel/--host` 同批处理；实时模式单帧等回包超时用 `--reply-timeout`（默认 120 秒），`--timeout` 仍只管批处理。桥接参数接在 `--cmd` 引号里，不用再写 `--live`。
