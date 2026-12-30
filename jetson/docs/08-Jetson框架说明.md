@@ -17,7 +17,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 子目录 | 文件 | 干什么 |
 | --- | --- | --- |
 | `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：OWL-ViT TensorRT 提案 + OpenCV 三目标框内精修（armor 灯条+颜色分类 BS/RS；dot_matrix 彩色面板；black_rect 暗矩形；后两者输出 BS）；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
-| `pnp/` | `aimer.cpp` | PnP 解算、装甲板选择、切板策略 |
+| `pnp/` | `aimer.cpp` | PnP 解算、三目标独立误检过滤（target_filter）、最近目标选择与切板策略 |
 | `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
 | `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
 | `control/` | `mpc.cpp` | MPC 增益求解和每步控制输出（平滑、限幅） |
@@ -47,7 +47,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### tests/ · 测试程序
 | 文件 | 干什么 |
 | --- | --- |
-| `armor_filter_test.cpp` | 装甲板尺寸过滤器自测（不需要 OpenCV） |
+| `armor_filter_test.cpp` | 误检过滤器自测：旧装甲板判据 + 三目标通用几何/独立长宽比/位姿规则（不需要 OpenCV） |
 | `assist_test.cpp` | 辅助瞄准标记验收 |
 | `ballistics_test.cpp` | 弹道解算和延迟补偿验收 |
 | `mpc_test.cpp` | MPC 平滑性、限幅、滞后和抖动验收 |
@@ -63,7 +63,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 |---|---|---|---|
 | ① | `sensors` 采集 | 从相机 grab 一帧，clone 一份，发到总线 | `camera.cpp`、`mvs_camera.cpp` |
 | ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 阈值/NMS + 按当前目标的 OpenCV 框内精修；armor 做灯条颜色分类，dot_matrix/black_rect 输出 BS），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
-| ③ | `predict` 预测 | PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
+| ③ | `predict` 预测 | 按当前目标规则过滤误检 → PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`armor_filter.hpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
 | ④ | `control` 控制 | MPC 把目标角变成平滑、限幅过的云台指令 | `mpc.cpp` |
 | ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示 + `will_hit`）发给 C 板；收 `ec_to_vision`（含 `gun_yaw/gun_pitch`、`cam_vx/vy/vz`） | `transport.cpp`、`messages.cpp` |
 | ⑥ | `overlay` 叠加 | 画框、画车心、画预测点、画红十字绿环；显示或存 PNG | `pipeline_main.cpp` |
@@ -139,6 +139,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 当前默认检测器是 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，支持三个检测目标 `armor`（装甲板）/ `black_rect`（复写纸）/ `dot_matrix`（点阵屏）。默认目标取 `rm_config.yaml` 的 `model.prompt_mode`（当前 `dot_matrix`，命令行 `--target armor|black_rect|dot_matrix` 或 `RM_OWL_TARGET` 可覆盖）；提示词组取 `model.prompts.<target>`，阈值取 `model.thresholds.<target>`（armor 0.085 / black_rect 0.080 / dot_matrix 0.045），索引取 `model.prompt`（`--prompt-index N` 或 `RM_OWL_PROMPT_INDEX` 可覆盖）；`RM_OWL_CONFIG` 可覆盖 yaml 路径（默认 `config/rm_config.yaml`）。只挂载所选目标的一条提示词（Q=1）和 `models/owl_text_<target>.bin` 对应行，实际阈值 = max(thresholds[target], model.conf_thres)，`conf_thres` 默认 0.04；改 prompt 索引或阈值后重启主循环生效，不再热加载。`owl_text_<target>.json` 提供 `mode/prompts/thresholds/embed_file/embed_dim/embed_md5/nms_iou/max_area_frac/min_box_px/max_props/max_targets/subpixel` 并校验 mode、prompt 列表与 yaml 对应组一致、行数/md5/阈值范围；改 prompt 文本后用 `tools/gen_owl_text_embed.py --target <target>` 或 `./set_prompt.sh --target <target>` 重新生成该目标 bin/json（armor 原文件 md5 保持 `393f97bc4eac9368abc13f165334fa35`）。
 
 精修与输出：`armor` 走既有灯条配对路径，并采样灯条内部彩度像素按 B−R 判蓝/红（蓝 `class_id` 6=BS，红 13=RS，未知丢弃）；`dot_matrix` 只走 `_find_panel_scaled` 彩色高饱和面板路径（V=max、S=C/V≥0.75、轮廓/凸包/4 点近似，score=0.55+0.25·sat_frac+0.10·fill）；`black_rect` 只走 `_find_dark_scaled` 暗矩形路径（Otsu 暗区、轮廓/凸包/4 点近似、面积/边长/截断检查、V 通道内外对比度≥12，score=0.55+0.20·min(1,contrast/40)）。`black_rect`/`dot_matrix` 不做颜色分类，统一输出 `class_id` 6=BS，四角 TL→BL→BR→TR、bbox=四角外接框、conf=clamp(refine score)；默认 `subpixel=false` 与 Python fast 档对齐，`RM_OWL_SUBPIXEL=1` 可选开亚像素。运行规则：默认 `runtime.mode: test` + `model.prompt_mode: dot_matrix`；`armor`/`dot_matrix` 允许所有运行模式；`black_rect`（复写纸）只允许 `--mode test`，`--mode stream|competition|bench` 在打开相机/引擎前报错并非零退出。
+
+误检过滤：`aimer.cpp` 的 `solve_armor_pnp` 按当前检测目标（`aimer.set_target(effective_target)`，来源 `--target` > `RM_OWL_TARGET` > `model.prompt_mode`）从 `target_filter` 取规则，armor / black_rect / dot_matrix 各一组。PnP 前查通用几何（凸性、最短边、面积、面积占当前帧整图比例、长宽比），PnP 后查位姿（深度、可选正面朝向、重投影、IPPE 两支深度比）；灯条等长/平行只用于 armor（`strip_checks`），black_rect/dot_matrix 不做灯条检查。长宽比用投影后的四边：宽 = 上下边均值、高 = 左右边均值，`宽/高` 的允许范围各目标独立配置（默认 armor [0.05,12] / black_rect [0.167,6] / dot_matrix [0.222,4.5]）。整图面积由 predict 线程每帧 `aimer.set_frame_size(dm.img.cols, dm.img.rows)` 更新，帧尺寸无效时跳过占比上限；`RM_AIMER_DEBUG=1` 时被剔除的检测会打印目标名、原因、aspect、宽高和对应规则。非 armor 目标的 PnP 物点仍用 `armor.half_w/half_h`（132×54 mm 占位），绝对距离只作功能验证。参数表见 [config/算法参数说明.md](../config/算法参数说明.md)「误检过滤（target_filter）」。
 
 ---
 

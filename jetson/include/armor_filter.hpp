@@ -1,6 +1,7 @@
-// armor_filter.hpp —— 按**真实装甲板尺寸**筛掉误检
+// armor_filter.hpp —— 误检过滤：旧的装甲板专用判据 + 三目标通用 target_filter
 //
-// 为什么要有这个：
+// 一、旧的装甲板专用判据（ArmorFilterConfig / armor_filter_quad / armor_filter_pose）
+//   保留给现有调用与 armor_filter_test 使用，行为不变：
 //   目标转起来以后，运动模糊 + 灯条本身很细，YOLO 偶尔会在灯条边上给出
 //   一组乱七八糟的关键点。这些误检的特征很稳定：
 //     · 两条灯条是**等长**的物理段 → 它们的投影长度必须接近（实测训练集：
@@ -9,6 +10,16 @@
 //     · 四点必须构成**凸**四边形（模型把角点顺序搞错时就会自交）
 //   这些量都与距离无关，可以直接当判据，而且**容差是从训练集标签实测出来的**，
 //   不是拍脑袋写的。
+//
+// 二、三目标通用的 target_filter（TargetFilterConfig / TargetFilterRule /
+//   target_filter_quad / target_filter_pose）：
+//   装甲板、复写纸（black_rect）、点阵屏（dot_matrix）都过同一套通用几何检查
+//   （凸性、最短边、面积、面积占整图比例、长宽比），灯条等长/平行只作为 armor
+//   的额外规则（rule.strip_checks）。每个目标有自己的 aspect_min/aspect_max 和
+//   位姿限制（深度范围、是否要求正面朝向、重投影、IPPE 两支深度比）。
+//   长宽比用**投影后的四边**：宽 = 0.5*(|p0-p3| + |p1-p2|)（上下边均值），
+//   高 = 0.5*(|p0-p1| + |p3-p2|)（左右边均值），aspect = 宽/高。板/屏在画面里
+//   会随偏航、俯仰、横滚改变投影形状，所以这是各目标可调的允许范围，不是物理比例。
 //
 // 为什么单独放在头文件里、不引 OpenCV：
 //   这样 PC 上用 MSYS2 的 g++ 就能编能跑（armor_filter_test.cpp），
@@ -20,6 +31,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <string>
 
 namespace rm {
 
@@ -70,7 +82,11 @@ struct ArmorQuadMetrics {
   float len_diff = 0.f;      // |hl-hr| / max(hl,hr)
   float parallel_deg = 0.f;  // 两条灯条的夹角（度）
   bool convex = false;       // 四点构成凸四边形（不自交）
-  float area = 0.f;          // 有符号面积（像素²）
+  float area = 0.f;          // 四边形面积（像素²，取绝对值）
+  float width = 0.f;         // 通用长宽比的宽：上下边均值 0.5*(|p0-p3|+|p1-p2|)（像素）
+  float height = 0.f;        // 通用长宽比的高：左右边均值 0.5*(|p0-p1|+|p3-p2|)（像素）
+  float aspect = 0.f;        // width / height（通用长宽比，三个目标共用同一公式）
+  float min_side = 0.f;      // 四条边中最短的一条（像素）
 };
 
 inline float cross2(float ax, float ay, float bx, float by) {
@@ -90,6 +106,22 @@ inline bool armor_quad_metrics(const float* p, ArmorQuadMetrics* m) {
   const float v2x = x2 - x3, v2y = y2 - y3;      // 右灯条：上→下
   m->hl = std::sqrt(v1x * v1x + v1y * v1y);
   m->hr = std::sqrt(v2x * v2x + v2y * v2y);
+  // 通用四边：上边 p0→p3、下边 p1→p2、左边 p0→p1、右边 p3→p2
+  auto edge_len = [](float ax, float ay, float bx, float by) {
+    const float dx = bx - ax, dy = by - ay;
+    return std::sqrt(dx * dx + dy * dy);
+  };
+  const float top = edge_len(x0, y0, x3, y3);
+  const float bottom = edge_len(x1, y1, x2, y2);
+  const float left = m->hl;
+  const float right = m->hr;
+  m->width = 0.5f * (top + bottom);
+  m->height = 0.5f * (left + right);
+  m->aspect = (m->height > 1e-6f) ? m->width / m->height : 0.f;
+  m->min_side = top;
+  if (bottom < m->min_side) m->min_side = bottom;
+  if (left < m->min_side) m->min_side = left;
+  if (right < m->min_side) m->min_side = right;
   const float hmax = m->hl > m->hr ? m->hl : m->hr;
   const float havg = 0.5f * (m->hl + m->hr);
   m->len_diff = (hmax > 1e-6f) ? std::fabs(m->hl - m->hr) / hmax : 1.f;
@@ -123,7 +155,9 @@ inline bool armor_quad_metrics(const float* p, ArmorQuadMetrics* m) {
   const int s3 = c3 > 0 ? 1 : (c3 < 0 ? -1 : 0);
   m->convex = (s0 != 0 && s0 == s1 && s1 == s2 && s2 == s3);
 
-  m->area = 0.5f * std::fabs(cross2(x1 - x0, y1 - y0, x3 - x0, y3 - y0));
+  // 四边形面积：按对角线 p0-p2 拆成两个三角形（凸四边形时就是真实面积）
+  m->area = 0.5f * std::fabs(cross2(x1 - x0, y1 - y0, x2 - x0, y2 - y0) +
+                             cross2(x2 - x0, y2 - y0, x3 - x0, y3 - y0));
   return true;
 }
 
@@ -223,6 +257,176 @@ inline bool armor_filter_pose(const ArmorPoseMetrics& pm, const ArmorFilterConfi
     return false;
   }
   if (pm.branch_ratio > cfg.branch_depth_ratio) {
+    if (why) *why = ArmorPoseReject::kBranch;
+    return false;
+  }
+  return true;
+}
+
+// ===========================================================================
+//  三目标误检过滤（armor / black_rect / dot_matrix）
+// ===========================================================================
+// 每个目标一条规则：长宽比范围、是否跑 armor 灯条特殊检查（等长/平行）及其容差、
+// 位姿限制（深度、正面朝向、重投影、IPPE 两支深度比）。
+struct TargetFilterRule {
+  float aspect_min = 0.05f;             // 宽/高 下限
+  float aspect_max = 12.0f;             // 宽/高 上限
+  // PnP 物点物理尺寸（毫米）。armor 用真实 132×54；black_rect/dot_matrix 各自独立，
+  // 按实际纸张/屏幕尺寸填（默认 A4 210×297、点阵屏 192×192 占位）。
+  float width_mm = 132.0f;
+  float height_mm = 54.0f;
+  bool allow_swap_wh = false;           // 横竖屏/横放纸张：按观测宽高比自动交换 PnP 宽高
+  bool strip_checks = false;            // true = 启用灯条特殊规则（仅 armor）
+  float strip_len_diff_tol = 0.40f;     // 两灯条长度差/较长者上限（armor 专用）
+  float strip_parallel_tol_deg = 30.0f; // 两灯条夹角上限，度（armor 专用）
+  float min_depth_m = 0.30f;
+  float max_depth_m = 12.0f;
+  bool require_front_facing = true;
+  float branch_depth_ratio = 3.0f;
+  float max_reproj_px = 8.0f;
+};
+
+// 默认值和 config/rm_config.yaml 的 target_filter 段保持一致
+struct TargetFilterConfig {
+  bool enabled = true;
+  float min_side_px = 4.0f;    // 四条边最短边下限（像素）
+  float min_area_px = 80.0f;   // 四边形面积下限（像素²）
+  float max_area_frac = 0.95f; // 四边形面积 / 整图面积 上限
+  TargetFilterRule armor;
+  TargetFilterRule black_rect;
+  TargetFilterRule dot_matrix;
+
+  TargetFilterConfig() {
+    armor.aspect_min = 0.05f;
+    armor.aspect_max = 12.0f;
+    armor.width_mm = 132.0f;
+    armor.height_mm = 54.0f;
+    armor.allow_swap_wh = false;
+    armor.strip_checks = true;
+    armor.strip_len_diff_tol = 0.40f;
+    armor.strip_parallel_tol_deg = 30.0f;
+    armor.require_front_facing = true;
+
+    black_rect.aspect_min = 0.167f;   // 约 1/6（对应 Python 快速精修 max/min side <= 6）
+    black_rect.aspect_max = 6.0f;
+    black_rect.width_mm = 210.0f;     // A4 竖向占位；横放时 allow_swap_wh 自动交换
+    black_rect.height_mm = 297.0f;
+    black_rect.allow_swap_wh = true;
+    black_rect.strip_checks = false;
+    black_rect.require_front_facing = false;   // 纸片不要求发光面朝向
+
+    dot_matrix.aspect_min = 0.222f;   // 约 1/4.5（对应 Python 面板精修 max/min side <= 4.5）
+    dot_matrix.aspect_max = 4.5f;
+    dot_matrix.width_mm = 192.0f;     // 常见点阵模块占位尺寸；按实际屏幕改
+    dot_matrix.height_mm = 192.0f;
+    dot_matrix.allow_swap_wh = true;
+    dot_matrix.strip_checks = false;
+    dot_matrix.require_front_facing = true;
+  }
+};
+
+inline bool is_valid_target_name(const std::string& target) {
+  return target == "armor" || target == "black_rect" || target == "dot_matrix";
+}
+
+// 未知目标回退到 armor 规则（Aimer::set_target 会先拒绝非法目标名）
+inline const TargetFilterRule& target_filter_rule_for(const TargetFilterConfig& cfg,
+                                                      const std::string& target) {
+  if (target == "black_rect") return cfg.black_rect;
+  if (target == "dot_matrix") return cfg.dot_matrix;
+  return cfg.armor;
+}
+
+enum class TargetQuadReject {
+  kOk = 0,
+  kNotConvex,
+  kEdgeTooShort,
+  kAreaTooSmall,
+  kAreaTooLarge,
+  kAspect,
+  kLenDiff,
+  kNotParallel,
+};
+
+inline const char* target_quad_reject_name(TargetQuadReject r) {
+  switch (r) {
+    case TargetQuadReject::kOk: return "ok";
+    case TargetQuadReject::kNotConvex: return "四点不构成凸四边形（角点顺序错或自交）";
+    case TargetQuadReject::kEdgeTooShort: return "四边形最短边太短（像素不足）";
+    case TargetQuadReject::kAreaTooSmall: return "四边形面积太小（像素²不足）";
+    case TargetQuadReject::kAreaTooLarge: return "四边形面积占整图比例过大";
+    case TargetQuadReject::kAspect: return "长宽比超出该目标允许范围";
+    case TargetQuadReject::kLenDiff: return "两条灯条长度差太多（armor 灯条规则）";
+    case TargetQuadReject::kNotParallel: return "两条灯条不平行（armor 灯条规则）";
+  }
+  return "未知";
+}
+
+// 检测级（PnP 之前）。返回 true = 通过。
+// image_area_px：整图面积（frame_width*frame_height）；<=0 表示尺寸未知，跳过 max_area_frac 检查。
+// metrics 可为 nullptr；metrics->aspect/width/height/area/min_side 每次都会填好，供日志使用。
+inline bool target_filter_quad(const float* p, const TargetFilterRule& rule,
+                               const TargetFilterConfig& cfg, ArmorQuadMetrics* metrics,
+                               TargetQuadReject* why, float image_area_px = 0.f) {
+  if (why) *why = TargetQuadReject::kOk;
+  ArmorQuadMetrics local;
+  ArmorQuadMetrics& m = metrics ? *metrics : local;
+  if (!p || !armor_quad_metrics(p, &m)) {
+    if (why) *why = TargetQuadReject::kNotConvex;
+    return false;
+  }
+  if (!cfg.enabled) return true;
+  if (!m.convex) {
+    if (why) *why = TargetQuadReject::kNotConvex;
+    return false;
+  }
+  if (m.min_side < cfg.min_side_px) {
+    if (why) *why = TargetQuadReject::kEdgeTooShort;
+    return false;
+  }
+  if (m.area < cfg.min_area_px) {
+    if (why) *why = TargetQuadReject::kAreaTooSmall;
+    return false;
+  }
+  if (image_area_px > 0.f && m.area > cfg.max_area_frac * image_area_px) {
+    if (why) *why = TargetQuadReject::kAreaTooLarge;
+    return false;
+  }
+  if (m.aspect < rule.aspect_min || m.aspect > rule.aspect_max) {
+    if (why) *why = TargetQuadReject::kAspect;
+    return false;
+  }
+  if (rule.strip_checks) {
+    if (m.len_diff > rule.strip_len_diff_tol) {
+      if (why) *why = TargetQuadReject::kLenDiff;
+      return false;
+    }
+    if (m.parallel_deg > rule.strip_parallel_tol_deg) {
+      if (why) *why = TargetQuadReject::kNotParallel;
+      return false;
+    }
+  }
+  return true;
+}
+
+// 位姿级（PnP 之后）。复用 ArmorPoseMetrics / ArmorPoseReject 的字段与理由文案。
+inline bool target_filter_pose(const ArmorPoseMetrics& pm, const TargetFilterRule& rule,
+                               const TargetFilterConfig& cfg, ArmorPoseReject* why) {
+  if (why) *why = ArmorPoseReject::kOk;
+  if (!cfg.enabled) return true;
+  if (pm.depth < rule.min_depth_m || pm.depth > rule.max_depth_m) {
+    if (why) *why = ArmorPoseReject::kDepth;
+    return false;
+  }
+  if (rule.require_front_facing && pm.face_dot <= 0.f) {
+    if (why) *why = ArmorPoseReject::kBackFacing;
+    return false;
+  }
+  if (pm.reproj_px > rule.max_reproj_px) {
+    if (why) *why = ArmorPoseReject::kReproj;
+    return false;
+  }
+  if (pm.branch_ratio > rule.branch_depth_ratio) {
     if (why) *why = ArmorPoseReject::kBranch;
     return false;
   }

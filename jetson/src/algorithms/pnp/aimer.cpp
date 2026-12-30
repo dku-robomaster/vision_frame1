@@ -56,22 +56,38 @@ AimerConfig load_aimer_config(const cfg::Config& c) {
   // 物点（armor 段）
   cfg.armor_half_w = c.get_double("armor.half_w", cfg.armor_half_w);
   cfg.armor_half_h = c.get_double("armor.half_h", cfg.armor_half_h);
-  // 尺寸过滤器（armor_filter 段）
-  cfg.filter.enabled = c.get_bool("armor_filter.enabled", cfg.filter.enabled);
-  cfg.filter.strip_len_diff_tol =
-      static_cast<float>(c.get_double("armor_filter.strip_len_diff_tol", cfg.filter.strip_len_diff_tol));
-  cfg.filter.strip_parallel_tol_deg =
-      static_cast<float>(c.get_double("armor_filter.strip_parallel_tol_deg", cfg.filter.strip_parallel_tol_deg));
-  cfg.filter.ratio_min = static_cast<float>(c.get_double("armor_filter.ratio_min", cfg.filter.ratio_min));
-  cfg.filter.ratio_max = static_cast<float>(c.get_double("armor_filter.ratio_max", cfg.filter.ratio_max));
-  cfg.filter.min_strip_px = static_cast<float>(c.get_double("armor_filter.min_strip_px", cfg.filter.min_strip_px));
-  cfg.filter.min_depth_m = static_cast<float>(c.get_double("armor_filter.min_depth_m", cfg.filter.min_depth_m));
-  cfg.filter.max_depth_m = static_cast<float>(c.get_double("armor_filter.max_depth_m", cfg.filter.max_depth_m));
-  cfg.filter.require_front_facing =
-      c.get_bool("armor_filter.require_front_facing", cfg.filter.require_front_facing);
-  cfg.filter.branch_depth_ratio =
-      static_cast<float>(c.get_double("armor_filter.branch_depth_ratio", cfg.filter.branch_depth_ratio));
-  cfg.filter.max_reproj_px = static_cast<float>(c.get_double("armor_filter.max_reproj_px", cfg.filter.max_reproj_px));
+  // 误检过滤（target_filter 段）：通用几何检查 + 三目标各自规则
+  TargetFilterConfig& tf = cfg.target_filter;
+  tf.enabled = c.get_bool("target_filter.enabled", tf.enabled);
+  tf.min_side_px = static_cast<float>(c.get_double("target_filter.min_side_px", tf.min_side_px));
+  tf.min_area_px = static_cast<float>(c.get_double("target_filter.min_area_px", tf.min_area_px));
+  tf.max_area_frac = static_cast<float>(c.get_double("target_filter.max_area_frac", tf.max_area_frac));
+  auto read_rule = [&](const char* name, TargetFilterRule* r, bool read_strip) {
+    const std::string p = std::string("target_filter.targets.") + name + ".";
+    r->aspect_min = static_cast<float>(c.get_double(p + "aspect_min", r->aspect_min));
+    r->aspect_max = static_cast<float>(c.get_double(p + "aspect_max", r->aspect_max));
+    r->width_mm = static_cast<float>(c.get_double(p + "width_mm", r->width_mm));
+    r->height_mm = static_cast<float>(c.get_double(p + "height_mm", r->height_mm));
+    r->allow_swap_wh = c.get_bool(p + "allow_swap_wh", r->allow_swap_wh);
+    if (read_strip) {
+      r->strip_len_diff_tol =
+          static_cast<float>(c.get_double(p + "strip_len_diff_tol", r->strip_len_diff_tol));
+      r->strip_parallel_tol_deg =
+          static_cast<float>(c.get_double(p + "strip_parallel_tol_deg", r->strip_parallel_tol_deg));
+    }
+    r->min_depth_m = static_cast<float>(c.get_double(p + "min_depth_m", r->min_depth_m));
+    r->max_depth_m = static_cast<float>(c.get_double(p + "max_depth_m", r->max_depth_m));
+    r->require_front_facing = c.get_bool(p + "require_front_facing", r->require_front_facing);
+    r->branch_depth_ratio =
+        static_cast<float>(c.get_double(p + "branch_depth_ratio", r->branch_depth_ratio));
+    r->max_reproj_px = static_cast<float>(c.get_double(p + "max_reproj_px", r->max_reproj_px));
+  };
+  tf.armor.strip_checks = true;       // 只有 armor 跑灯条等长/平行特殊规则
+  tf.black_rect.strip_checks = false;
+  tf.dot_matrix.strip_checks = false;
+  read_rule("armor", &tf.armor, true);
+  read_rule("black_rect", &tf.black_rect, false);
+  read_rule("dot_matrix", &tf.dot_matrix, false);
   // 选板（aimer 段）
   cfg.ours = parse_team_color(c.get_string("aimer.ours", "red"));
   cfg.switch_deg = static_cast<float>(c.get_double("aimer.switch_deg", cfg.switch_deg));
@@ -96,29 +112,50 @@ AimerConfig load_aimer_config(const cfg::Config& c) {
 }
 
 bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* out) {
-  const double w = cfg.armor_half_w, h = cfg.armor_half_h;
-
-  // ---- 尺寸过滤（PnP 之前）----
-  // 目标转起来以后误检的特征很稳定：两条灯条不等长、不平行、或者角点顺序错。
-  // 判据和容差见 armor_filter.hpp（容差从训练集标签实测，不是拍脑袋）。
+  // ---- 误检过滤（PnP 之前）：按当前检测目标选规则 ----
+  // 通用检查（凸性/最短边/面积/面积占比/长宽比）三目标都跑；灯条等长/平行只有 armor 跑。
+  // 长宽比 = (上下边均值)/(左右边均值)，定义和默认值见 armor_filter.hpp。
+  const TargetFilterRule& rule = target_filter_rule_for(cfg.target_filter, cfg.target);
+  const float image_area_px =
+      (cfg.frame_width > 0 && cfg.frame_height > 0)
+          ? static_cast<float>(static_cast<double>(cfg.frame_width) * cfg.frame_height)
+          : 0.f;
+  ArmorQuadMetrics qm;
   {
     float pts[8];
     for (int i = 0; i < 4; ++i) {
       pts[i * 2 + 0] = det.pts[i].x;
       pts[i * 2 + 1] = det.pts[i].y;
     }
-    ArmorQuadMetrics qm;
-    armor_quad_metrics(pts, &qm);
-    ArmorReject why = ArmorReject::kOk;
-    if (!armor_filter_quad(pts, cfg.filter, qm, &why)) {
+    TargetQuadReject why = TargetQuadReject::kOk;
+    if (!target_filter_quad(pts, rule, cfg.target_filter, &qm, &why, image_area_px)) {
       if (std::getenv("RM_AIMER_DEBUG")) {
         std::fprintf(stderr,
-                     "[dbg] 剔除 %s conf=%.3f：%s（ratio=%.2f ldiff=%.3f paral=%.1f°）\n",
+                     "[dbg] 剔除 target=%s %s conf=%.3f：%s（aspect=%.3f w=%.1fpx h=%.1fpx；"
+                     "规则 aspect∈[%.3f,%.3f] strip=%d lenDiffTol=%.2f paralTol=%.1f°；"
+                     "面积=%.0fpx² 最短边=%.1fpx 规则 minSide=%.1f minArea=%.0f maxAreaFrac=%.2f "
+                     "imageArea=%.0f）\n",
+                     cfg.target.c_str(),
                      kClassNames[det.class_id < 0 || det.class_id >= kNumClasses ? 0 : det.class_id],
-                     det.conf, armor_reject_name(why), qm.ratio, qm.len_diff,
-                     qm.parallel_deg);
+                     det.conf, target_quad_reject_name(why), qm.aspect, qm.width, qm.height,
+                     rule.aspect_min, rule.aspect_max, rule.strip_checks ? 1 : 0,
+                     rule.strip_len_diff_tol, rule.strip_parallel_tol_deg, qm.area, qm.min_side,
+                     cfg.target_filter.min_side_px, cfg.target_filter.min_area_px,
+                     cfg.target_filter.max_area_frac, image_area_px);
       }
       return false;
+    }
+  }
+
+  // PnP 物点：armor 沿用 armor.half_w/half_h；其它目标用各自 target_filter 里的物理宽高。
+  // 点阵屏/纸张有横竖方向，allow_swap_wh 时按观测到的投影宽高比自动交换 width/height。
+  double w = cfg.armor_half_w;
+  double h = cfg.armor_half_h;
+  if (cfg.target != "armor" && rule.width_mm > 0.0f && rule.height_mm > 0.0f) {
+    w = static_cast<double>(rule.width_mm) / 2000.0;
+    h = static_cast<double>(rule.height_mm) / 2000.0;
+    if (rule.allow_swap_wh && ((qm.aspect > 1.0f) != (w > h))) {
+      std::swap(w, h);
     }
   }
 
@@ -240,8 +277,8 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
   double dot = n.at<double>(0) * vx + n.at<double>(1) * vy + n.at<double>(2) * vz;
   dot = std::max(-1.0, std::min(1.0, dot));
 
-  // ---- 尺寸过滤（PnP 之后）----
-  // 正面朝向是硬约束：我们只看得见发光面，法线背对相机的那一解就是解错了。
+  // ---- 误检过滤（PnP 之后）：按当前目标规则检查深度/正面朝向/重投影/两支深度比 ----
+  // armor/dot_matrix 要求正面朝向相机（只看得见发光面）；black_rect 纸片不要求。
   {
     ArmorPoseMetrics pm;
     pm.depth = static_cast<float>(dist);
@@ -249,14 +286,18 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
     pm.reproj_px = static_cast<float>(std::sqrt(best_err / 4.0));
     pm.branch_ratio = static_cast<float>(branch_ratio);
     ArmorPoseReject why = ArmorPoseReject::kOk;
-    if (!armor_filter_pose(pm, cfg.filter, &why)) {
+    if (!target_filter_pose(pm, rule, cfg.target_filter, &why)) {
       if (std::getenv("RM_AIMER_DEBUG")) {
         std::fprintf(stderr,
-                     "[dbg] 剔除 %s conf=%.3f：%s（depth=%.2fm dot=%+.2f reproj=%.1fpx "
-                     "branch=%.1f）\n",
+                     "[dbg] 剔除 target=%s %s conf=%.3f：%s（depth=%.2fm dot=%+.2f "
+                     "reproj=%.1fpx branch=%.1f；规则 depth∈[%.2f,%.2f]m require_front=%d "
+                     "maxReproj=%.1fpx maxBranch=%.2f）\n",
+                     cfg.target.c_str(),
                      kClassNames[det.class_id < 0 || det.class_id >= kNumClasses ? 0 : det.class_id],
                      det.conf, armor_pose_reject_name(why), dist, dot, pm.reproj_px,
-                     pm.branch_ratio);
+                     pm.branch_ratio, rule.min_depth_m, rule.max_depth_m,
+                     rule.require_front_facing ? 1 : 0, rule.max_reproj_px,
+                     rule.branch_depth_ratio);
       }
       return false;
     }
@@ -298,6 +339,40 @@ void Aimer::set_ours(TeamColor c) {
   ekf_.reset();
   locked_class_ = -1;
   lost_ = 0;
+}
+
+void Aimer::set_target(const std::string& target) {
+  if (!is_valid_target_name(target)) {
+    std::fprintf(stderr,
+                 "[aimer] 非法检测目标 \"%s\"，忽略（有效值：armor / black_rect / dot_matrix），"
+                 "保持 %s\n",
+                 target.c_str(), cfg_.target.c_str());
+    return;
+  }
+  if (cfg_.target == target) return;
+  const std::string old = cfg_.target;
+  cfg_.target = target;
+  // 目标变了，旧锁定和 EKF 状态属于上一种目标的观测，不能继续外推或输出
+  ekf_.reset();
+  locked_class_ = -1;
+  lost_ = 0;
+  const TargetFilterRule& r = target_filter_rule_for(cfg_.target_filter, cfg_.target);
+  std::printf("[aimer] 检测目标 %s → %s：target_filter=%s aspect∈[%.3f, %.3f] "
+              "灯条规则=%s depth∈[%.2f, %.2f]m 正面朝向=%s\n",
+              old.c_str(), cfg_.target.c_str(),
+              cfg_.target_filter.enabled ? "开" : "关", r.aspect_min, r.aspect_max,
+              r.strip_checks ? "开" : "关", r.min_depth_m, r.max_depth_m,
+              r.require_front_facing ? "要求" : "不要求");
+}
+
+void Aimer::set_frame_size(int w, int h) {
+  if (w <= 0 || h <= 0) {
+    cfg_.frame_width = 0;
+    cfg_.frame_height = 0;
+    return;
+  }
+  cfg_.frame_width = w;
+  cfg_.frame_height = h;
 }
 
 bool Aimer::predict_armor_at(double t_ms, float out[3]) const {

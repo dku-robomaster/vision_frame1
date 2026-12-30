@@ -754,12 +754,25 @@ int CanTransport::write(const uint8_t* buf, size_t len) {
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         ::usleep(200);          // 发送队列满：最多等 50×200us = 10 ms
       } else {
-        std::fprintf(stderr, "[can] 发送失败：%s\n", n < 0 ? strerror(errno) : "short write");
+        // 没接 C 板时 SocketCAN 会持续返回 ENOBUFS/ENETDOWN；限频 2 s 一条，
+        // 避免每帧 6 个分片把 journal 刷屏（反馈/日志不阻塞控制循环）。
+        static auto last_log = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_log >= std::chrono::seconds(2)) {
+          last_log = now;
+          std::fprintf(stderr, "[can] 发送失败：%s（C 板未接入/总线无应答时属正常，限频打印）\n",
+                       n < 0 ? strerror(errno) : "short write");
+        }
         return -1;
       }
     }
     if (!sent) {
-      std::fprintf(stderr, "[can] 发送队列持续满，分片未发出\n");
+      static auto last_full_log = std::chrono::steady_clock::time_point{};
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_full_log >= std::chrono::seconds(2)) {
+        last_full_log = now;
+        std::fprintf(stderr, "[can] 发送队列持续满，分片未发出（限频打印）\n");
+      }
       return -1;
     }
   }

@@ -4,10 +4,14 @@
 // 每帧把「可见」的板（正对度 < 60°）投影成 4 个角点，合成 Detection，
 // 然后走完整的 Aimer::step —— 也就是 **PnP + EKF + 选板 + 切换**全链路。
 //
-// 判据：
-//   ① 切板间隔应 ≈ 90°/ω = 0.75 s（30 Hz 下约 22 帧），误差 < 25%
-//   ② 锁定后的多数帧里，锁的确实是**最正对**的那块（≥ 90%）
-//   ③ 全程不允许「来回抖」（连续两帧内来回切）
+// 当前 Aimer 策略（多目标 PnP 后选离相机最近的一块，无正对度滞回）下的判据：
+//   ① 观测帧里锁定的必须是几何距离最近的可见板（≥ 95%）
+//   ② 可见检测必须全部通过 target_filter（armor 规则）并 PnP 成功（观测数一致，无漏检）
+//   ③ 全程不允许「来回抖」（相邻换板间隔过短）
+//   ④ 观测帧里锁定板的平均正对度 < 45°、最差 < 70°（仅真实观测帧，外推帧不计）
+// 注：旧版“按正对度选板 + 滞回”的 45° 切板节拍已不适用。横向速度取 0.15 m/s，
+// 让 150 步全程留在畸变多项式稳定的视场范围内（旧 0.8 m/s 在 5 s 后把投影点送到
+// x/z≈2.7，广角畸变把像素坐标放大到 10^6 量级，属于测试场景失真）。
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,7 +43,7 @@ int main(int argc, char** argv) {
   const float dt = 1.f / 30.f;
   const float r = 0.15f;
   const float omega = 120.f * kDeg;          // rad/s
-  const float vx = 0.8f, vz = -0.3f;
+  const float vx = 0.15f, vz = -0.3f;
 
   rm::AimerConfig cfg;
   cfg.pred.plate_radius = r;
@@ -56,10 +60,11 @@ int main(int argc, char** argv) {
   float phi0 = 0.2f;
 
   std::srand(20261031);
-  std::vector<int> locked_hist;
   std::vector<int> switch_at;
   int last_locked = -1;
-  int chosen_min_face = 0, chosen_total = 0;
+  int obs_frames = 0, hold_frames = 0;
+  int near_hit = 0, near_total = 0;
+  int visible_total = 0, obs_mismatch = 0;
   double sum_face = 0.0;
   float max_face = 0.f;
   int face_n = 0;
@@ -70,8 +75,8 @@ int main(int argc, char** argv) {
 
     // ---- 造观测：只给「正对度 < 60°」的板（真实检测器也只看得见这几块）----
     std::vector<rm::Detection> dets;
-    float min_face = 1e9f;
-    int min_face_cls = -1;
+    float nearest_dist = 1e9f;   // 最近目标真值：板心到相机中心的欧氏距离（与 PnP ||tvec|| 同义）
+    int nearest_cls = -1;
     for (int b = 0; b < 4; ++b) {
       const float phi = phi_base + b * (kPi / 2.f);
       cv::Mat R, t;
@@ -83,7 +88,9 @@ int main(int argc, char** argv) {
                            nrm.at<double>(1) * t.at<double>(1) +
                            nrm.at<double>(2) * t.at<double>(2)) / len;
       const double face = std::acos(std::max(-1.0, std::min(1.0, std::fabs(dot))));
-      if (face < 60.0 * kDeg) {
+      // 只生成正面朝向相机（dot > 0）的板：target_filter 的 armor 规则要求正面朝向，
+      // 真实 detector 也只看得见发光面；背面投影不喂给 Aimer，避免把正常过滤当误杀。
+      if (dot > 0.0 && face < 60.0 * kDeg) {
         std::vector<cv::Point2d> proj;
         cv::projectPoints(obj_pts, R, t, K, D, proj);
         rm::Detection d;
@@ -94,9 +101,11 @@ int main(int argc, char** argv) {
         d.class_id = b;             // B1..B4
         d.conf = 0.9f;
         dets.push_back(d);
-        if (face < min_face) { min_face = static_cast<float>(face); min_face_cls = b; }
+        const float dist = static_cast<float>(cv::norm(t));
+        if (dist < nearest_dist) { nearest_dist = dist; nearest_cls = b; }
       }
     }
+    const int n_dets = static_cast<int>(dets.size());
 
     // ---- 诊断：PnP 恢复出的方位角 vs 真值（只打前 12 帧）----
     if (k < 12) {
@@ -113,40 +122,53 @@ int main(int argc, char** argv) {
       }
     }
 
+    // 和主循环一致：每帧传当前帧尺寸（target_filter.max_area_frac 用）
+    aimer.set_frame_size(1440, 1080);
     auto dec = aimer.step(dets, ts);
-    // 锁定的板此刻的真实正对度（从几何直接算，不经过 PnP）
-    float locked_face = -1.f;
-    {
+    if (dec.valid && dec.hold_frames == 0) {
+      ++obs_frames;
+      visible_total += n_dets;
+      if (dec.n_obs != n_dets) ++obs_mismatch;   // 过滤误杀或 PnP 失败都会让观测数变少
+      // 锁定的板此刻的真实正对度和几何距离（从几何直接算，不经过 PnP）
+      float locked_face = -1.f;
+      float locked_dist = -1.f;
       for (int b = 0; b < 4; ++b) {
         if (b != dec.class_id) continue;
         const float phi = phi_base + b * (kPi / 2.f);
         cv::Mat R, t;
         plate_pose(p, phi, r, &R, &t);
         const double len = cv::norm(t);
+        locked_dist = static_cast<float>(len);
         cv::Mat nrm = R * (cv::Mat_<double>(3, 1) << 0.0, 0.0, 1.0);
         const double dot = -(nrm.at<double>(0) * t.at<double>(0) +
                              nrm.at<double>(1) * t.at<double>(1) +
                              nrm.at<double>(2) * t.at<double>(2)) / len;
         locked_face = static_cast<float>(std::acos(std::max(-1.0, std::min(1.0, std::fabs(dot))))) / kDeg;
       }
-    }
-    if (dec.valid && locked_face >= 0) { sum_face += locked_face; if (locked_face > max_face) max_face = locked_face; ++face_n; }
-    if (dec.valid) {
-      locked_hist.push_back(dec.class_id);
+      if (locked_face >= 0) {
+        sum_face += locked_face;
+        if (locked_face > max_face) max_face = locked_face;
+        ++face_n;
+      }
+      // 选择正确性：锁定的板应是本帧可见检测里几何距离最近的一块（容差 1 cm）
+      const bool near_ok = nearest_cls >= 0 && locked_dist > 0.f &&
+                           (dec.class_id == nearest_cls ||
+                            std::fabs(locked_dist - nearest_dist) < 0.01f);
+      if (nearest_cls >= 0) {
+        ++near_total;
+        if (near_ok) ++near_hit;
+      }
       if (dec.class_id != last_locked) {
         switch_at.push_back(k);
         last_locked = dec.class_id;
       }
-      if (min_face_cls >= 0) {
-        ++chosen_total;
-        if (dec.class_id == min_face_cls) ++chosen_min_face;
-      }
       if (k % 15 == 0) {
-        std::printf("  帧%3d  锁定 %-3s  正对%s  转速 %+6.1f°/s  观测数 %d\n",
-                    k, dec.name,
-                    (min_face_cls == dec.class_id ? "✓" : " "),
-                    dec.omega_deg, dec.n_obs);
+        std::printf("  帧%3d  锁定 %-3s  最近%s  正对 %5.1f°  转速 %+6.1f°/s  观测数 %d/%d\n",
+                    k, dec.name, (near_ok ? "✓" : " "), locked_face, dec.omega_deg,
+                    dec.n_obs, n_dets);
       }
+    } else if (dec.valid) {
+      ++hold_frames;
     }
 
     p[0] += vx * dt;
@@ -154,39 +176,34 @@ int main(int argc, char** argv) {
   }
 
   // ---- 统计 ----
-  std::printf("\n===== 切板统计 =====\n");
-  std::printf("  有效帧 %zu，切板 %zu 次\n", locked_hist.size(), switch_at.size());
-  double sum_interval = 0;
-  int n_interval = 0;
-  for (size_t i = 1; i < switch_at.size(); ++i) {
-    const double gap = (switch_at[i] - switch_at[i - 1]) * dt;
-    sum_interval += gap;
-    ++n_interval;
-    std::printf("    第 %zu 次切板在帧 %d（距上次 %.2f s）\n", i, switch_at[i], gap);
-  }
-  // ★ 4 块板 90° 间隔：最正对的那块每转 **45°** 就换一次（相邻两块各差 90°，
-  //   中分线在 45°），不是 90°。加上 15° 迟滞会略晚一点，所以容差放宽。
+  std::printf("\n===== 选板统计 =====\n");
+  std::printf("  观测帧 %d，外推帧 %d，切板/锁定 %zu 次\n", obs_frames, hold_frames, switch_at.size());
+  for (size_t i = 0; i < switch_at.size(); ++i)
+    std::printf("    第 %zu 次切板/锁定在帧 %d\n", i + 1, switch_at[i]);
+  // 当前策略：全部敌方检测做 PnP 后选离相机最近的一块（不看正对度、无滞回）。
+  // 旧版“按正对度选板 + 滞回”的 45° 切板节拍判据已不适用；这里改为核对
+  // 每帧锁定 == 几何最近板、可见检测全部过过滤并 PnP、以及不来回抖。
   const double expect = (kPi / 4.f) / omega;
-  const double avg = n_interval > 0 ? sum_interval / n_interval : 0;
-  const double err = expect > 0 ? std::fabs(avg - expect) / expect * 100.0 : 100.0;
-
-  // 来回抖：相邻切板间隔过短算抖动
+  // 来回抖：相邻换板间隔过短（< 理论 45°/ω 的 30%）算抖动
   int jitter = 0;
   for (size_t i = 1; i < switch_at.size(); ++i)
     if ((switch_at[i] - switch_at[i - 1]) * dt < expect * 0.3) ++jitter;
 
-  const double hit_rate = chosen_total > 0 ? 100.0 * chosen_min_face / chosen_total : 0.0;
-  std::printf("  平均切板间隔 %.2f s（理论 %.2f s，误差 %.1f%%，判据 <50%%）%s\n",
-              avg, expect, err, err < 50 ? " ✓" : " ✗");
+  const double near_rate = near_total > 0 ? 100.0 * near_hit / near_total : 0.0;
   const double mean_face = face_n > 0 ? sum_face / face_n : 999.0;
-  std::printf("  最正对命中率 %.1f%%（仅参考，迟滞会故意压着不换）\n", hit_rate);
+  std::printf("  最近目标命中率 %.1f%%（%d/%d，判据 ≥95%%）%s\n",
+              near_rate, near_hit, near_total, near_rate >= 95.0 ? " ✓" : " ✗");
+  std::printf("  可见检测进入观测 %d 个，观测数不一致 %d 帧（判据 0）%s\n",
+              visible_total, obs_mismatch, obs_mismatch == 0 ? " ✓" : " ✗");
   std::printf("  锁定板的平均正对度 %.1f°（判据 <45°）%s\n",
               mean_face, mean_face < 45 ? " ✓" : " ✗");
   std::printf("  锁定板的最差正对度 %.1f°（判据 <70°）%s\n",
               max_face, max_face < 70 ? " ✓" : " ✗");
   std::printf("  抖动次数 %d（判据 0）%s\n", jitter, jitter == 0 ? " ✓" : " ✗");
 
-  const bool pass = jitter == 0 && mean_face < 45.0 && max_face < 70.f && switch_at.size() >= 3;
+  const bool pass = obs_frames >= steps - 2 && hold_frames == 0 && obs_mismatch == 0 &&
+                    near_rate >= 95.0 && jitter == 0 && mean_face < 45.0 &&
+                    max_face < 70.f && switch_at.size() >= 3;
   std::printf("\n  → %s\n", pass ? "通过" : "不通过");
   return pass ? 0 : 1;
 }

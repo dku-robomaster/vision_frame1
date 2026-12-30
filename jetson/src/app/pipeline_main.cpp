@@ -393,6 +393,9 @@ int main(int argc, char** argv) {
               our_color_forced ? "--our-color 固定，忽略电控 self_color"
                                : "初值来自配置，运行时跟随电控 self_color");
   rm::Aimer aimer(acfg);
+  // 误检过滤规则跟着当前检测目标走（armor/black_rect/dot_matrix）；Aimer 默认 target=armor
+  // 只是给旧单测用的默认值，主循环必须与已校验过的 effective_target 对齐。
+  aimer.set_target(effective_target);
 
   // P6：弹道与枪口外参
   rm::AngleSolver solver;
@@ -920,6 +923,8 @@ int main(int argc, char** argv) {
       const rm::TeamColor cur_ours =
           static_cast<rm::TeamColor>(g_our_color.load());
       aimer.set_ours(cur_ours);
+      // 当前输入帧尺寸（整图面积用于 target_filter.max_area_frac；离线图/视频分辨率可能不是 1440×1080）
+      aimer.set_frame_size(dm.img.cols, dm.img.rows);
       // 弹速：用 C 板转发的裁判系统 0x0207 初速度；没有有效值（裁判系统离线/还没收到）
       // 就回到配置里的默认 22 m/s
       const float v0 = g_v0_override.load();

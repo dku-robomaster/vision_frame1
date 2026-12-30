@@ -1,7 +1,8 @@
 // aimer.hpp —— P5：PnP + 最近目标选择（"打哪块板"）
 //
 // 分工：
-//   solve_armor_pnp   4 个灯条角点 → 相机系位姿（OpenCV solvePnP，IPPE 优先）
+//   solve_armor_pnp   4 个角点 → 误检过滤（按当前目标的 target_filter 规则）→
+//                     相机系位姿（OpenCV solvePnP，IPPE 优先，物点仍用 armor.half_w/half_h）
 //   Aimer::step       敌方检测全部 PnP → 选离相机最近的一块 → EKF → 输出 TargetDecision
 //
 // 选板规则（多目标）：
@@ -28,10 +29,19 @@ struct AimerConfig {
   // 相机内参（与 pc\camera\camera-param.yml 保持一致）
   double fx = 2518.2860, fy = 2333.8585, cx = 429.7546, cy = 831.3437;
   double k1 = 0.11806, k2 = -0.54834, p1 = 0.05290, p2 = -0.05489, k3 = 1.23564;
-  // 物点（米）：132 × 54 mm 灯条矩形
+  // 物点（米）：132 × 54 mm 灯条矩形。三个检测目标（armor/black_rect/dot_matrix）
+  // 的 PnP 物点目前都用这一组占位尺寸；非 armor 目标的实际物理尺寸未标定，
+  // 解出的绝对距离只作功能/方向验证用。
   double armor_half_w = 0.066, armor_half_h = 0.027;
-  // 按真实装甲尺寸筛误检（容差来自训练集实测，见 armor_filter.hpp）
-  ArmorFilterConfig filter;
+  // 三目标独立误检过滤（通用几何检查 + 每目标长宽比/位姿/armor 灯条规则，见 armor_filter.hpp）
+  TargetFilterConfig target_filter;
+  // 当前检测目标（armor / black_rect / dot_matrix）；pipeline 启动时用 set_target 设置。
+  // 默认 armor，保持旧测试（selector_test）语义。
+  std::string target = "armor";
+  // 当前输入帧尺寸（像素）；pipeline 每帧用 set_frame_size 更新，用于 max_area_frac。
+  // 任一 <= 0 时跳过面积占比检查。
+  int frame_width = 0;
+  int frame_height = 0;
   // 我方阵营（set_ours 可在运行期按电控回传更新）
   TeamColor ours = TeamColor::kRed;
   // 旧版选板滞回参数：选择已改为按 PnP 距离取最近，保留字段仅兼容现有配置与调用方
@@ -45,8 +55,8 @@ struct AimerConfig {
 };
 
 // 从统一配置文件（rm_config.yaml）读参数。
-// 内参在 intrinsics 段、物点在 armor 段、aimer 段（外推帧数等；旧选板阈值仍读取兼容）、
-// EKF 噪声在 ekf 段。
+// 内参在 intrinsics 段、物点在 armor 段、过滤规则在 target_filter 段、
+// aimer 段（外推帧数等；旧选板阈值仍读取兼容）、EKF 噪声在 ekf 段。
 AimerConfig load_aimer_config(const cfg::Config& c);
 
 // 一次带类别的观测
@@ -60,7 +70,8 @@ struct MeasArmor {
   bool hit = false;      // 被击打变灰（当前检测器未提供，留接口）
 };
 
-// 灯条四角 → 位姿。成功返回 true，观测填进 out
+// 四角 → 误检过滤（按 cfg.target 选择规则、PnP 前过滤四边/长宽比等、PnP 后过滤位姿）
+// → 位姿。成功返回 true，观测填进 out。
 bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* out);
 
 struct TargetDecision {
@@ -83,6 +94,12 @@ class Aimer {
   // 运行期更新我方阵营（每帧可由上层调用）；阵营确实变化时清空锁定与 EKF，
   // 避免把已变成我方的旧目标继续外推或输出。
   void set_ours(TeamColor c);
+  // 设置当前检测目标（armor / black_rect / dot_matrix）；按目标选用 target_filter 规则。
+  // 合法值且发生变化时清空 EKF/锁定；非法值打印错误并忽略。pipeline 在启动时调用一次。
+  void set_target(const std::string& target);
+  // 设置当前输入帧尺寸（整图面积用于 max_area_frac）；只在 predict 线程调用。
+  void set_frame_size(int w, int h);
+  const std::string& target() const { return cfg_.target; }
   const SpinningTargetEkf& ekf() const { return ekf_; }
   // 把当前锁定板外推到 t_ms 毫秒后的相机系位置（P6 延迟补偿用）
   bool predict_armor_at(double t_ms, float out[3]) const;

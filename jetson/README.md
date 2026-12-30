@@ -78,6 +78,8 @@ sudo ip link set can0 up type can bitrate 1000000
 - `thresholds.<target>`：各目标阈值（armor 0.085 / black_rect 0.080 / dot_matrix 0.045）
 - `prompts.<target>`：各目标提示词列表，顺序与 `models/owl_text_<target>.bin/.json` 行对应
 
+误检过滤在 `target_filter` 段：`min_side_px` / `min_area_px` / `max_area_frac` 是三个目标通用检查；`targets.<target>` 下每个目标各自配置 `aspect_min` / `aspect_max`、位姿门限，以及 PnP 物点 `width_mm` / `height_mm`（armor 132×54，black_rect 默认 A4 210×297，dot_matrix 默认 192×192，点阵屏实际尺寸量好后改成实测值；`allow_swap_wh: true` 自动识别纸张/屏幕横竖方向）。`armor` 额外保留灯条等长/平行检查，另外两个目标不走灯条规则。
+
 改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json。查看当前配置：
 
 ```bash
@@ -103,3 +105,21 @@ sudo ip link set can0 up type can bitrate 1000000
 ```
 
 更详细的模块说明和排错见 `docs/08-Jetson框架说明.md`、`docs/08-Jetson踩坑与排错.md`；提示词工具见 `tools/README.md`。PC 的 `jetson\` 是主副本，板子 `~/rm_vision/jetson` 是上传副本，改完上传/编译。
+
+## 6. 免密登录与上电自启动
+
+Jetson 已配置：`robomaster` 账户无密码（SSH 本机公钥/空密码、GDM 桌面自动登录），`sudo` 免密。
+
+已安装并启用 systemd 服务 `rm-vision.service`：每次上电自动拉起 `can0` 并运行
+`rm_pipeline --camera --mode test --target dot_matrix --seconds 0`。
+
+```bash
+ssh robomaster@<Jetson IP>              # 无需密码
+sudo systemctl status rm-vision         # 查看运行状态
+journalctl -u rm-vision -f              # 看实时日志
+sudo systemctl stop rm-vision           # 手动调程序前先停掉服务（否则相机被占用）
+./run_camera.sh ./build/rm_pipeline --camera --seconds 0   # 手动运行完再启回服务
+sudo systemctl start rm-vision
+```
+
+改完代码/配置后要重新编译并 `sudo systemctl restart rm-vision` 才会生效。
