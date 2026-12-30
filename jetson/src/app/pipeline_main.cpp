@@ -16,6 +16,12 @@
 //   ./rm_pipeline --camera --seconds 5
 //   ./rm_pipeline --camera --seconds 10 --display --our-color red
 //   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 3 --mode bench
+//   ./rm_pipeline --source ~/owlvit/ref_dot_matrix.jpg --seconds 1 --mode test --target dot_matrix
+//   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 1 --mode bench --target armor
+//   ./rm_pipeline --camera --seconds 0            # 一直运行，Ctrl+C 退出
+//   默认（YAML）：runtime.mode=test + model.prompt_mode=dot_matrix（点阵屏）；
+//   --target armor|black_rect|dot_matrix 临时切换检测目标，--prompt-index N 临时覆盖提示词索引；
+//   black_rect（复写纸）只允许 --mode test，其他模式启动前报错并非零退出。
 //
 // 运行期阵营与配置：
 //   电控 ec_to_vision.self_color（0=红 1=蓝）由 io 线程写入原子变量 g_our_color；
@@ -26,6 +32,7 @@
 #include <opencv2/opencv.hpp>
 
 #include <atomic>
+#include <csignal>
 #include <cmath>
 
 #include <atomic>
@@ -65,6 +72,8 @@ double now_ms() {
 }
 
 std::atomic<bool> g_running{true};
+// Ctrl+C / SIGTERM：置 g_running=false，让各线程正常收尾（seconds<=0 常驻模式用）
+void handle_stop_signal(int) { g_running.store(false); }
 // 裁判系统弹速（由 C 板转发；0 = 没有有效值，用配置里的默认 22 m/s）
 std::atomic<float> g_v0_override{0.0f};
 std::atomic<int> g_ec_mode{2};       // C 板回传的档位（0=OFF 1=ASSIST 2=AUTO）；默认 2，没收到 C 板帧时保持原自瞄行为
@@ -136,6 +145,8 @@ int main(int argc, char** argv) {
   std::string config_path = "config/rm_config.yaml";   // 参数总源
   std::string protocol_path = "config/protocol.yaml";   // 帧格式定义
   std::string mode_override;  // 运行模式：test / stream / competition / bench（空 = 用配置里的）
+  std::string target_override;  // 检测目标：armor / black_rect / dot_matrix（空 = 用环境变量或配置里的）
+  int prompt_index = 0;         // --prompt-index N：覆盖 YAML model.prompt（未给 = 用配置）
   // 监看通道（transport.debug）的临时覆盖：PC 的 IP 会变，命令行给一次就行
   std::string dbg_host, dbg_port;
   bool use_camera = false;
@@ -148,6 +159,7 @@ int main(int argc, char** argv) {
   int save_every = 1;
   // 命令行给过的选项记下来：没给的用配置文件里的值（配置是总源，命令行只是临时覆盖）
   bool cli_engine = false, cli_seconds = false, cli_conf = false;
+  bool cli_target = false, cli_prompt_index = false;
   bool cli_display = false, cli_display_scale = false;
   bool cli_save_dir = false, cli_save_every = false;
 
@@ -163,6 +175,16 @@ int main(int argc, char** argv) {
     else if (a == "--config") config_path = next("--config");
     else if (a == "--protocol") protocol_path = next("--protocol");
     else if (a == "--mode") mode_override = next("--mode");
+    else if (a == "--target") { target_override = next("--target"); cli_target = true; }
+    else if (a == "--prompt-index") {
+      try {
+        prompt_index = std::stoi(next("--prompt-index"));
+      } catch (const std::exception&) {
+        std::cerr << "[error] --prompt-index 需要整数" << std::endl;
+        return 2;
+      }
+      cli_prompt_index = true;
+    }
     else if (a == "--pc-ip") dbg_host = next("--pc-ip");
     else if (a == "--pc-port") dbg_port = next("--pc-port");
     else if (a == "--seconds") { seconds = std::stod(next("--seconds")); cli_seconds = true; }
@@ -183,10 +205,15 @@ int main(int argc, char** argv) {
                  " [--display] [--our-color red|blue]"
                  " [--config config/rm_config.yaml] [--protocol config/protocol.yaml]"
                  " [--mode test|stream|competition|bench]"
+                 " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
                  " [--pc-ip <PC 的 IP>] [--pc-port 5600]"
+              << " [--seconds 0 表示一直运行到 Ctrl+C；>0 跑对应秒数]"
+              << "\n        默认：检测目标 dot_matrix + 运行模式 test；black_rect（复写纸）只允许 --mode test"
               << std::endl;
     return 2;
   }
+  std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGTERM, handle_stop_signal);
 
   // ---- 参数总源：所有模块都从这一个文件读 ----
   rm::cfg::Config rcfg;
@@ -221,6 +248,87 @@ int main(int argc, char** argv) {
     if (!cli_save_dir) save_dir = v_savedir;
     if (!cli_save_every) save_every = v_saveevery;
   }
+
+  // ---- 检测目标（--target > RM_OWL_TARGET > YAML model.prompt_mode）----
+  // 在打开相机 / 加载 engine / 打开数据链路之前完成全部校验，尤其是复写纸只允许 test 模式的规则。
+  // 这里把三个目标的提示词和阈值都读一遍，既做校验也保证启动诊断不把未选目标的键误报成冗余。
+  const std::string y_prompt_mode = rcfg.get_string("model.prompt_mode", "dot_matrix");
+  const int y_prompt_index = rcfg.get_int("model.prompt", 0);
+  const double y_thr_armor = rcfg.get_double("model.thresholds.armor", 0.085);
+  const double y_thr_black = rcfg.get_double("model.thresholds.black_rect", 0.080);
+  const double y_thr_dot = rcfg.get_double("model.thresholds.dot_matrix", 0.045);
+  const std::vector<std::string> y_prompts_armor = rcfg.get_strings("model.prompts.armor");
+  const std::vector<std::string> y_prompts_black = rcfg.get_strings("model.prompts.black_rect");
+  const std::vector<std::string> y_prompts_dot = rcfg.get_strings("model.prompts.dot_matrix");
+  auto is_valid_target = [](const std::string& t) {
+    return t == "armor" || t == "black_rect" || t == "dot_matrix";
+  };
+  const char* env_target = std::getenv("RM_OWL_TARGET");
+  const std::string effective_target =
+      cli_target ? target_override
+                 : ((env_target && *env_target) ? std::string(env_target) : y_prompt_mode);
+  if (!is_valid_target(effective_target)) {
+    std::cerr << "[error] 未知检测目标 target=" << effective_target
+              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
+    return 2;
+  }
+  const size_t group_size = effective_target == "armor"
+                                ? y_prompts_armor.size()
+                                : (effective_target == "black_rect" ? y_prompts_black.size()
+                                                                    : y_prompts_dot.size());
+  const double target_thr = effective_target == "armor"
+                                ? y_thr_armor
+                                : (effective_target == "black_rect" ? y_thr_black : y_thr_dot);
+  if (group_size == 0) {
+    std::cerr << "[error] model.prompts." << effective_target << " 为空或缺失：" << config_path
+              << std::endl;
+    return 2;
+  }
+  const char* env_prompt_idx = std::getenv("RM_OWL_PROMPT_INDEX");
+  int effective_prompt = y_prompt_index;
+  if (cli_prompt_index) {
+    effective_prompt = prompt_index;
+  } else if (env_prompt_idx && *env_prompt_idx) {
+    char* end = nullptr;
+    const long v = std::strtol(env_prompt_idx, &end, 10);
+    if (!end || *end != '\0' || v < -100000 || v > 100000) {
+      std::cerr << "[error] RM_OWL_PROMPT_INDEX=" << env_prompt_idx << " 非法（需要整数）"
+                << std::endl;
+      return 2;
+    }
+    effective_prompt = static_cast<int>(v);
+  }
+  if (effective_prompt < 0 || static_cast<size_t>(effective_prompt) >= group_size) {
+    std::cerr << "[error] 提示词索引 " << effective_prompt
+              << "（--prompt-index / model.prompt）越界：" << effective_target << " 组有效范围 0.."
+              << (group_size - 1) << "，共 " << group_size << " 条" << std::endl;
+    return 2;
+  }
+  if (!std::isfinite(target_thr) || target_thr <= 0.0 || target_thr >= 1.0) {
+    std::cerr << "[error] model.thresholds." << effective_target << "=" << target_thr
+              << " 非法（必须在 (0,1) 内）" << std::endl;
+    return 2;
+  }
+  // 规则：复写纸（black_rect）只允许 test 运行模式；其他模式禁止运行并立即报错退出。
+  if (effective_target == "black_rect" && rt.mode != rm::RunMode::kTest) {
+    std::cerr << "[error] 非法运行组合：检测目标 target=black_rect（复写纸）只允许 --mode test，"
+              << "当前 --mode " << rm::run_mode_name(rt.mode) << "（运行模式 "
+              << rm::run_mode_name(rt.mode)
+              << "）禁止检测复写纸；请改用 --mode test，或换成 --target armor / dot_matrix"
+              << std::endl;
+    return 2;
+  }
+  std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f  "
+              "实际阈值=max(%.3f, %.3f)=%.3f  运行模式=%s\n",
+              effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
+              target_thr, target_thr, conf,
+              std::max(target_thr, static_cast<double>(conf)),
+              rm::run_mode_name(rt.mode));
+  if (cli_target) setenv("RM_OWL_TARGET", effective_target.c_str(), 1);
+  if (cli_prompt_index) {
+    const std::string idx_s = std::to_string(effective_prompt);
+    setenv("RM_OWL_PROMPT_INDEX", idx_s.c_str(), 1);
+  }
   display = display && rt.display;
   // 比赛模式不落盘（SD 卡在赛场上写坏是常事）；其它模式按配置文件
   const bool do_save = rt.save_images && !save_dir.empty();
@@ -241,8 +349,8 @@ int main(int argc, char** argv) {
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
   // 检测器（OWL-ViT）也读统一配置：把当前 --config 路径经 RM_OWL_CONFIG 交给它，
-  // 保证给了自定义配置时 prompt_mode/prompts/prompt/prompt_threshold 也从同一份
-  // 参数总源里读，而不是退回默认的 config/rm_config.yaml。必须在 load() 之前设置。
+  // 保证给了自定义配置时 model.prompt_mode/prompts.<target>/prompt/thresholds.<target>
+  // 也从同一份参数总源里读，而不是退回默认的 config/rm_config.yaml。必须在 load() 之前设置。
   setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
   std::shared_ptr<rm::Detector> module = rm::make_default_detector();
   if (!module || !module->load(engine)) return 1;
@@ -1290,9 +1398,17 @@ int main(int argc, char** argv) {
     }
   });
 
-  std::printf("[pipeline] 跑 %.1f 秒...\n", seconds);
-  std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(seconds * 1000)));
-  g_running = false;
+  if (seconds > 0.0) {
+    std::printf("[pipeline] 跑 %.1f 秒...\n", seconds);
+    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(seconds * 1000)));
+    g_running = false;
+  } else {
+    // seconds <= 0：常驻运行，直到 Ctrl+C（SIGINT/SIGTERM）或其它线程把 g_running 置 false。
+    std::printf("[pipeline] 一直运行，Ctrl+C 退出...\n");
+    while (g_running.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
   th_sens.join();
   th_det.join();
   th_ovl.join();

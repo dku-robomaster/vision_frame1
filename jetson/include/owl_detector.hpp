@@ -1,20 +1,24 @@
-// owl_detector.hpp —— 主循环默认检测器：OWL-ViT TensorRT 提案 + OpenCV 装甲板精修 + 灯条颜色分类
+// owl_detector.hpp —— 主循环默认检测器：OWL-ViT TensorRT 提案 + OpenCV 三目标框内精修
 //
 // 流程：
 //   1) BGR 帧 letterbox 到 512×512（保持宽高比、RGB 归一化、0 填充）→ OWL encoder engine；
 //   2) 图像侧 256 个 proposal embedding 与缓存文本 embedding 做点积 + shift/scale → sigmoid；
 //      逐提示词阈值 + argmax → 反 letterbox 回原图 → 跨提示词 IoU 0.55 NMS，取前 4 个候选框；
-//   3) 每个候选框内精修装甲板（移植 owl/target_refiner.py 的 armor 路径：V/W 双通道竖直开运算、
-//      连通域 minAreaRect、灯条配对、数字亮度硬条件、可选亚像素）→ 灯条四角 TL→BL→BR→TR；
-//   4) 采样灯条内部彩度像素按 B-R 判蓝/红：蓝 → class_id 6（BS），红 → class_id 13（RS）。
+//   3) 每个候选框内按当前目标精修（移植 owl/target_refiner.py）：
+//        armor      — 灯条配对 + 灯条颜色分类：蓝 → 6（BS），红 → 13（RS），未知丢弃；
+//        dot_matrix — 彩色高饱和面板（_find_panel_scaled），不做颜色分类 → 6（BS）；
+//        black_rect — 暗矩形 Otsu 轮廓 + 对比度（_find_dark_scaled），不做颜色分类 → 6（BS）；
+//   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine score)。
 //
-// 只支持 armor 模式（下游 PnP 用 132×54mm、类别颜色决定敌我）；black_rect / dot_matrix 不进主循环。
-// 文本 embedding 与元数据默认放在 engine 同目录：owl_text_armor.json + owl_text_armor.bin。
-// 提示词与选择只在 load() 时从 rm_config.yaml 的 model.prompt_mode/prompts/prompt/prompt_threshold
-// 读取（YAML 路径可用 RM_OWL_CONFIG 覆盖，默认 config/rm_config.yaml，相对启动 cwd）；
-// 主循环只挂载 prompts[prompt] 一条，使用 bin 第 prompt 行 embedding。改 YAML 后需重启程序生效。
-// json 只提供 embed_file/embed_dim/md5/nms/面积/框数等参数，其 prompts 必须与 YAML 完全一致。
+// 检测目标 target ∈ {armor, black_rect, dot_matrix}：
+//   默认读 rm_config.yaml 的 model.prompt_mode，RM_OWL_TARGET（pipeline/rm_infer/test 的 --target）覆盖；
+//   提示词组取 model.prompts.<target>，阈值取 model.thresholds.<target>，索引取 model.prompt
+//   （RM_OWL_PROMPT_INDEX 覆盖）。只挂载所选组的一条提示词（Q=1），使用 bin 第 prompt 行 embedding。
+//   文本 embedding 与元数据按目标取 engine 同目录的 owl_text_<target>.json + .bin；
+//   json 提供 mode/embed_file/embed_dim/md5/nms/面积/框数等参数，其 mode 与 prompts 必须与所选目标/YAML 一致。
+// YAML 路径可用 RM_OWL_CONFIG 覆盖（默认 config/rm_config.yaml，相对启动 cwd）。改 YAML 后需重启程序生效，
 // 运行中不热加载 prompts/阈值（json/bin 变化也要重启后生效）。
+// 注意：black_rect（复写纸）只允许在 test 运行模式下启用——这条规则由 rm_pipeline 在打开相机/引擎前校验。
 #pragma once
 
 #include <memory>
@@ -54,12 +58,13 @@ class OwlDetector : public Detector {
   bool is_ready_async() const;
   std::vector<Detection> collect_async(DetectTiming* timing = nullptr);
 
+  // 名字沿用旧值，兼容既有脚本/日志匹配；实际目标见 prompt_mode()。
   const char* name() const override { return "owl_vit_opencv_armor"; }
 
   // 日志 / 测试用：实际加载的路径、YAML 选择与当前生效的单条提示词/阈值。
   // 只在 load() 时写入，运行中不变；getter 加锁返回拷贝。
   const std::string& config_path() const;
-  const std::string& prompt_mode() const;
+  const std::string& prompt_mode() const;   // 当前检测目标：armor / black_rect / dot_matrix
   int prompt_index() const;
   int prompt_count() const;
   float prompt_threshold() const;

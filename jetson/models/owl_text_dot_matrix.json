@@ -1,0 +1,31 @@
+{
+  "format": "rm_owl_text_embeds_v1",
+  "mode": "dot_matrix",
+  "model": "google/owlvit-base-patch32",
+  "prompts": [
+    "a glowing blue LED dot matrix display",
+    "a bright red LED dot matrix display",
+    "a bright glowing LED dot matrix display",
+    "a large LED dot matrix display"
+  ],
+  "thresholds": [
+    0.045,
+    0.045,
+    0.045,
+    0.045
+  ],
+  "embed_file": "owl_text_dot_matrix.bin",
+  "embed_dtype": "float32",
+  "embed_layout": "row-major [Q,512]",
+  "embed_dim": 512,
+  "num_prompts": 4,
+  "embed_md5": "350de54f6a865ec2e6d211f86b4faad2",
+  "nms_iou": 0.55,
+  "max_area_frac": 0.9,
+  "min_box_px": 16,
+  "max_props": 4,
+  "max_targets": 6,
+  "subpixel": false,
+  "source": "model.prompts in /home/robomaster/rm_vision/jetson/config/rm_config.yaml",
+  "created": "2026-12-30T10:32:04"
+}

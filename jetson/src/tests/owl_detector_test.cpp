@@ -3,12 +3,15 @@
 // 用法：
 //   ./rm_owl_detector_test --engine models/encoder_512_fp16.engine --image ~/owlvit/100.jpg
 //                          [--iters 30] [--conf 0.085] [--config config/rm_config.yaml]
+//                          [--target armor|black_rect|dot_matrix] [--prompt-index N]
 //                          [--subpixel] [--draw /tmp/owl_draw.jpg]
 //
 // 输出每条检测的 class_id / 名称 / conf / 四角点 / bbox，以及平均 pre/infer/post 耗时与 FPS。
 // 不带敌方颜色过滤，方便核对蓝/红两块板；下游 aimer 才会按 aimer.ours 过滤。
-// 提示词/模式/索引/prompt_threshold 来自 --config（默认 config/rm_config.yaml，也认 RM_OWL_CONFIG；
-// --config 会覆盖环境变量）。改 YAML 后重新运行本程序即可看到所选提示词的效果。
+// 检测目标/提示词/索引/阈值来自 --config（默认 config/rm_config.yaml，也认 RM_OWL_CONFIG；
+// --config 会覆盖环境变量）：--target 覆盖 model.prompt_mode，--prompt-index 覆盖 model.prompt；
+// 不传 --conf 时全局最低分下限取 YAML model.conf_thres（实际阈值 = max(thresholds[target], conf_thres)）。
+// 改 YAML 后重新运行本程序即可看到所选目标/提示词的效果。
 #include <opencv2/opencv.hpp>
 
 #include <chrono>
@@ -20,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "config.hpp"
 #include "detector.hpp"
 #include "owl_detector.hpp"
 #include "types.h"
@@ -37,8 +41,12 @@ int main(int argc, char** argv) {
   std::string draw_path;
   int iters = 30;
   float conf = 0.085f;
+  bool cli_conf = false;
   bool subpixel = false;
   std::string config_path;
+  std::string target_override;
+  int prompt_index = 0;
+  bool cli_prompt_index = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&](const char* what) -> std::string {
@@ -48,13 +56,25 @@ int main(int argc, char** argv) {
     if (a == "--engine") engine = next("--engine");
     else if (a == "--image") image_path = next("--image");
     else if (a == "--iters") iters = std::stoi(next("--iters"));
-    else if (a == "--conf") conf = std::stof(next("--conf"));
+    else if (a == "--conf") { conf = std::stof(next("--conf")); cli_conf = true; }
     else if (a == "--draw") draw_path = next("--draw");
     else if (a == "--config") config_path = next("--config");
+    else if (a == "--target") target_override = next("--target");
+    else if (a == "--prompt-index") {
+      try {
+        prompt_index = std::stoi(next("--prompt-index"));
+      } catch (const std::exception&) {
+        std::cerr << "[error] --prompt-index 需要整数" << std::endl;
+        return 2;
+      }
+      cli_prompt_index = true;
+    }
     else if (a == "--subpixel") subpixel = true;
     else if (a == "--help" || a == "-h") {
       std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
-                   " [--conf 0.085] [--config config/rm_config.yaml] [--subpixel] [--draw out.jpg]"
+                   " [--conf 0.085] [--config config/rm_config.yaml]"
+                   " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
+                   " [--subpixel] [--draw out.jpg]"
                 << std::endl;
       return 0;
     } else {
@@ -64,12 +84,36 @@ int main(int argc, char** argv) {
   }
   if (image_path.empty()) {
     std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
-                 " [--conf 0.085] [--config config/rm_config.yaml] [--subpixel] [--draw out.jpg]"
+                 " [--conf 0.085] [--config config/rm_config.yaml]"
+                 " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
+                 " [--subpixel] [--draw out.jpg]"
               << std::endl;
+    return 2;
+  }
+  if (!target_override.empty() && target_override != "armor" &&
+      target_override != "black_rect" && target_override != "dot_matrix") {
+    std::cerr << "[error] 未知检测目标 --target " << target_override
+              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
     return 2;
   }
   if (!config_path.empty()) setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
   if (subpixel) setenv("RM_OWL_SUBPIXEL", "1", 1);
+  if (!target_override.empty()) setenv("RM_OWL_TARGET", target_override.c_str(), 1);
+  if (cli_prompt_index) {
+    const std::string idx_s = std::to_string(prompt_index);
+    setenv("RM_OWL_PROMPT_INDEX", idx_s.c_str(), 1);
+  }
+  if (!cli_conf) {
+    // 全局最低分下限默认取 YAML model.conf_thres（0.04），让 thresholds[target] 生效；
+    // 显式 --conf 时作为额外的 hard floor（实际阈值 = max(thresholds[target], conf)）。
+    const char* env_cfg = std::getenv("RM_OWL_CONFIG");
+    const std::string cfg_path =
+        (env_cfg && *env_cfg) ? std::string(env_cfg) : std::string("config/rm_config.yaml");
+    rm::cfg::Config rcfg;
+    if (rcfg.load(cfg_path)) {
+      conf = static_cast<float>(rcfg.get_double("model.conf_thres", conf));
+    }
+  }
 
   cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
   if (img.empty()) {
@@ -90,9 +134,10 @@ int main(int argc, char** argv) {
   const auto* owl = dynamic_cast<const rm::OwlDetector*>(detector.get());
   if (owl) {
     const auto active = owl->prompts();
-    std::cout << "[test] config=" << owl->config_path() << " prompt_mode=" << owl->prompt_mode()
+    std::cout << "[test] config=" << owl->config_path() << " target=" << owl->prompt_mode()
+              << " prompt_mode=" << owl->prompt_mode()
               << " prompt_index=" << owl->prompt_index() << " prompt_total=" << owl->prompt_count()
-              << " prompt_threshold=" << owl->prompt_threshold() << " prompt=\""
+              << " prompt_threshold=" << owl->prompt_threshold() << " conf_floor=" << conf << " prompt=\""
               << (active.empty() ? "" : active[0]) << "\"" << std::endl;
     std::cout << "[test] text_meta=" << owl->text_meta_path() << " text_embed=" << owl->text_embed_path()
               << " active_prompts=" << active.size() << " thresholds=" << owl->thresholds().size() << std::endl;

@@ -16,7 +16,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### algorithms/ · 算法
 | 子目录 | 文件 | 干什么 |
 | --- | --- | --- |
-| `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：OWL-ViT TensorRT 提案 + OpenCV 装甲板灯条精修 + 颜色分类（BS/RS）；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
+| `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：OWL-ViT TensorRT 提案 + OpenCV 三目标框内精修（armor 灯条+颜色分类 BS/RS；dot_matrix 彩色面板；black_rect 暗矩形；后两者输出 BS）；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
 | `pnp/` | `aimer.cpp` | PnP 解算、装甲板选择、切板策略 |
 | `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
 | `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
@@ -62,7 +62,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | # | 线程 | 干什么 | 主要文件 |
 |---|---|---|---|
 | ① | `sensors` 采集 | 从相机 grab 一帧，clone 一份，发到总线 | `camera.cpp`、`mvs_camera.cpp` |
-| ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 逐提示词阈值/NMS + OpenCV 装甲板精修 + 灯条颜色分类），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
+| ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 阈值/NMS + 按当前目标的 OpenCV 框内精修；armor 做灯条颜色分类，dot_matrix/black_rect 输出 BS），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
 | ③ | `predict` 预测 | PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
 | ④ | `control` 控制 | MPC 把目标角变成平滑、限幅过的云台指令 | `mpc.cpp` |
 | ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示 + `will_hit`）发给 C 板；收 `ec_to_vision`（含 `gun_yaw/gun_pitch`、`cam_vx/vy/vz`） | `transport.cpp`、`messages.cpp` |
@@ -119,7 +119,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `mpc.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 / `will_hit` 判定 |
 | 传输层 | `transport.cpp` `messages.cpp` | 帧编解码、CRC16、重同步、CAN 7 字节分片/重组、通道（SocketCAN/串口/UDP/文件）、应用层消息 |
 | 采集层 | `camera.cpp` `mvs_camera.cpp` `file_camera.cpp` | `Camera` 抽象（open/grab/close）、海康 MVS、离线图片目录 |
-| 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、文本 embedding 相似度、proposal NMS、OpenCV 灯条精修与 B/R 颜色分类 |
+| 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、按目标文本 embedding 相似度、proposal NMS、OpenCV 三目标精修（armor 灯条+B/R 颜色分类；dot_matrix 彩色面板；black_rect 暗矩形） |
 | 基础层 | `config.cpp` `types.h` `pipeline_msgs.hpp` | YAML 子集解析器、共享数据结构、UMT 消息结构 |
 
 ### 3.1 三个数据流，互相独立
@@ -136,7 +136,9 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 
 检测线程只通过 `rm::Detector` 接口调用检测器，输出契约是 `rm::Detection`（`types.h`）：`pts[4]` 四个灯条角点（左上 → 左下 → 右下 → 右上，原图像素）、`class_id`（装甲板类别编号 0..13）、`conf`、`bbox`（调试/叠加用）。后面的 PnP/选板/EKF/弹道/MPC/传输/叠加只认 `Detection`，不依赖具体检测算法。
 
-当前默认检测器是 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，并从 `rm_config.yaml` 的 `model.prompt_mode / prompts / prompt / prompt_threshold` 读取提示词配置（`RM_OWL_CONFIG` 可覆盖 yaml 路径，默认 `config/rm_config.yaml`），只挂载 `prompts[prompt]` 这一条和 `owl_text_armor.bin` 对应行；改 prompt 索引或阈值后重启主循环生效，不再热加载。`owl_text_armor.json` 提供 embedding/NMS/面积等参数并校验 prompt 列表与 yaml 一致，改 prompt 文本后用 `tools/gen_owl_text_embed.py` 或 `./set_prompt.sh` 重新生成 bin/json。主循环只支持 `armor` 模式，输出 `class_id` 6=BS（蓝）/13=RS（红）。
+当前默认检测器是 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，支持三个检测目标 `armor`（装甲板）/ `black_rect`（复写纸）/ `dot_matrix`（点阵屏）。默认目标取 `rm_config.yaml` 的 `model.prompt_mode`（当前 `dot_matrix`，命令行 `--target armor|black_rect|dot_matrix` 或 `RM_OWL_TARGET` 可覆盖）；提示词组取 `model.prompts.<target>`，阈值取 `model.thresholds.<target>`（armor 0.085 / black_rect 0.080 / dot_matrix 0.045），索引取 `model.prompt`（`--prompt-index N` 或 `RM_OWL_PROMPT_INDEX` 可覆盖）；`RM_OWL_CONFIG` 可覆盖 yaml 路径（默认 `config/rm_config.yaml`）。只挂载所选目标的一条提示词（Q=1）和 `models/owl_text_<target>.bin` 对应行，实际阈值 = max(thresholds[target], model.conf_thres)，`conf_thres` 默认 0.04；改 prompt 索引或阈值后重启主循环生效，不再热加载。`owl_text_<target>.json` 提供 `mode/prompts/thresholds/embed_file/embed_dim/embed_md5/nms_iou/max_area_frac/min_box_px/max_props/max_targets/subpixel` 并校验 mode、prompt 列表与 yaml 对应组一致、行数/md5/阈值范围；改 prompt 文本后用 `tools/gen_owl_text_embed.py --target <target>` 或 `./set_prompt.sh --target <target>` 重新生成该目标 bin/json（armor 原文件 md5 保持 `393f97bc4eac9368abc13f165334fa35`）。
+
+精修与输出：`armor` 走既有灯条配对路径，并采样灯条内部彩度像素按 B−R 判蓝/红（蓝 `class_id` 6=BS，红 13=RS，未知丢弃）；`dot_matrix` 只走 `_find_panel_scaled` 彩色高饱和面板路径（V=max、S=C/V≥0.75、轮廓/凸包/4 点近似，score=0.55+0.25·sat_frac+0.10·fill）；`black_rect` 只走 `_find_dark_scaled` 暗矩形路径（Otsu 暗区、轮廓/凸包/4 点近似、面积/边长/截断检查、V 通道内外对比度≥12，score=0.55+0.20·min(1,contrast/40)）。`black_rect`/`dot_matrix` 不做颜色分类，统一输出 `class_id` 6=BS，四角 TL→BL→BR→TR、bbox=四角外接框、conf=clamp(refine score)；默认 `subpixel=false` 与 Python fast 档对齐，`RM_OWL_SUBPIXEL=1` 可选开亚像素。运行规则：默认 `runtime.mode: test` + `model.prompt_mode: dot_matrix`；`armor`/`dot_matrix` 允许所有运行模式；`black_rect`（复写纸）只允许 `--mode test`，`--mode stream|competition|bench` 在打开相机/引擎前报错并非零退出。
 
 ---
 
@@ -218,6 +220,8 @@ CRC16 是 CCITT-FALSE（poly 0x1021 / init 0xFFFF / 不反射 / xorout 0x0000）
 | `stream` | 按配置（**照发**） | **强制开** | **强制开** | **强制关** | **强制关** | 调枪、调弹道时**边打边看画面** |
 | `competition` | **开** | **强制关** | **强制关** | **强制关** | **强制关** | 比赛 |
 | `bench` | **关** | **强制关** | **强制关** | 按配置 | **强制关** | 标定、测帧率、验证相机 |
+
+运行模式与检测目标的组合规则：默认是 `runtime.mode: test` + `model.prompt_mode: dot_matrix`（点阵屏）；`armor`、`dot_matrix` 允许所有模式；`black_rect`（复写纸）只允许 `test`，`stream` / `competition` / `bench` 在 `rm_pipeline` 启动（打开相机/引擎）前就会打印包含当前 `--mode` 与 `black_rect` 的错误并以非零退出码结束。`rm_pipeline --seconds 0`（或负数）表示一直运行，直到 Ctrl+C（SIGINT/SIGTERM）或其它线程把 `g_running` 置 false；`--seconds > 0` 保持定时退出。
 ---
 
 ## 7. 怎么跑
@@ -287,7 +291,7 @@ cd ~/rm_vision/jetson
 
 ### 7.2a 主循环检测吞吐与发送频率（2026-12-30）
 
-默认 OWL 检测器在 `rm_pipeline` 里走双槽异步流水（`OwlDetector::submit_async/collect_async`）：GPU 推理当前帧时，CPU 预处理下一帧、后处理上一帧；单 worker 按提交顺序 FIFO 发布 `DetsMsg`，`seq/ts` 不乱序。延迟感知调度只在预计 GPU 完成前约 7.5 ms 才准备下一帧（`gpu_est_ms` 用上一帧 CUDA event 实测的 GPU 区间）；`frames` 队列容量为 1（相机 78.9 fps > 检测 ~68 fps，必然丢帧时只保留最新帧，排队少约一帧）。相机 1440×1080、固定曝光 2 ms / 增益 8 dB、`prompt: 0` / 0.085、512 letterbox、OpenCV 精修与颜色阈值全部不变，异步路径与同步 `detect()` 共用同一 `preprocess/postprocess`，三张回归图检测结果与基线一致。
+默认 OWL 检测器在 `rm_pipeline` 里走双槽异步流水（`OwlDetector::submit_async/collect_async`）：GPU 推理当前帧时，CPU 预处理下一帧、后处理上一帧；单 worker 按提交顺序 FIFO 发布 `DetsMsg`，`seq/ts` 不乱序。延迟感知调度只在预计 GPU 完成前约 7.5 ms 才准备下一帧（`gpu_est_ms` 用上一帧 CUDA event 实测的 GPU 区间）；`frames` 队列容量为 1（相机 78.9 fps > 检测 ~68 fps，必然丢帧时只保留最新帧，排队少约一帧）。相机 1440×1080、固定曝光 2 ms / 增益 8 dB、512 letterbox、OpenCV 精修与颜色阈值全部不变，异步路径与同步 `detect()` 共用同一 `preprocess/postprocess`，三张回归图检测结果与基线一致（上面 68 fps 是 armor `prompt: 0` / 阈值 0.085 的实测记录；当前默认已改为 `dot_matrix` 阈值 0.045，异步流水实现未变）。
 
 15 W 模式实测（`./run_camera.sh ./build/rm_pipeline --camera --mode bench --seconds 6`，两次）：sensors 78.9 fps，detection 67.9 fps，GPU 区间 p50 14.5 ms，预处理 p50 4.0 ms / 后处理 p50 0.76 ms；「取帧→检测完成」p50 29.3 ms / p95 34.9 ms（同二进制同步回退 + 容量 2 队列对照：39.8 / 46.6 ms，吞吐 48.8 fps）。`transport.ec.tx_hz: 75`（`Channel::should_send` 取整节拍 13 ms ≈ 76.9 Hz 上限）；file 后端（不碰 CAN）实测 vision_to_ec 实发 68.0 fps、间隔 p50 14.7 ms / p95 14.8 ms，assist_to_ec 实发 25 Hz、`assist_hz` 未动。CAN 1 Mbps 负载估计：vision_to_ec 42 B/帧 = 6 片 × 68 fps + assist_to_ec 61 B/帧 = 9 片 × 25 fps ≈ 634 片/s ≈ 7–8% 总线（含位填充上界）。真实 C 板与 CAN 物理总线未在环。
 
@@ -344,10 +348,12 @@ cd ~/rm_vision/jetson
 | `--config <文件>` | 参数总源（默认 `config/rm_config.yaml`） |
 | `--protocol <文件>` | 帧格式定义（默认 `config/protocol.yaml`） |
 | `--mode test\|stream\|competition\|bench` | 运行模式 |
+| `--target armor\|black_rect\|dot_matrix` | 检测目标（覆盖 yaml `model.prompt_mode`；默认 `dot_matrix`；`black_rect` 只允许 `--mode test`） |
+| `--prompt-index N` | 提示词索引（覆盖 yaml `model.prompt`，所选目标组内 0 起） |
 | `--pc-ip <IP>` / `--pc-port <端口>` | 监看通道的目标（PC 的地址）。给了它就等于这一轮开了监看，不用改配置 |
 | `--our-color red\|blue` | 我方阵营（覆盖配置） |
-| `--conf 0.25` | 置信度阈值 |
-| `--seconds 5` | 跑几秒 |
+| `--conf 0.085` | 置信度全局下限（覆盖 yaml `model.conf_thres`；实际阈值 = max(thresholds[target], conf)） |
+| `--seconds 5` | 跑几秒；`--seconds 0`（或负数）一直运行到 Ctrl+C |
 | `--display` / `--display-scale` | 开窗口 / 缩放 |
 | `--save-dir <目录>` / `--save-every N` | 存合成画面 |
 

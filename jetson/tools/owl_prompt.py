@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""改 rm_config.yaml 的 OWL armor 提示词/阈值，并重新生成 embedding（改完 yaml 需重启主循环生效）。
+"""改 rm_config.yaml 的 OWL 三目标提示词/阈值并重新生成对应 embedding（改完 yaml 需重启主循环生效）。
+
+三个检测目标（各自独立 prompts / thresholds / models/owl_text_<target>.{bin,json}）：
+  armor（装甲板） / black_rect（复写纸，仅 --mode test 允许） / dot_matrix（点阵屏）
 
 用法（在 Jetson 的 ~/rm_vision/jetson 下）：
-  python3 tools/owl_prompt.py "prompt 1" "prompt 2" ... [--threshold 0.085]
-  python3 tools/owl_prompt.py --prompt "p1" --prompt "p2" [--threshold 0.085]
-  python3 tools/owl_prompt.py --file prompts.txt [--threshold 0.085]   # 每行一条，# 注释
-  python3 tools/owl_prompt.py --select 1                              # 只改 yaml model.prompt，不重生成 bin
-  python3 tools/owl_prompt.py --threshold 0.09                        # 只改阈值/yaml+json thresholds，bin 不变
-  python3 tools/owl_prompt.py --show                                  # 看 yaml 选择 + bin/json md5 与一致性
-  python3 tools/owl_prompt.py --from-owl-targets                      # 旧流程：按 owl_targets.py 生成并写回 yaml
-  ./set_prompt.sh ...                                                 # 等价包装
+  python3 tools/owl_prompt.py --show                                   # 看当前 mode/prompt/文本 + 三目标 json/bin 一致性
+  python3 tools/owl_prompt.py --target armor --show                    # 额外显示指定目标的提示词组
+  python3 tools/owl_prompt.py --target armor "p1" "p2" [--threshold 0.085]
+  python3 tools/owl_prompt.py --target dot_matrix --prompt "p1" --prompt "p2"
+  python3 tools/owl_prompt.py --target black_rect --file prompts.txt [--threshold 0.080]
+  python3 tools/owl_prompt.py --target armor --select 1                # 改 model.prompt（当前目标索引），不重生成 bin
+  python3 tools/owl_prompt.py --target armor --threshold 0.09          # 只改 thresholds.armor + json thresholds，bin 不变
+  python3 tools/owl_prompt.py --from-owl-targets                       # 旧流程：按 owl_targets.py（默认 armor）生成并写回 yaml
+  ./set_prompt.sh ...                                                  # 等价包装
 
-入口是 config/rm_config.yaml 的 model.prompt_mode/prompts/prompt/prompt_threshold（--config 可指定别的路径）。
-改 prompts 文本或阈值会同步生成 models/owl_text_armor.{bin,json}（先原子替换 bin，再 json）并写回 YAML；
-只改 model.prompt 数字不重生成模型文件。检测器只在启动 load() 时读取 YAML 与模型文件，运行中不热加载，
-改完需重启 rm_pipeline / rm_infer（重新运行 rm_owl_detector_test 即可验证所选提示词）。
+--target 省略时写当前目标（model.prompt_mode）；--from-owl-targets 省略 --target 时按旧行为默认 armor。
+入口是 config/rm_config.yaml 的 model.prompt_mode / model.prompt / model.thresholds.<target> /
+model.prompts.<target>（--config 可指定别的路径）。改 prompts 或阈值会同步生成
+models/owl_text_<target>.{bin,json}（先原子替换 bin，再 json）并写回 YAML；只改 model.prompt 数字不重生成模型文件。
+检测器只在启动 load() 时读取 YAML 与模型文件，运行中不热加载，改完需重启 rm_pipeline / rm_infer
+（重新运行 rm_owl_detector_test --target <target> 即可验证所选提示词）。
 提示词每条含首尾特殊 token 不得超过 16（OWL-ViT 文本上下文 16 token）；阈值必须在 (0, 1) 之间。
 """
 import argparse
@@ -30,6 +36,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import gen_owl_text_embed as gen  # noqa: E402
+
+TARGETS = gen.TARGETS
 
 
 # --------------------------------------------------------------------- YAML 精确编辑（只动 model 段指定键）
@@ -47,8 +55,12 @@ def _comment_index(s):
     return -1
 
 
-def _line_nl(raw):
-    return raw[len(raw.rstrip("\r\n")):]
+def _indent_of(body):
+    return len(body) - len(body.lstrip(" "))
+
+
+def _is_noise(body):
+    return (not body.strip()) or body.lstrip().startswith("#")
 
 
 def _find_model_bounds(lines):
@@ -63,7 +75,7 @@ def _find_model_bounds(lines):
     end = len(lines)
     for j in range(model_idx + 1, len(lines)):
         body = lines[j].rstrip("\r\n")
-        if not body.strip() or body.lstrip().startswith("#"):
+        if _is_noise(body):
             continue
         if not body[0].isspace():
             end = j
@@ -75,7 +87,7 @@ def _find_key_line(lines, start, end, key):
     pat = re.compile(r"^([ ]+)" + re.escape(key) + r"\s*:")
     for i in range(start + 1, end):
         body = lines[i].rstrip("\r\n")
-        if not body.strip() or body.lstrip().startswith("#"):
+        if _is_noise(body):
             continue
         m = pat.match(body)
         if m:
@@ -83,14 +95,24 @@ def _find_key_line(lines, start, end, key):
     return None, None
 
 
-def _set_scalar_in_model(lines, key, value_str):
-    model_idx, end = _find_model_bounds(lines)
-    idx, _indent = _find_key_line(lines, model_idx, end, key)
-    if idx is None:
-        nl = "\r\n" if "\r\n" in lines[model_idx] else "\n"
-        lines.insert(model_idx + 1, "  %s: %s%s" % (key, value_str, nl))
-        return
-    raw = lines[idx]
+def _find_child_key_line(lines, parent_idx, parent_end, key):
+    """在 parent 的缩进块内找第一个键为 key 的子行（缩进比父行深）。"""
+    parent_ind = _indent_of(lines[parent_idx].rstrip("\r\n"))
+    pat = re.compile(r"^([ ]+)" + re.escape(key) + r"\s*:")
+    for i in range(parent_idx + 1, parent_end):
+        body = lines[i].rstrip("\r\n")
+        if _is_noise(body):
+            continue
+        ind = _indent_of(body)
+        if ind <= parent_ind:
+            break
+        m = pat.match(body)
+        if m:
+            return i, len(m.group(1))
+    return None, None
+
+
+def _replace_scalar_line(raw, value_str):
     body = raw.rstrip("\r\n")
     nl = raw[len(body):]
     colon = body.find(":")
@@ -104,38 +126,101 @@ def _set_scalar_in_model(lines, key, value_str):
         comment_part = ""
     stripped = val_part.rstrip()
     trail_ws = val_part[len(stripped):]
-    lines[idx] = body[:colon + 1] + " " + value_str + trail_ws + comment_part + nl
+    return body[:colon + 1] + " " + value_str + trail_ws + comment_part + nl
 
 
-def _set_prompts_in_model(lines, prompts):
+def _set_scalar_in_model(lines, key, value_str):
     model_idx, end = _find_model_bounds(lines)
-    idx, indent = _find_key_line(lines, model_idx, end, "prompts")
-    nl = "\r\n" if "\r\n" in lines[model_idx] else "\n"
-    item_lines = [" " * ((indent if indent is not None else 2) + 2) + "- " +
-                  json.dumps(str(p), ensure_ascii=False) + nl for p in prompts]
+    idx, _indent = _find_key_line(lines, model_idx, end, key)
     if idx is None:
-        indent = 2
-        item_lines = ["    - " + json.dumps(str(p), ensure_ascii=False) + nl for p in prompts]
-        lines[model_idx + 1:model_idx + 1] = ["  prompts:" + nl] + item_lines
+        nl = "\r\n" if "\r\n" in lines[model_idx] else "\n"
+        lines.insert(model_idx + 1, "  %s: %s%s" % (key, value_str, nl))
         return
-    last_content = idx
-    j = idx + 1
-    while j < end:
+    lines[idx] = _replace_scalar_line(lines[idx], value_str)
+
+
+def _set_nested_scalar_in_model(lines, section, target, value_str):
+    """设置 model.<section>.<target> 标量（例如 model.thresholds.armor）。"""
+    model_idx, end = _find_model_bounds(lines)
+    nl = "\r\n" if "\r\n" in lines[model_idx] else "\n"
+    sec_idx, sec_ind = _find_key_line(lines, model_idx, end, section)
+    if sec_idx is None:
+        # 兼容旧格式：没有 thresholds 段时在 model 段末尾补一个
+        ind = 2
+        items = ["  %s:%s" % (section, nl)]
+        for t in TARGETS:
+            val = value_str if t == target else _format_number(gen.DEFAULT_THRESH[t])
+            items.append("    %s: %s%s" % (t, val, nl))
+        lines[end:end] = items
+        return
+    key_idx, key_ind = _find_child_key_line(lines, sec_idx, end, target)
+    if key_idx is None:
+        # 插到 section 块最后一个内容行之后
+        last = sec_idx
+        for j in range(sec_idx + 1, end):
+            body = lines[j].rstrip("\r\n")
+            if _is_noise(body):
+                continue
+            if _indent_of(body) <= sec_ind:
+                break
+            last = j
+        lines.insert(last + 1, " " * (sec_ind + 2) + "%s: %s%s" % (target, value_str, nl))
+        return
+    lines[key_idx] = _replace_scalar_line(lines[key_idx], value_str)
+
+
+def _set_group_prompts_in_model(lines, target, prompts):
+    """替换 model.prompts.<target> 的块列表（保留 prompts 段及其他目标的注释和内容）。"""
+    model_idx, end = _find_model_bounds(lines)
+    nl = "\r\n" if "\r\n" in lines[model_idx] else "\n"
+    prompts_idx, prompts_ind = _find_key_line(lines, model_idx, end, "prompts")
+    base_ind = prompts_ind if prompts_idx is not None else 2
+    if prompts_idx is None:
+        block = ["  prompts:" + nl]
+        for t in TARGETS:
+            block.append("    %s:%s" % (t, nl))
+            for p in prompts:
+                block.append("      - " + json.dumps(str(p), ensure_ascii=False) + nl)
+        lines[end:end] = block
+        return
+    # prompts 段的范围：下一个缩进 <= prompts_ind 的内容行
+    block_end = end
+    for j in range(prompts_idx + 1, end):
         body = lines[j].rstrip("\r\n")
-        if not body.strip() or body.lstrip().startswith("#"):
-            j += 1
+        if _is_noise(body):
             continue
-        ind = len(body) - len(body.lstrip(" "))
-        if ind > indent:
-            last_content = j
-            j += 1
+        if _indent_of(body) <= prompts_ind:
+            block_end = j
+            break
+    t_idx, t_ind = _find_child_key_line(lines, prompts_idx, block_end, target)
+    item_ind = (t_ind if t_ind is not None else base_ind + 2) + 2
+    item_lines = [" " * item_ind + "- " + json.dumps(str(p), ensure_ascii=False) + nl for p in prompts]
+    if t_idx is None:
+        # 在 prompts 块最后一个内容行之后插入新的目标组
+        last = prompts_idx
+        for j in range(prompts_idx + 1, block_end):
+            body = lines[j].rstrip("\r\n")
+            if not _is_noise(body):
+                last = j
+        ind = base_ind + 2
+        new_lines = [" " * ind + "%s:%s" % (target, nl)] + item_lines
+        lines[last + 1:last + 1] = new_lines
+        return
+    # 目标块范围
+    tblock_end = block_end
+    for j in range(t_idx + 1, block_end):
+        body = lines[j].rstrip("\r\n")
+        if _is_noise(body):
             continue
-        break
-    orig = lines[idx].rstrip("\r\n")
-    ci = _comment_index(orig)
-    comment = ("  " + orig[ci:]) if ci >= 0 else ""
-    key_line = " " * indent + "prompts:" + comment + nl
-    lines[idx:last_content + 1] = [key_line] + item_lines
+        if _indent_of(body) <= t_ind:
+            tblock_end = j
+            break
+    last = t_idx
+    for j in range(t_idx + 1, tblock_end):
+        body = lines[j].rstrip("\r\n")
+        if not _is_noise(body):
+            last = j
+    lines[t_idx:last + 1] = [lines[t_idx]] + item_lines
 
 
 def _format_number(v):
@@ -143,8 +228,10 @@ def _format_number(v):
     return s if s else "0"
 
 
-def compute_yaml_update(config_path, prompts=None, threshold=None, prompt_index=None):
+def compute_yaml_update(config_path, target, prompts=None, threshold=None, prompt_index=None):
     """返回修改后的 YAML 文本并校验只改了 model 段指定键（不写盘）。"""
+    if target not in TARGETS:
+        raise ValueError("target=%r 非法（只支持 %s）" % (target, " / ".join(TARGETS)))
     if not os.path.isfile(config_path):
         raise ValueError("读不到 rm_config.yaml：%s" % config_path)
     yaml = gen.load_yaml_module()
@@ -159,13 +246,26 @@ def compute_yaml_update(config_path, prompts=None, threshold=None, prompt_index=
     expected = copy.deepcopy(old_obj)
     new_text = old_text
     if prompts is not None:
-        new_text = "".join(_lines_after_prompts(new_text, [str(p) for p in prompts]))
-        expected["model"]["prompts"] = [str(p) for p in prompts]
+        ps = [str(p) for p in prompts]
+        lines = new_text.splitlines(keepends=True)
+        _set_group_prompts_in_model(lines, target, ps)
+        new_text = "".join(lines)
+        expected["model"].setdefault("prompts", {})
+        if not isinstance(expected["model"]["prompts"], dict):
+            raise ValueError("model.prompts 不是按目标分组的映射，无法写回 %s" % target)
+        expected["model"]["prompts"][target] = ps
     if threshold is not None:
-        new_text = "".join(_lines_after_scalar(new_text, "prompt_threshold", _format_number(threshold)))
-        expected["model"]["prompt_threshold"] = float(threshold)
+        lines = new_text.splitlines(keepends=True)
+        _set_nested_scalar_in_model(lines, "thresholds", target, _format_number(threshold))
+        new_text = "".join(lines)
+        expected["model"].setdefault("thresholds", {})
+        if not isinstance(expected["model"]["thresholds"], dict):
+            raise ValueError("model.thresholds 不是按目标分组的映射")
+        expected["model"]["thresholds"][target] = float(threshold)
     if prompt_index is not None:
-        new_text = "".join(_lines_after_scalar(new_text, "prompt", str(int(prompt_index))))
+        lines = new_text.splitlines(keepends=True)
+        _set_scalar_in_model(lines, "prompt", str(int(prompt_index)))
+        new_text = "".join(lines)
         expected["model"]["prompt"] = int(prompt_index)
     try:
         new_obj = yaml.safe_load(new_text)
@@ -173,21 +273,9 @@ def compute_yaml_update(config_path, prompts=None, threshold=None, prompt_index=
         raise ValueError("写回后的 YAML 校验失败：%s" % e)
     if new_obj != expected:
         raise ValueError("写回 rm_config.yaml 校验失败（只应修改 model 段指定键，源文件格式可能已变化）")
-    if new_obj.get("model", {}).get("prompt_mode") != "armor":
-        raise ValueError("model.prompt_mode 必须是 armor")
+    if new_obj.get("model", {}).get("prompt_mode") not in TARGETS:
+        raise ValueError("model.prompt_mode 必须是 %s 之一" % " / ".join(TARGETS))
     return old_text, new_text
-
-
-def _lines_after_scalar(text, key, value_str):
-    lines = text.splitlines(keepends=True)
-    _set_scalar_in_model(lines, key, value_str)
-    return lines
-
-
-def _lines_after_prompts(text, prompts):
-    lines = text.splitlines(keepends=True)
-    _set_prompts_in_model(lines, prompts)
-    return lines
 
 
 def write_yaml_if_unchanged(config_path, old_text, new_text):
@@ -229,15 +317,15 @@ def _format_py_list(data, node, items):
     return body
 
 
-def sync_owl_targets(path, prompts, threshold):
+def sync_owl_targets(path, prompts, threshold, target="armor"):
     if not os.path.isfile(path):
         raise FileNotFoundError("找不到 owl_targets.py：%s" % path)
     with open(path, "rb") as f:
         data = f.read()
     text = data.decode("utf-8")
     tree = ast.parse(text)
-    list_node = _find_dict_value_node(tree, "TARGET_PROMPTS", "armor")
-    thr_node = _find_dict_value_node(tree, "THRESH_BY_MODE", "armor")
+    list_node = _find_dict_value_node(tree, "TARGET_PROMPTS", target)
+    thr_node = _find_dict_value_node(tree, "THRESH_BY_MODE", target)
     reps = [
         (_node_span_bytes(data, list_node), _format_py_list(data, list_node, prompts).encode("utf-8")),
         (_node_span_bytes(data, thr_node), repr(float(threshold)).encode("utf-8")),
@@ -255,28 +343,29 @@ def sync_owl_targets(path, prompts, threshold):
                     tp = ast.literal_eval(node.value)
                 if isinstance(t, ast.Name) and t.id == "THRESH_BY_MODE":
                     th = ast.literal_eval(node.value)
-    if tp is None or th is None or list(tp.get("armor", [])) != list(prompts) or float(th.get("armor", -1)) != float(threshold):
+    if (tp is None or th is None or list(tp.get(target, [])) != list(prompts) or
+            float(th.get(target, -1)) != float(threshold)):
         raise ValueError("写回 owl_targets.py 后校验失败（源码格式可能已变化）")
     gen.write_text_atomic(path, new_text)
 
 
-def sync_final_prompts(path, prompts, threshold):
+def sync_final_prompts(path, prompts, threshold, target="armor"):
     if not os.path.isfile(path):
         return False
     with open(path, "r", encoding="utf-8") as f:
         obj = json.load(f)
     if not isinstance(obj, dict):
         raise ValueError("final_prompts.json 顶层不是对象：%s" % path)
-    obj["armor"] = [str(x) for x in prompts]
+    obj[target] = [str(x) for x in prompts]
     th = obj.get("thresholds")
     if not isinstance(th, dict):
         th = {}
         obj["thresholds"] = th
-    th["armor"] = float(threshold)
+    th[target] = float(threshold)
     if isinstance(obj.get("TARGET_PROMPTS"), dict):
-        obj["TARGET_PROMPTS"]["armor"] = [str(x) for x in prompts]
-    if isinstance(obj.get("prompts"), dict) and "armor" in obj["prompts"]:
-        obj["prompts"]["armor"] = [str(x) for x in prompts]
+        obj["TARGET_PROMPTS"][target] = [str(x) for x in prompts]
+    if isinstance(obj.get("prompts"), dict) and target in obj["prompts"]:
+        obj["prompts"][target] = [str(x) for x in prompts]
     gen.write_text_atomic(path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     return True
 
@@ -312,13 +401,43 @@ def _resolve_bin(meta, out_dir, name):
     return bin_path
 
 
-def cmd_show(config_path, out_dir, name):
-    yaml = gen.load_yaml_module()
-    print("[show] config     : %s" % config_path)
+def _target_show_status(out_dir, target, prompts, thr):
+    name = "owl_text_" + target
+    json_path = os.path.join(out_dir, name + ".json")
+    bin_path = os.path.join(out_dir, name + ".bin")
+    if not os.path.isfile(json_path):
+        return ("json 缺失", "缺失", "缺失", "prompts=?", "缺失")
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception as e:
+        return ("json 无法解析: %s" % e, "缺失", "缺失", "?", "?")
+    meta_prompts = meta.get("prompts") if isinstance(meta.get("prompts"), list) else []
+    meta_thr = meta.get("thresholds") if isinstance(meta.get("thresholds"), list) else []
+    prompts_match = [str(x) for x in meta_prompts] == [str(x) for x in prompts]
+    mode_ok = meta.get("mode") == target
+    try:
+        thr_match = len(meta_thr) == len(prompts) and all(
+            abs(float(t) - float(thr)) < 1e-9 for t in meta_thr)
+    except (TypeError, ValueError):
+        thr_match = False
+    md5_json = str(meta.get("embed_md5", ""))
+    actual_md5 = gen.file_md5(bin_path) if os.path.isfile(bin_path) else "缺失"
+    md5_ok = bool(md5_json) and actual_md5 == md5_json.lower()
+    status = "OK" if (mode_ok and prompts_match and thr_match and md5_ok) else "不一致!"
+    detail = "prompts=%s mode=%s thr=%s" % (
+        "一致" if prompts_match else "不一致", "一致" if mode_ok else "不一致",
+        "一致" if thr_match else "不一致")
+    return (status, name + ".json", actual_md5, detail, md5_json or "缺失")
+
+
+def cmd_show(config_path, out_dir, target_opt=None):
+    print("[show] config       : %s" % config_path)
     if not os.path.isfile(config_path):
         print("[show] rm_config.yaml 不存在")
         return 1
     try:
+        yaml = gen.load_yaml_module()
         with open(config_path, "r", encoding="utf-8") as f:
             obj = yaml.safe_load(f)
         m = obj.get("model") if isinstance(obj, dict) else None
@@ -327,67 +446,55 @@ def cmd_show(config_path, out_dir, name):
     except Exception as e:
         print("[show] 读取 yaml 失败：%s" % e)
         return 1
-    mode = m.get("prompt_mode")
-    prompts = m.get("prompts")
-    if not isinstance(prompts, list):
-        prompts = []
-    idx = m.get("prompt")
-    thr = m.get("prompt_threshold", gen.DEFAULT_THRESH_ARMOR)
-    print("[show] prompt_mode: %s%s" % (mode, "" if mode == "armor" else "  (非法：必须是 armor)"))
+    try:
+        allc = gen.read_config_all(config_path)
+    except ValueError as e:
+        print("[show] 读取配置失败：%s" % e)
+        return 1
+    mode = allc["prompt_mode"]
+    prompts_by_target = allc["prompts"]
+    thresholds = allc["thresholds"]
+    conf_thres = allc["conf_thres"]
+    idx = allc["prompt"]
+    prompts = prompts_by_target.get(mode, [])
+    thr = thresholds.get(mode)
+    print("[show] prompt_mode  : %s  (当前检测目标；model.prompt_mode)" % mode)
     if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(prompts):
-        active = prompts[idx]
-        print("[show] prompt     : %d / %d" % (idx, len(prompts)))
-        print("[show] 当前挂载   : \"%s\"" % active)
+        print("[show] prompt       : %d / %d（%s 组）" % (idx, len(prompts), mode))
+        print("[show] 当前挂载     : \"%s\"" % prompts[idx])
     else:
-        active = None
-        print("[show] prompt     : %r / %d  (无效或越界)" % (idx, len(prompts)))
-        print("[show] 当前挂载   : <无效>")
-    print("[show] threshold  : yaml model.prompt_threshold=%s（实际阈值取 max(它, model.conf_thres)）" % thr)
-    print("[show] prompts (%d):" % len(prompts))
+        print("[show] prompt       : %r / %d  (%s 组，无效或越界)" % (idx, len(prompts), mode))
+        print("[show] 当前挂载     : <无效>")
+    if thr is not None:
+        print("[show] threshold    : model.thresholds.%s=%s（实际阈值取 max(它, model.conf_thres=%s)=%s）" % (
+            mode, thr, conf_thres, max(float(thr), float(conf_thres))))
+    else:
+        print("[show] threshold    : model.thresholds.%s 缺失" % mode)
+    print("[show] prompts %s (%d):" % (mode, len(prompts)))
     for i, p in enumerate(prompts):
         print("  [%d]%s %s" % (i, "*" if i == idx else " ", p))
 
-    json_path = os.path.join(out_dir, name + ".json")
-    if not os.path.isfile(json_path):
-        print("[show] json       : 缺失 %s" % json_path)
-        return 0
-    with open(json_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    meta_prompts = meta.get("prompts") if isinstance(meta.get("prompts"), list) else []
-    meta_thr = meta.get("thresholds") if isinstance(meta.get("thresholds"), list) else []
-    bin_path = _resolve_bin(meta, out_dir, name)
-    print("[show] meta       : %s  (mode=%s format=%s created=%s)" % (
-        json_path, meta.get("mode"), meta.get("format"), meta.get("created")))
-    print("[show] source     : %s" % meta.get("source"))
-    print("[show] nms_iou=%s max_area_frac=%s min_box_px=%s max_props=%s max_targets=%s subpixel=%s embed_dim=%s" % (
-        meta.get("nms_iou"), meta.get("max_area_frac"), meta.get("min_box_px"),
-        meta.get("max_props"), meta.get("max_targets"), meta.get("subpixel"), meta.get("embed_dim")))
-    json_md5 = meta.get("embed_md5")
-    if os.path.isfile(bin_path):
-        st_bin = os.stat(bin_path)
-        actual_md5 = gen.file_md5(bin_path)
-        ok = bool(json_md5) and actual_md5 == str(json_md5).lower()
-        print("[show] embed      : %s  (size=%d  mtime=%s)" % (
-            bin_path, st_bin.st_size,
-            datetime.datetime.fromtimestamp(st_bin.st_mtime).isoformat(timespec="seconds")))
-        print("[show] md5        : bin=%s  json=%s  %s" % (
-            actual_md5, json_md5, "MATCH" if ok else "MISMATCH!"))
-    else:
-        actual_md5 = None
-        print("[show] embed      : 缺失 %s" % bin_path)
-        print("[show] md5        : json=%s  (bin 缺失)" % json_md5)
-    prompts_match = [str(x) for x in meta_prompts] == [str(x) for x in prompts]
-    print("[show] yaml/json prompts : %s (yaml %d 条 / json %d 条)" % (
-        "一致" if prompts_match else "不一致!", len(prompts), len(meta_prompts)))
-    try:
-        thr_f = float(thr)
-        thr_match = len(meta_thr) == len(prompts) and all(abs(float(t) - thr_f) < 1e-9 for t in meta_thr)
-    except (TypeError, ValueError):
-        thr_match = False
-    print("[show] yaml/json threshold: %s (yaml=%s / json=%s)" % (
-        "一致" if thr_match else "不一致", thr, meta_thr))
-    if not prompts_match:
-        print("[show] 提示：yaml 与 json prompts 不一致，检测器会拒绝加载；请运行 owl_prompt.py（重写提示词）或 gen_owl_text_embed.py 重新生成")
+    if target_opt and target_opt != mode:
+        tp = prompts_by_target.get(target_opt, [])
+        tt = thresholds.get(target_opt)
+        print("[show] --target %s（非当前目标；model.prompt 只作用于当前目标 %s）:" % (target_opt, mode))
+        print("[show]   threshold  : model.thresholds.%s=%s" % (target_opt, tt))
+        print("[show]   prompts (%d):" % len(tp))
+        for i, p in enumerate(tp):
+            print("    [%d] %s" % (i, p))
+
+    print("[show] 三目标 bin/json 一致性（out_dir=%s；yaml 阈值与 conf_thres 来自当前配置）:" % out_dir)
+    for t in TARGETS:
+        if t not in prompts_by_target or t not in thresholds:
+            print("[show]   %-10s 缺失 prompts 或 thresholds" % t)
+            continue
+        status, jname, actual_md5, detail, exp_md5 = _target_show_status(
+            out_dir, t, prompts_by_target[t], thresholds[t])
+        print("[show]   %-10s %-18s prompts=%d threshold=%s  bin_md5=%s  json_md5=%s  [%s] (%s)" % (
+            t, jname, len(prompts_by_target[t]), thresholds[t], actual_md5, exp_md5, status, detail))
+        if status != "OK":
+            print("[show]     提示：%s 与 YAML 不一致；运行 python3 tools/gen_owl_text_embed.py --target %s "
+                  "或 ./set_prompt.sh --target %s ... 重新生成" % (t, t, t))
     return 0
 
 
@@ -404,31 +511,36 @@ def _read_prompt_file(path):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="改 rm_config.yaml 的 OWL armor 提示词/阈值并生成 embedding；改完 yaml 需重启主循环生效")
-    ap.add_argument("prompts", nargs="*", help="提示词（每个位置参数一条；替换全部 prompts）")
+        description="改 rm_config.yaml 的 OWL 三目标（armor/black_rect/dot_matrix）提示词/阈值并生成 embedding；"
+                    "改完 yaml 需重启主循环生效")
+    ap.add_argument("prompts", nargs="*", help="提示词（每个位置参数一条；替换目标组全部 prompts）")
+    ap.add_argument("--target", choices=list(TARGETS), default=None,
+                    help="目标：armor / black_rect / dot_matrix（写操作默认当前 prompt_mode；"
+                         "--from-owl-targets 默认 armor）")
     ap.add_argument("--prompt", action="append", default=[], help="提示词（可重复）")
     ap.add_argument("--file", default=None, help="从文件读提示词：每行一条，# 后为注释")
     ap.add_argument("--threshold", type=float, default=None,
-                    help="当前提示词阈值 (0,1)；默认沿用 yaml 的 prompt_threshold")
+                    help="目标阈值 (0,1)；默认沿用 yaml 的 model.thresholds.<target>")
     ap.add_argument("--select", type=int, default=None, metavar="N",
-                    help="只改/同时改 yaml model.prompt 为第 N 条（0 开始）；只选索引不重生成 bin")
+                    help="改 yaml model.prompt 为第 N 条（0 开始，作用于当前目标）；只选索引不重生成 bin")
     ap.add_argument("--config", default=gen.DEFAULT_CONFIG,
                     help="rm_config.yaml 路径（默认脚本相对 ../config/rm_config.yaml）")
     ap.add_argument("--out-dir", default=os.path.normpath(os.path.join(HERE, "..", "models")),
                     help="模型目录（默认脚本相对 ../models）")
-    ap.add_argument("--name", default="owl_text_armor", help="文件名前缀（默认 owl_text_armor）")
+    ap.add_argument("--name", default=None,
+                    help="文件名前缀（默认 owl_text_<target>）")
     ap.add_argument("--owl-targets", default=os.path.expanduser("~/owlvit/owl_targets.py"))
     ap.add_argument("--final-prompts", default=os.path.expanduser("~/owlvit/final_prompts.json"))
     ap.add_argument("--sync-owl-targets", action="store_true",
                     help="旧流程：同时写回 owl_targets.py / final_prompts.json（默认不写，YAML 是唯一入口）")
     ap.add_argument("--no-sync-owl-targets", action="store_true", help="兼容旧参数（默认已不写回）")
     ap.add_argument("--from-owl-targets", action="store_true",
-                    help="旧流程：从 owl_targets.py 的 TARGET_PROMPTS['armor']/THRESH_BY_MODE['armor'] 读入并写回 yaml")
-    ap.add_argument("--show", action="store_true", help="只读显示 yaml 选择/提示词与 bin/json md5 及一致性")
+                    help="旧流程：从 owl_targets.py 的 TARGET_PROMPTS[target]/THRESH_BY_MODE[target] 读入并写回 yaml")
+    ap.add_argument("--show", action="store_true", help="只读显示当前 mode/prompt/文本与三目标 bin/json 一致性")
     args = ap.parse_args()
 
     if args.show:
-        sys.exit(cmd_show(args.config, args.out_dir, args.name))
+        sys.exit(cmd_show(args.config, args.out_dir, args.target))
 
     try:
         yaml_mod = gen.load_yaml_module()
@@ -449,10 +561,24 @@ def main():
         sys.exit(2)
 
     try:
-        cur = gen.read_config_model(args.config)
+        allc = gen.read_config_all(args.config)
     except ValueError as e:
         print("[error] " + str(e), file=sys.stderr)
         sys.exit(2)
+    mode = allc["prompt_mode"]
+    old_idx = allc["prompt"]
+    target = args.target
+    if target is None:
+        target = "armor" if args.from_owl_targets else mode
+    if target not in allc["prompts"]:
+        print("[error] model.prompts.%s 缺失：%s" % (target, args.config), file=sys.stderr)
+        sys.exit(2)
+    if target not in allc["thresholds"]:
+        print("[error] model.thresholds.%s 缺失：%s" % (target, args.config), file=sys.stderr)
+        sys.exit(2)
+    cur_prompts = allc["prompts"][target]
+    cur_threshold = allc["thresholds"][target]
+    name = args.name or ("owl_text_" + target)
 
     need_regen = has_prompt_args or args.from_owl_targets or args.threshold is not None
     try:
@@ -461,11 +587,12 @@ def main():
                 raise ValueError("找不到 owl_targets.py：%s" % args.owl_targets)
             tp = gen.read_literal_assign(args.owl_targets, "TARGET_PROMPTS")
             thm = gen.read_literal_assign(args.owl_targets, "THRESH_BY_MODE")
-            if not isinstance(tp, dict) or "armor" not in tp:
-                raise ValueError("读不到 TARGET_PROMPTS['armor']：%s" % args.owl_targets)
-            prompts = [str(x).strip() for x in tp["armor"]]
-            thr_raw = args.threshold if args.threshold is not None else (thm or {}).get("armor", gen.DEFAULT_THRESH_ARMOR)
-            source = "TARGET_PROMPTS['armor'] in %s" % args.owl_targets
+            if not isinstance(tp, dict) or target not in tp:
+                raise ValueError("读不到 TARGET_PROMPTS[%r]：%s" % (target, args.owl_targets))
+            prompts = [str(x).strip() for x in tp[target]]
+            default_thr = (thm or {}).get(target, gen.DEFAULT_THRESH[target])
+            thr_raw = args.threshold if args.threshold is not None else default_thr
+            source = "TARGET_PROMPTS[%r] in %s" % (target, args.owl_targets)
         elif has_prompt_args:
             prompts = [p.strip() for p in args.prompts] + [p.strip() for p in args.prompt]
             if args.file:
@@ -477,12 +604,13 @@ def main():
                 raise ValueError("没有提示词")
             if any(not p for p in prompts):
                 raise ValueError("提示词不能为空字符串")
-            thr_raw = args.threshold if args.threshold is not None else cur["prompt_threshold"]
-            source = ("owl_prompt.py --file %s" % os.path.abspath(args.file)) if args.file else "owl_prompt.py CLI"
+            thr_raw = args.threshold if args.threshold is not None else cur_threshold
+            source = ("owl_prompt.py --file %s" % os.path.abspath(args.file)) if args.file \
+                else "owl_prompt.py CLI (--target %s)" % target
         else:
-            prompts = list(cur["prompts"])
-            thr_raw = args.threshold if args.threshold is not None else cur["prompt_threshold"]
-            source = "owl_prompt.py --threshold" if args.threshold is not None else ""
+            prompts = list(cur_prompts)
+            thr_raw = args.threshold if args.threshold is not None else cur_threshold
+            source = "owl_prompt.py --threshold (--target %s)" % target if args.threshold is not None else ""
         threshold = gen.validate_threshold(thr_raw)
     except ValueError as e:
         print("[error] " + str(e), file=sys.stderr)
@@ -505,38 +633,44 @@ def main():
         if selected is None:
             print("[error] 没有要改的内容", file=sys.stderr)
             sys.exit(2)
-        if selected >= len(prompts):
-            print("[error] --select %d 越界（yaml 共 %d 条，有效范围 0..%d）" % (
-                selected, len(prompts), len(prompts) - 1), file=sys.stderr)
+        if selected >= len(cur_prompts):
+            print("[error] --select %d 越界（%s 组共 %d 条，有效范围 0..%d）" % (
+                selected, target, len(cur_prompts), len(cur_prompts) - 1), file=sys.stderr)
             sys.exit(2)
+        if target != mode:
+            print("[warn] --select 写入的是全局 model.prompt，当前检测目标是 %s，该选择会同时影响 %s 的挂载索引" % (
+                mode, mode), file=sys.stderr)
         try:
-            old_text, new_text = compute_yaml_update(args.config, prompt_index=selected)
-            old_idx = cur.get("prompt")
+            old_text, new_text = compute_yaml_update(args.config, target, prompt_index=selected)
             write_yaml_if_unchanged(args.config, old_text, new_text)
         except Exception as e:
             print("[error] " + str(e), file=sys.stderr)
             sys.exit(2)
-        print("[select] %s  model.prompt: %s -> %d" % (args.config, old_idx, selected))
-        print("[select] 当前挂载: \"%s\"  (prompt_threshold=%s, 共 %d 条)" % (
-            prompts[selected], gen.validate_threshold(cur["prompt_threshold"]), len(prompts)))
+        print("[select] %s  model.prompt: %s -> %d（当前目标 %s；--target %s）" % (
+            args.config, old_idx, selected, mode, target))
+        print("[select] 挂载文本: \"%s\"  (model.thresholds.%s=%s, 共 %d 条)" % (
+            prompts[selected], target, gen.validate_threshold(cur_threshold), len(prompts)))
         print("[select] 已写入 YAML；改这里/重启 rm_pipeline 或 rm_infer 后生效（不热加载）")
         return 0
 
     # 确定新的 prompt 索引（换 prompts 时保留原索引，越界则回 0；--select 显式越界报错）
-    old_idx = cur.get("prompt")
+    chosen_idx = None
     if args.select is not None:
         if args.select >= len(prompts):
-            print("[error] --select %d 越界（新的 prompts 共 %d 条，有效范围 0..%d）" % (
-                args.select, len(prompts), len(prompts) - 1), file=sys.stderr)
+            print("[error] --select %d 越界（新的 %s prompts 共 %d 条，有效范围 0..%d）" % (
+                args.select, target, len(prompts), len(prompts) - 1), file=sys.stderr)
             sys.exit(2)
         chosen_idx = args.select
-    else:
+        if target != mode:
+            print("[warn] --select 写入的是全局 model.prompt，当前检测目标是 %s，该选择会同时影响 %s 的挂载索引" % (
+                mode, mode), file=sys.stderr)
+    elif target == mode:
         chosen_idx = old_idx if isinstance(old_idx, int) and 0 <= old_idx < len(prompts) else 0
         if isinstance(old_idx, int) and old_idx != chosen_idx:
-            print("[warn] 原 model.prompt=%d 超出新 prompts 范围，已重置为 0" % old_idx)
+            print("[warn] 原 model.prompt=%d 超出新的 %s prompts 范围，已重置为 0" % (old_idx, target))
 
-    json_path = os.path.join(args.out_dir, args.name + ".json")
-    bin_path = os.path.join(args.out_dir, args.name + ".bin")
+    json_path = os.path.join(args.out_dir, name + ".json")
+    bin_path = os.path.join(args.out_dir, name + ".bin")
 
     # ---------------- 只改阈值（提示词不变）：不重算 embedding，bin 保持不变 ----------------
     if not has_prompt_args and not args.from_owl_targets and args.threshold is not None:
@@ -545,6 +679,9 @@ def main():
                 raise ValueError("已有 json 不存在，无法只改阈值：%s（请给定提示词重新生成）" % json_path)
             with open(json_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
+            if meta.get("mode") != target:
+                raise ValueError("json mode=%r 与目标 %s 不一致，请先重写提示词或运行 gen_owl_text_embed.py 重新生成" % (
+                    meta.get("mode"), target))
             if [str(x) for x in meta.get("prompts", [])] != [str(x) for x in prompts]:
                 raise ValueError("json prompts 与 yaml 不一致，请先重写提示词或运行 gen_owl_text_embed.py 重新生成")
             if not os.path.isfile(bin_path):
@@ -553,27 +690,33 @@ def main():
             if str(meta.get("embed_md5", "")).lower() != actual_md5:
                 raise ValueError("bin md5 与 json embed_md5 不一致，请先重新生成 bin/json")
             old_text, new_text = compute_yaml_update(
-                args.config, threshold=threshold, prompt_index=(args.select if args.select is not None else None))
-            write_yaml_if_unchanged(args.config, old_text, new_text)
+                args.config, target, threshold=threshold,
+                prompt_index=(args.select if args.select is not None else None))
+            with open(args.config, "r", encoding="utf-8", newline="") as f:
+                if f.read() != old_text:
+                    raise RuntimeError("rm_config.yaml 在计算期间被修改，本次未写任何文件，请重试")
+            meta["mode"] = target
+            meta["prompts"] = list(prompts)
             meta["thresholds"] = [threshold] * len(prompts)
-            meta["prompt_threshold"] = threshold
+            meta.pop("prompt_threshold", None)
             meta["source"] = source or "owl_prompt.py --threshold"
             meta["created"] = datetime.datetime.now().isoformat(timespec="seconds")
             gen.write_text_atomic(json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+            gen.write_text_atomic(args.config, new_text)
         except Exception as e:
             print("[error] " + str(e), file=sys.stderr)
             sys.exit(2)
-        print("[prompt] threshold 已更新: %.3f（prompts 未变，bin 保持不变 md5=%s）" % (threshold, actual_md5))
+        print("[prompt] target=%s threshold 已更新: %.3f（prompts 未变，bin 保持不变 md5=%s）" % (
+            target, threshold, actual_md5))
         if args.select is not None:
-            print("[select] model.prompt=%d 当前挂载: \"%s\"" % (chosen_idx, prompts[chosen_idx]))
+            print("[select] model.prompt=%d 挂载文本: \"%s\"" % (chosen_idx, prompts[chosen_idx]))
         print("[prompt] 已写入 %s 与 %s；重启主循环后生效（不热加载）" % (args.config, json_path))
         return 0
 
     # ---------------- 重写 prompts（按需同时改 threshold / select）并重新生成 bin+json ----------------
-    # 先准备并校验新 YAML 文本（不写盘），失败不碰旧文件和模型
     try:
         old_text, new_yaml_text = compute_yaml_update(
-            args.config, prompts=prompts, threshold=threshold, prompt_index=chosen_idx)
+            args.config, target, prompts=prompts, threshold=threshold, prompt_index=chosen_idx)
     except ValueError as e:
         print("[error] " + str(e), file=sys.stderr)
         sys.exit(2)
@@ -590,8 +733,9 @@ def main():
     except Exception as e:
         print("[error] 加载 OWL 分词器/processor 失败：%s" % e, file=sys.stderr)
         sys.exit(1)
-    print("[prompt] 共 %d 条，source=%s，threshold=%.3f，model.prompt=%d" % (
-        len(prompts), source, threshold, chosen_idx), flush=True)
+    print("[prompt] target=%s 共 %d 条，source=%s，threshold=%.3f，model.prompt=%s" % (
+        target, len(prompts), source, threshold, chosen_idx if chosen_idx is not None else old_idx),
+        flush=True)
     for p, n in zip(prompts, lens):
         print("  [token %2d] %s" % (n, p), flush=True)
 
@@ -603,37 +747,35 @@ def main():
         sys.exit(1)
 
     extra = gen.existing_meta_overrides(json_path)
-    max_area_frac = 0.62
-    try:
-        ma = gen.read_literal_assign(args.owl_targets, "MAX_AREA_FRAC") if os.path.isfile(args.owl_targets) else None
-        if isinstance(ma, dict) and "armor" in ma:
-            max_area_frac = float(ma["armor"])
-    except Exception:
-        pass
-    meta = gen.build_meta(emb, prompts, [threshold] * len(prompts), args.name + ".bin", source,
-                          max_area_frac=max_area_frac, extra=extra)
+    max_area_frac = extra.pop("max_area_frac", gen.DEFAULT_MAX_AREA_FRAC[target])
+    meta = gen.build_meta(emb, prompts, [threshold] * len(prompts), name + ".bin", source,
+                          max_area_frac=max_area_frac, extra=extra, target=target)
     try:
         # 写前再确认 yaml 没被并发修改，避免 bin/json 已换而 yaml 还是旧的
         with open(args.config, "r", encoding="utf-8", newline="") as f:
             if f.read() != old_text:
                 raise RuntimeError("rm_config.yaml 在计算期间被修改，本次未写任何文件，请重试")
-        gen.write_embedding_atomic(args.out_dir, args.name, emb, meta, verbose=True)
+        gen.write_embedding_atomic(args.out_dir, name, emb, meta, verbose=True)
         gen.write_text_atomic(args.config, new_yaml_text)
     except Exception as e:
         print("[error] 写文件失败：%s" % e, file=sys.stderr)
         sys.exit(1)
-    print("[prompt] 已更新 %s：prompts=%d  model.prompt=%d  threshold=%.3f  md5=%s" % (
-        args.config, len(prompts), chosen_idx, threshold, meta["embed_md5"]), flush=True)
-    print("[prompt] 当前挂载: \"%s\"" % prompts[chosen_idx], flush=True)
+    print("[prompt] 已更新 %s：target=%s prompts=%d  threshold=%.3f  md5=%s" % (
+        args.config, target, len(prompts), threshold, meta["embed_md5"]), flush=True)
+    if chosen_idx is not None:
+        print("[prompt] model.prompt=%d 挂载文本: \"%s\"" % (chosen_idx, prompts[chosen_idx]), flush=True)
+    else:
+        print("[prompt] model.prompt 保持 %r（当前目标 %s 的索引未改动）" % (old_idx, mode), flush=True)
     print("[prompt] 已写入 bin+json；改 yaml 后需重启主循环（重启 rm_pipeline / rm_infer 生效，不热加载）", flush=True)
 
     if do_sync:
         try:
-            sync_owl_targets(args.owl_targets, prompts, threshold)
-            print("[sync] updated %s (TARGET_PROMPTS['armor'], THRESH_BY_MODE['armor']=%.3f)" % (
-                args.owl_targets, threshold))
-            if sync_final_prompts(args.final_prompts, prompts, threshold):
-                print("[sync] updated %s (armor, thresholds.armor=%.3f)" % (args.final_prompts, threshold))
+            sync_owl_targets(args.owl_targets, prompts, threshold, target)
+            print("[sync] updated %s (TARGET_PROMPTS[%r], THRESH_BY_MODE[%r]=%.3f)" % (
+                args.owl_targets, target, target, threshold))
+            if sync_final_prompts(args.final_prompts, prompts, threshold, target):
+                print("[sync] updated %s (%s, thresholds.%s=%.3f)" % (
+                    args.final_prompts, target, target, threshold))
             else:
                 print("[sync] skip %s（不存在，只更新了 owl_targets.py）" % args.final_prompts)
         except Exception as e:

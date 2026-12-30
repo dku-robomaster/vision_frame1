@@ -1,4 +1,4 @@
-// main.cpp —— 单线程检测入口：取帧 → 默认检测器（OWL-ViT + OpenCV 装甲板）→ 按阵营过滤 → 打印/画图
+// main.cpp —— 单线程检测入口：取帧 → 默认检测器（OWL-ViT + OpenCV 三目标精修）→ 按阵营过滤 → 打印/画图
 //
 // 支持的输入源：
 //   --source <图|目录|视频>    离线相机（没相机也能验链路）
@@ -7,8 +7,13 @@
 // 阵营（比赛前不知道自己是哪一方，必须可切）：
 //   --our-color red|blue       默认 red；只会保留**敌方颜色**的装甲板
 //
+// 检测目标（不传用 YAML model.prompt_mode，默认 dot_matrix）：
+//   --target armor|black_rect|dot_matrix
+//   --prompt-index N           覆盖 YAML model.prompt（该目标组内第 N 条，0 起）
+//
 // 用法：
 //   ./rm_infer --source ~/owlvit/100.jpg --our-color red --frames 10
+//   ./rm_infer --source ~/owlvit/ref_dot_matrix.jpg --target dot_matrix --frames 3
 //   ./rm_infer --engine ... --camera --our-color blue --frames 300 --draw /tmp/last.jpg
 #include <opencv2/opencv.hpp>
 
@@ -45,6 +50,9 @@ int main(int argc, char** argv) {
   int frames = 1;
   std::string config_path = "config/rm_config.yaml";   // 参数总源
   bool cli_conf = false;
+  std::string target_override;
+  int prompt_index = 0;
+  bool cli_prompt_index = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -62,13 +70,31 @@ int main(int argc, char** argv) {
     else if (a == "--camera-index") camera_index = std::stoi(next("--camera-index"));
     else if (a == "--exposure") exposure_us = std::stoi(next("--exposure"));
     else if (a == "--config") config_path = next("--config");
+    else if (a == "--target") target_override = next("--target");
+    else if (a == "--prompt-index") {
+      try {
+        prompt_index = std::stoi(next("--prompt-index"));
+      } catch (const std::exception&) {
+        std::cerr << "[error] --prompt-index 需要整数" << std::endl;
+        return 2;
+      }
+      cli_prompt_index = true;
+    }
     else { std::cerr << "[error] 未知参数 " << a << std::endl; return 2; }
   }
   if (!use_camera && source.empty()) {
     std::cerr << "用法: " << argv[0]
               << " --engine <engine> (--source <图|目录|视频> | --camera)"
-                 " [--our-color red|blue] [--conf 0.25] [--frames N] [--draw out.jpg]"
+                 " [--our-color red|blue] [--conf 0.085] [--frames N] [--draw out.jpg]"
+                 " [--config config/rm_config.yaml] [--target armor|black_rect|dot_matrix]"
+                 " [--prompt-index N]"
               << std::endl;
+    return 2;
+  }
+  if (!target_override.empty() && target_override != "armor" &&
+      target_override != "black_rect" && target_override != "dot_matrix") {
+    std::cerr << "[error] 未知检测目标 --target " << target_override
+              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
     return 2;
   }
 
@@ -80,6 +106,11 @@ int main(int argc, char** argv) {
   }
   // 检测器（OwlDetector::load）按 RM_OWL_CONFIG 找提示词配置；与 --config 保持一致。
   setenv("RM_OWL_CONFIG", config_path.c_str(), 1);
+  if (!target_override.empty()) setenv("RM_OWL_TARGET", target_override.c_str(), 1);
+  if (cli_prompt_index) {
+    const std::string idx_s = std::to_string(prompt_index);
+    setenv("RM_OWL_PROMPT_INDEX", idx_s.c_str(), 1);
+  }
   if (!cli_conf) conf = static_cast<float>(rcfg.get_double("model.conf_thres", conf));
 
   const rm::TeamColor ours = rm::parse_team_color(our_color);

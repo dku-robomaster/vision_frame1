@@ -1,8 +1,13 @@
-// owl_detector.cpp —— OWL-ViT TensorRT 提案 + OpenCV 装甲板精修（主循环默认检测器）
+// owl_detector.cpp —— OWL-ViT TensorRT 提案 + OpenCV 框内精修（主循环默认检测器）
 //
 // Python 参考实现在 owl/（Jetson ~/owlvit/）：owl_rt.py（预处理/TRT/解码）、
-// target_refiner.py（refine_in_box 的 armor 路径）、owl_targets.py（proposal 过滤/NMS）。
-// 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR，class_id 6=BS / 13=RS）。
+// target_refiner.py（refine_in_box 的三条路径）、owl_targets.py（proposal 过滤/NMS）。
+// 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR）：
+//   · armor      ：灯条配对 + 灯条 B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
+//   · dot_matrix ：彩色高饱和面板轮廓（hint=dot_matrix 只走 _find_panel_scaled）；
+//   · black_rect ：暗矩形 Otsu 轮廓 + 内外对比度（hint=black_rect 只走 _find_dark_scaled）；
+//   非 armor 目标不做颜色分类，统一输出 6=BS（蓝方小装甲），conf=clamp(refine score)。
+// 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin，只挂载所选目标的一条提示词。
 //
 // 不依赖 contrib 模块，只用 OpenCV core/imgproc/imgcodecs/calib3d 的标准 API。
 #include "owl_detector.hpp"
@@ -47,8 +52,8 @@ constexpr float kInvStdRgb[3] = {1.0f / 68.50053f, 1.0f / 66.63216f, 1.0f / 70.3
 constexpr int kClassBlueSmall = 6;   // BS（types.h：0..6 蓝方 B1..B5, BO, BS）
 constexpr int kClassRedSmall = 13;   // RS（7..13 红方 R1..R5, RO, RS）
 
-// 默认值；NMS/面积/框数等若 owl_text_armor.json 里写了同名键则以 json 为准；
-// 生效阈值来自 rm_config.yaml 的 model.prompt_threshold（缺省用 kDefaultThreshold），不是 json thresholds。
+// 默认值；NMS/面积/框数等若 owl_text_<target>.json 里写了同名键则以 json 为准；
+// 生效阈值来自 rm_config.yaml 的 model.thresholds.<target>（缺省用 kDefaultThreshold），不是 json thresholds。
 constexpr float kDefaultThreshold = 0.085f;
 constexpr float kDefaultNmsIou = 0.55f;
 constexpr float kDefaultMaxAreaFrac = 0.62f;
@@ -737,6 +742,485 @@ std::vector<RefinedArmor> refine_in_box_armor(const cv::Mat& frame_bgr,
   return kept;
 }
 
+// ------------------------------------------------------------------ dot_matrix / black_rect 精修
+// 逐项移植 target_refiner.py 的快速路径（subpixel=false，默认与 Python fast 对齐）：
+//   · dot_matrix：hint=dot_matrix 只走 _find_panel_scaled 彩色高饱和面板路径；
+//   · black_rect：hint=black_rect 只走 _find_dark_scaled 暗矩形路径，强制 type=black_rect。
+// RM_OWL_SUBPIXEL=1 时同样可走可选亚像素精修（对应 Python subpixel=True 分支）。
+struct RefinedTarget {
+  std::string type;                     // "dot_matrix" / "black_rect"
+  std::array<cv::Point2f, 4> quad;      // TL, BL, BR, TR（原图像素）
+  float score = 0.f;
+  std::string method;
+  float contrast = 0.f;
+  float area_px = 0.f;
+};
+
+// 任意顺序 4 点 → [TL, BL, BR, TR]（对应 target_refiner.order_quad_rm）。
+std::array<cv::Point2f, 4> order_quad_rm(const std::array<cv::Point2f, 4>& pts) {
+  cv::Point2f cen(0.f, 0.f);
+  for (int i = 0; i < 4; ++i) cen += pts[i];
+  cen *= 0.25f;
+  std::array<double, 4> ang = {};
+  std::array<int, 4> idx = {0, 1, 2, 3};
+  for (int i = 0; i < 4; ++i) {
+    ang[i] = std::atan2(static_cast<double>(pts[i].y - cen.y),
+                        static_cast<double>(pts[i].x - cen.x));
+  }
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return ang[a] < ang[b]; });
+  std::array<cv::Point2f, 4> cyc;
+  for (int i = 0; i < 4; ++i) cyc[i] = pts[idx[i]];
+  int start = 0;
+  for (int i = 1; i < 4; ++i) {
+    if (cyc[i].x + cyc[i].y < cyc[start].x + cyc[start].y) start = i;
+  }
+  std::array<cv::Point2f, 4> rot;
+  for (int i = 0; i < 4; ++i) rot[i] = cyc[(start + i) % 4];
+  const cv::Point2f nxt = rot[1] - rot[0];
+  const cv::Point2f prv = rot[3] - rot[0];
+  const float an = std::fabs(nxt.y), ap = std::fabs(prv.y);
+  if (an < ap || (an == ap && nxt.y < prv.y)) {
+    const std::array<cv::Point2f, 4> flip = {rot[0], rot[3], rot[2], rot[1]};
+    return flip;
+  }
+  return rot;
+}
+
+// np.percentile(V, p)（线性插值）：用 256 桶直方图，结果与排序取分位一致。
+double percentile_u8(const cv::Mat& v, double p) {
+  long long hist[256] = {0};
+  for (int y = 0; y < v.rows; ++y) {
+    const uchar* row = v.ptr<uchar>(y);
+    for (int x = 0; x < v.cols; ++x) ++hist[row[x]];
+  }
+  const long long n = static_cast<long long>(v.rows) * v.cols;
+  if (n <= 0) return 0.0;
+  const double rank = p / 100.0 * static_cast<double>(n - 1);
+  const long long lo = static_cast<long long>(std::floor(rank));
+  const long long hi = static_cast<long long>(std::ceil(rank));
+  auto at = [&](long long k) {
+    long long acc = 0;
+    for (int i = 0; i < 256; ++i) {
+      acc += hist[i];
+      if (acc > k) return i;
+    }
+    return 255;
+  };
+  const double vlo = static_cast<double>(at(lo));
+  const double vhi = static_cast<double>(at(hi));
+  return vlo + (vhi - vlo) * (rank - static_cast<double>(lo));
+}
+
+struct PanelCand {
+  double area = 0.0;
+  std::array<cv::Point2f, 4> quad{};
+  double aspect = 0.0, fill = 0.0, sat_frac = 0.0;
+};
+
+// 缩略 ROI 上找整块高饱和/高亮彩色 LED 面板（_find_panel_scaled）。
+std::vector<PanelCand> find_panel_scaled(const cv::Mat& roi_bgr, int max_cands = 2) {
+  std::vector<PanelCand> out;
+  const int h = roi_bgr.rows, w = roi_bgr.cols;
+  const double roi_area = static_cast<double>(h) * w;
+  cv::Mat bgr[3];
+  cv::split(roi_bgr, bgr);
+  cv::Mat V = cv::max(cv::max(bgr[0], bgr[1]), bgr[2]);
+  cv::Mat mn = cv::min(cv::min(bgr[0], bgr[1]), bgr[2]);
+  cv::Mat C;
+  cv::subtract(V, mn, C);
+  cv::Mat Vf, Cf;
+  V.convertTo(Vf, CV_32F);
+  C.convertTo(Cf, CV_32F);
+  cv::Mat Vsafe(Vf.size(), CV_32F);
+  for (int y = 0; y < h; ++y) {
+    const float* src = Vf.ptr<float>(y);
+    float* dst = Vsafe.ptr<float>(y);
+    for (int x = 0; x < w; ++x) dst[x] = std::max(src[x], 1.0f);
+  }
+  cv::Mat S;
+  cv::divide(Cf, Vsafe, S);   // S = C / max(V,1)，CV_32F
+  const double v_hi = percentile_u8(V, 99.0);
+  const double vmin = std::max(80.0, 0.42 * v_hi);
+  const float smin = 0.75f;
+  cv::Mat raw(h, w, CV_8U);
+  for (int y = 0; y < h; ++y) {
+    const uchar* vr = V.ptr<uchar>(y);
+    const float* sr = S.ptr<float>(y);
+    uchar* dst = raw.ptr<uchar>(y);
+    for (int x = 0; x < w; ++x) {
+      dst[x] = (static_cast<double>(vr[x]) >= vmin && sr[x] >= smin) ? 255 : 0;
+    }
+  }
+  const int k = (std::min(h, w) >= 160) ? 5 : 3;
+  cv::Mat mask;
+  cv::morphologyEx(raw, mask, cv::MORPH_CLOSE, cv::Mat::ones(k, k, CV_8U));
+  cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::Mat::ones(2, 2, CV_8U));
+  std::vector<std::vector<cv::Point>> cnts;
+  cv::findContours(mask, cnts, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+  std::vector<std::pair<double, size_t>> order;
+  order.reserve(cnts.size());
+  for (size_t i = 0; i < cnts.size(); ++i) order.emplace_back(cv::contourArea(cnts[i]), i);
+  std::stable_sort(order.begin(), order.end(),
+                   [](const std::pair<double, size_t>& a, const std::pair<double, size_t>& b) {
+                     return a.first > b.first;
+                   });
+  static const double kEps[] = {0.008, 0.012, 0.016, 0.02, 0.03, 0.045, 0.06, 0.08, 0.10};
+  for (const auto& oi : order) {
+    const std::vector<cv::Point>& c = cnts[oi.second];
+    const double a = oi.first;
+    if (a < std::max(30.0, 0.04 * roi_area)) break;
+    std::vector<cv::Point> hull;
+    cv::convexHull(c, hull);
+    const double peri = cv::arcLength(hull, true);
+    bool got = false;
+    std::array<cv::Point2f, 4> quad{};
+    for (double eps : kEps) {
+      std::vector<cv::Point> ap;
+      cv::approxPolyDP(hull, ap, eps * peri, true);
+      if (ap.size() == 4) {
+        for (int i = 0; i < 4; ++i) {
+          quad[i] = cv::Point2f(static_cast<float>(ap[i].x), static_cast<float>(ap[i].y));
+        }
+        got = true;
+        break;
+      }
+    }
+    if (!got || !is_convex(quad)) continue;
+    quad = order_quad_rm(quad);
+    float min_side = 1e30f, max_side = 0.f;
+    for (int i = 0; i < 4; ++i) {
+      const cv::Point2f d = quad[(i + 1) % 4] - quad[i];
+      const float len = std::sqrt(d.x * d.x + d.y * d.y);
+      min_side = std::min(min_side, len);
+      max_side = std::max(max_side, len);
+    }
+    const double aspect = static_cast<double>(max_side) / std::max(1e-6, static_cast<double>(min_side));
+    const double fill = a / std::max(1.0, quad_area(quad));
+    cv::Mat qm = cv::Mat::zeros(h, w, CV_8U);
+    std::vector<cv::Point> qpts;
+    qpts.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+      qpts.emplace_back(round_even(quad[i].x), round_even(quad[i].y));
+    }
+    const std::vector<std::vector<cv::Point>> qpolys = {qpts};
+    cv::fillPoly(qm, qpolys, cv::Scalar(1));
+    long long inside_n = 0, sat_n = 0;
+    for (int y = 0; y < h; ++y) {
+      const uchar* mrow = qm.ptr<uchar>(y);
+      const float* sr = S.ptr<float>(y);
+      for (int x = 0; x < w; ++x) {
+        if (!mrow[x]) continue;
+        ++inside_n;
+        if (sr[x] >= smin) ++sat_n;
+      }
+    }
+    const double sat_frac = static_cast<double>(sat_n) / static_cast<double>(std::max(1LL, inside_n));
+    if (aspect > 4.5 || fill < 0.72 || fill > 1.25 || sat_frac < 0.60) continue;
+    PanelCand pc;
+    pc.area = a;
+    pc.quad = quad;
+    pc.aspect = aspect;
+    pc.fill = fill;
+    pc.sat_frac = sat_frac;
+    out.push_back(pc);
+    if (static_cast<int>(out.size()) >= max_cands) break;
+  }
+  return out;
+}
+
+struct DarkCand {
+  double area = 0.0;
+  std::array<cv::Point2f, 4> quad{};
+};
+
+// 缩略 ROI 上找暗矩形（_find_dark_scaled）：Otsu 暗区 → 闭/开 → 凸包 → 4 点近似 → 边/长宽比筛选。
+std::vector<DarkCand> find_dark_scaled(const cv::Mat& roi_bgr, int max_cands = 3) {
+  std::vector<DarkCand> out;
+  const int h = roi_bgr.rows, w = roi_bgr.cols;
+  const double roi_area = static_cast<double>(h) * w;
+  cv::Mat bgr[3];
+  cv::split(roi_bgr, bgr);
+  cv::Mat V = cv::max(cv::max(bgr[0], bgr[1]), bgr[2]);
+  cv::Mat dark;
+  try {
+    cv::threshold(V, dark, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
+  } catch (const cv::Exception&) {
+    return out;
+  }
+  const int kc = (std::min(h, w) < 200) ? 3 : 5;
+  cv::morphologyEx(dark, dark, cv::MORPH_CLOSE, cv::Mat::ones(kc, kc, CV_8U));
+  cv::morphologyEx(dark, dark, cv::MORPH_OPEN, cv::Mat::ones(2, 2, CV_8U));
+  std::vector<std::vector<cv::Point>> cnts;
+  cv::findContours(dark, cnts, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+  static const double kEps[] = {0.02, 0.03, 0.045, 0.06, 0.08};
+  for (const auto& c : cnts) {
+    const double a = cv::contourArea(c);
+    if (a < std::max(30.0, 0.008 * roi_area) || a > 0.95 * roi_area) continue;
+    std::vector<cv::Point> hull;
+    cv::convexHull(c, hull);
+    const double peri = cv::arcLength(hull, true);
+    bool got = false;
+    std::array<cv::Point2f, 4> quad{};
+    for (double eps : kEps) {
+      std::vector<cv::Point> ap;
+      cv::approxPolyDP(hull, ap, eps * peri, true);
+      if (ap.size() == 4) {
+        for (int i = 0; i < 4; ++i) {
+          quad[i] = cv::Point2f(static_cast<float>(ap[i].x), static_cast<float>(ap[i].y));
+        }
+        got = true;
+        break;
+      }
+    }
+    if (!got || !is_convex(quad)) continue;
+    quad = order_quad_rm(quad);
+    float min_side = 1e30f, max_side = 0.f;
+    for (int i = 0; i < 4; ++i) {
+      const cv::Point2f d = quad[(i + 1) % 4] - quad[i];
+      const float len = std::sqrt(d.x * d.x + d.y * d.y);
+      min_side = std::min(min_side, len);
+      max_side = std::max(max_side, len);
+    }
+    if (static_cast<double>(min_side) < 4.0 ||
+        static_cast<double>(max_side) / std::max(1e-6, static_cast<double>(min_side)) > 14.0) {
+      continue;
+    }
+    DarkCand dc;
+    dc.area = a;
+    dc.quad = quad;
+    out.push_back(dc);
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const DarkCand& a, const DarkCand& b) { return a.area > b.area; });
+  if (static_cast<int>(out.size()) > max_cands) out.resize(static_cast<size_t>(max_cands));
+  return out;
+}
+
+// refine_in_box 的 dot_matrix（彩色面板）/ black_rect（暗矩形）路径（hint 专用，不互走）。
+std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const float bbox[4],
+                                                const std::string& target, bool subpixel,
+                                                int max_out = 3) {
+  std::vector<RefinedTarget> out;
+  const int H = frame_bgr.rows, W = frame_bgr.cols;
+  const float x1 = bbox[0], y1 = bbox[1], x2 = bbox[2], y2 = bbox[3];
+  const float bw = x2 - x1, bh = y2 - y1;
+  if (bw < 3.f || bh < 3.f) return out;
+  // ROI 外扩 15%（至少 8px）→ 原图坐标，与 armor 路径一致
+  const float mx = std::max(8.f, 0.15f * bw);
+  const float my = std::max(8.f, 0.15f * bh);
+  const int ox = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(x1 - mx))));
+  const int oy = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(y1 - my))));
+  const int ex = static_cast<int>(std::min(static_cast<double>(W), std::ceil(static_cast<double>(x2 + mx))));
+  const int ey = static_cast<int>(std::min(static_cast<double>(H), std::ceil(static_cast<double>(y2 + my))));
+  const int rw = ex - ox, rh = ey - oy;
+  if (rw < 14 || rh < 14) return out;
+  const cv::Mat roi = frame_bgr(cv::Rect(ox, oy, rw, rh));
+  const double s = std::min(1.0, 256.0 / static_cast<double>(std::max(rw, rh)));
+  const int sw = std::max(16, round_even(rw * s));
+  const int sh = std::max(16, round_even(rh * s));
+  cv::Mat roi_s;
+  if (sw != rw || sh != rh) cv::resize(roi, roi_s, cv::Size(sw, sh), 0, 0, cv::INTER_LINEAR);
+  else roi_s = roi;
+  const float sx = static_cast<float>(sw) / static_cast<float>(rw);
+  const float sy = static_cast<float>(sh) / static_cast<float>(rh);
+  auto to_orig = [&](const std::array<cv::Point2f, 4>& pts) {
+    std::array<cv::Point2f, 4> r;
+    for (int i = 0; i < 4; ++i) {
+      r[i] = cv::Point2f(pts[i].x / sx + static_cast<float>(ox),
+                         pts[i].y / sy + static_cast<float>(oy));
+    }
+    return r;
+  };
+  const float min_s = std::max(1e-3f, std::min(sx, sy));
+
+  if (target == "dot_matrix") {
+    for (const auto& pc : find_panel_scaled(roi_s, 2)) {
+      const std::array<cv::Point2f, 4> quad_full = to_orig(pc.quad);
+      const auto bx = box_of_quad(quad_full);
+      const float qpad = std::max(12.f, 0.04f * std::max(bx[2] - bx[0], bx[3] - bx[1]));
+      const int px1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[0] - qpad))));
+      const int py1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[1] - qpad))));
+      const int px2 = static_cast<int>(std::min(static_cast<double>(W), std::ceil(static_cast<double>(bx[2] + qpad))));
+      const int py2 = static_cast<int>(std::min(static_cast<double>(H), std::ceil(static_cast<double>(bx[3] + qpad))));
+      if (px2 - px1 < 12 || py2 - py1 < 12) continue;
+      const cv::Mat patch = frame_bgr(cv::Rect(px1, py1, px2 - px1, py2 - py1));
+      cv::Mat pb[3];
+      cv::split(patch, pb);
+      cv::Mat pV = cv::max(cv::max(pb[0], pb[1]), pb[2]);
+      cv::Mat pmn = cv::min(cv::min(pb[0], pb[1]), pb[2]);
+      cv::Mat pC;
+      cv::subtract(pV, pmn, pC);
+      std::array<cv::Point2f, 4> ql;
+      for (int i = 0; i < 4; ++i) {
+        ql[i] = cv::Point2f(quad_full[i].x - static_cast<float>(px1),
+                            quad_full[i].y - static_cast<float>(py1));
+      }
+      std::array<cv::Point2f, 4> ref = ql;
+      if (subpixel) {
+        const float panel_radius = std::min(14.0f, std::max(3.5f, 1.6f / min_s));
+        cv::Mat Cp_f;
+        pC.convertTo(Cp_f, CV_32F);
+        ref = refine_quad_subpixel(Cp_f, ql, panel_radius, 14, 2);
+      }
+      const double ql_area = quad_area(ql), ref_area = quad_area(ref);
+      if (!is_convex(ref) || !(0.55 * ql_area <= ref_area && ref_area <= 1.6 * ql_area)) ref = ql;
+      std::array<cv::Point2f, 4> quad_ref = ref;
+      for (int i = 0; i < 4; ++i) {
+        quad_ref[i].x += static_cast<float>(px1);
+        quad_ref[i].y += static_cast<float>(py1);
+      }
+      const double area_full = quad_area(quad_ref);
+      if (area_full < 0.04 * static_cast<double>(rw) * rh) continue;
+      RefinedTarget rt;
+      rt.type = "dot_matrix";
+      rt.quad = quad_ref;
+      rt.score = static_cast<float>(0.55 + 0.25 * std::min(1.0, pc.sat_frac) +
+                                    0.10 * std::max(0.0, std::min(1.0, pc.fill)));
+      rt.method = subpixel ? "color_panel+subpixel" : "color_panel+contour";
+      rt.area_px = static_cast<float>(area_full);
+      out.push_back(rt);
+    }
+    if (!out.empty()) {
+      std::stable_sort(out.begin(), out.end(),
+                       [](const RefinedTarget& a, const RefinedTarget& b) { return a.score > b.score; });
+      if (static_cast<int>(out.size()) > max_out) out.resize(static_cast<size_t>(max_out));
+    }
+    return out;
+  }
+
+  if (target == "black_rect") {
+    std::vector<RefinedTarget> cands;
+    for (const auto& dc : find_dark_scaled(roi_s, 3)) {
+      const std::array<cv::Point2f, 4> quad_full = to_orig(dc.quad);
+      const auto bx = box_of_quad(quad_full);
+      const int px1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[0]) - 10.0)));
+      const int py1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[1]) - 10.0)));
+      const int px2 = static_cast<int>(std::min(static_cast<double>(W), std::ceil(static_cast<double>(bx[2]) + 10.0)));
+      const int py2 = static_cast<int>(std::min(static_cast<double>(H), std::ceil(static_cast<double>(bx[3]) + 10.0)));
+      if (px2 - px1 < 4 || py2 - py1 < 4) continue;
+      const cv::Mat patch = frame_bgr(cv::Rect(px1, py1, px2 - px1, py2 - py1));
+      cv::Mat gray;
+      cv::cvtColor(patch, gray, cv::COLOR_BGR2GRAY);
+      std::array<cv::Point2f, 4> ql;
+      for (int i = 0; i < 4; ++i) {
+        ql[i] = cv::Point2f(quad_full[i].x - static_cast<float>(px1),
+                            quad_full[i].y - static_cast<float>(py1));
+      }
+      std::array<cv::Point2f, 4> ref = ql;
+      if (subpixel) {
+        const float dark_radius = std::min(12.0f, std::max(3.5f, 1.8f / min_s));
+        ref = refine_quad_subpixel(gray, ql, dark_radius, 12, 2);
+      }
+      if (!is_convex(ref) || quad_area(ref) < 0.3 * quad_area(ql)) ref = ql;
+      std::array<cv::Point2f, 4> quad_ref = ref;
+      for (int i = 0; i < 4; ++i) {
+        quad_ref[i].x += static_cast<float>(px1);
+        quad_ref[i].y += static_cast<float>(py1);
+      }
+      // 合理性：占候选 ROI 的可见比例、接近矩形、不被候选框截断（图像边界裁掉不算）
+      const double area_full = quad_area(quad_ref);
+      if (area_full < 0.04 * static_cast<double>(rw) * rh ||
+          area_full > 0.75 * static_cast<double>(rw) * rh) {
+        continue;
+      }
+      float qmin = 1e30f, qmax = 0.f;
+      for (int i = 0; i < 4; ++i) {
+        const cv::Point2f d = quad_ref[(i + 1) % 4] - quad_ref[i];
+        const float len = std::sqrt(d.x * d.x + d.y * d.y);
+        qmin = std::min(qmin, len);
+        qmax = std::max(qmax, len);
+      }
+      if (static_cast<double>(qmin) < 12.0 ||
+          static_cast<double>(qmax) / std::max(1e-6, static_cast<double>(qmin)) > 6.0) {
+        continue;
+      }
+      const auto bxq = box_of_quad(quad_ref);
+      if ((ox > 0 && bxq[0] <= static_cast<float>(ox) + 2.0f) ||
+          (oy > 0 && bxq[1] <= static_cast<float>(oy) + 2.0f) ||
+          (ex < W && bxq[2] >= static_cast<float>(ex) - 2.0f) ||
+          (ey < H && bxq[3] >= static_cast<float>(ey) - 2.0f)) {
+        continue;
+      }
+      // 对比度在 ≤220px 缩略 patch 的 V 通道上算（内外均值差）
+      cv::Mat pb[3];
+      cv::split(patch, pb);
+      cv::Mat pv = cv::max(cv::max(pb[0], pb[1]), pb[2]);
+      const int ph = pv.rows, pw = pv.cols;
+      const double ms = std::min(1.0, 220.0 / static_cast<double>(std::max(ph, pw)));
+      cv::Mat pv_s;
+      std::array<cv::Point2f, 4> ref_s = ref;
+      if (ms < 1.0) {
+        const int nsw = std::max(16, round_even(pw * ms));
+        const int nsh = std::max(16, round_even(ph * ms));
+        cv::resize(pv, pv_s, cv::Size(nsw, nsh), 0, 0, cv::INTER_AREA);
+        for (int i = 0; i < 4; ++i) {
+          ref_s[i].x = ref[i].x * static_cast<float>(nsw) / static_cast<float>(pw);
+          ref_s[i].y = ref[i].y * static_cast<float>(nsh) / static_cast<float>(ph);
+        }
+      } else {
+        pv_s = pv;
+      }
+      cv::Mat mask = cv::Mat::zeros(pv_s.rows, pv_s.cols, CV_8U);
+      std::vector<cv::Point> mpts;
+      mpts.reserve(4);
+      for (int i = 0; i < 4; ++i) mpts.emplace_back(round_even(ref_s[i].x), round_even(ref_s[i].y));
+      const std::vector<std::vector<cv::Point>> mpoly = {mpts};
+      cv::fillPoly(mask, mpoly, cv::Scalar(1));
+      cv::Mat dilated;
+      cv::dilate(mask, dilated, cv::Mat::ones(7, 7, CV_8U));
+      double sum_in = 0.0, sum_out = 0.0;
+      long long n_in = 0, n_out = 0;
+      for (int y = 0; y < pv_s.rows; ++y) {
+        const uchar* vr = pv_s.ptr<uchar>(y);
+        const uchar* mr = mask.ptr<uchar>(y);
+        const uchar* dr = dilated.ptr<uchar>(y);
+        for (int x = 0; x < pv_s.cols; ++x) {
+          if (mr[x]) {
+            sum_in += static_cast<double>(vr[x]);
+            ++n_in;
+          } else if (dr[x]) {
+            sum_out += static_cast<double>(vr[x]);
+            ++n_out;
+          }
+        }
+      }
+      const double contrast = (n_out > 0 && n_in > 0)
+                                  ? (sum_out / static_cast<double>(n_out) -
+                                     sum_in / static_cast<double>(n_in))
+                                  : 0.0;
+      if (contrast < 12.0 || area_full > 0.75 * static_cast<double>(rw) * rh) continue;
+      RefinedTarget rt;
+      rt.type = "black_rect";
+      rt.quad = quad_ref;
+      rt.score = static_cast<float>(0.55 + 0.20 * std::max(0.0, std::min(1.0, contrast / 40.0)));
+      rt.method = "dark_contour+subpixel";
+      rt.contrast = static_cast<float>(contrast);
+      rt.area_px = static_cast<float>(area_full);
+      cands.push_back(rt);
+    }
+    std::stable_sort(cands.begin(), cands.end(),
+                     [](const RefinedTarget& a, const RefinedTarget& b) { return a.score > b.score; });
+    std::vector<RefinedTarget> kept;
+    for (auto& c : cands) {
+      if (c.score < 0.15f) continue;
+      const auto cb = box_of_quad(c.quad);
+      bool dup = false;
+      for (const auto& k : kept) {
+        const auto kb = box_of_quad(k.quad);
+        if (iou_bbox(cb.data(), kb.data()) > 0.28f ||
+            containment_bbox(cb.data(), kb.data()) > 0.70f) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) kept.push_back(std::move(c));
+      if (static_cast<int>(kept.size()) >= max_out) break;
+    }
+    return kept;
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ 灯条颜色分类
 enum class LightColor { kUnknown = 0, kBlue = 1, kRed = 2 };
 
@@ -1079,8 +1563,8 @@ struct OwlDetector::Impl {
   }
 
   bool read_and_validate_text(const std::string& js, const std::vector<std::string>& yaml_prompts,
-                              int prompt_index, float prompt_threshold, TextState* out,
-                              std::string* err) const {
+                              int prompt_index, float prompt_threshold, const std::string& target,
+                              TextState* out, std::string* err) const {
     auto bad = [&](const std::string& m) {
       if (err) *err = m;
       return false;
@@ -1088,17 +1572,20 @@ struct OwlDetector::Impl {
     if (js.empty()) return bad("元数据为空");
     std::string mode;
     if (!json_get_string(js, "mode", &mode)) return bad("缺少 mode");
-    if (mode != "armor") {
-      return bad("mode=" + mode + "（主循环只支持 armor，black_rect / dot_matrix 不接入）");
+    if (mode != target) {
+      return bad("json mode=" + mode + " 与所选检测目标 target=" + target +
+                 " 不一致（需要 owl_text_" + target + ".json）");
     }
     std::vector<std::string> pr;
     if (!json_get_string_array(js, "prompts", &pr) || pr.empty()) {
-      return bad("json 缺少 prompts 数组或为空（请重新生成 owl_text_armor.bin/.json）");
+      return bad("json 缺少 prompts 数组或为空（请重新生成 owl_text_" + target + ".bin/.json）");
     }
     if (pr != yaml_prompts) {
       std::ostringstream os;
-      os << "model.prompts 与 json 的 prompts 不一致（yaml " << yaml_prompts.size() << " 条 / json "
-         << pr.size() << " 条）：请用 tools/owl_prompt.py 或 tools/gen_owl_text_embed.py 重新生成 bin/json"
+      os << "model.prompts." << target << " 与 json 的 prompts 不一致（yaml " << yaml_prompts.size()
+         << " 条 / json " << pr.size()
+         << " 条）：请用 tools/owl_prompt.py --target " << target
+         << " 或 tools/gen_owl_text_embed.py 重新生成 bin/json"
          << "（yaml=" << yaml_path << " meta=" << meta_path << "）";
       return bad(os.str());
     }
@@ -1110,7 +1597,7 @@ struct OwlDetector::Impl {
       return bad("model.prompt=" + std::to_string(prompt_index) + " 越界（有效范围 0.." +
                  std::to_string(q - 1) + "）");
     }
-    // json thresholds 仅做结构校验；生效阈值来自 rm_config.yaml 的 model.prompt_threshold。
+    // json thresholds 仅做结构校验；生效阈值来自 rm_config.yaml 的 model.thresholds.<target>。
     std::vector<double> thr_d;
     if (json_get_number_array(js, "thresholds", &thr_d)) {
       if (thr_d.size() != q) return bad("thresholds 数量与 prompts 不一致");
@@ -1130,7 +1617,7 @@ struct OwlDetector::Impl {
     }
 
     TextState st;
-    st.prompt_mode = "armor";
+    st.prompt_mode = target;
     st.active_prompt = prompt_index;
     st.prompt_total = static_cast<int>(q);
     st.prompt_threshold = prompt_threshold;
@@ -1162,6 +1649,7 @@ struct OwlDetector::Impl {
     }
     std::string expected_md5;
     const bool has_md5 = json_get_string(js, "embed_md5", &expected_md5) && !expected_md5.empty();
+    if (!has_md5) return bad("json 缺少 embed_md5，无法校验 embedding：" + meta_path);
 
     std::ifstream f(embed_path, std::ios::binary | std::ios::ate);
     if (!f) return bad("打不开文本 embedding：" + embed_path);
@@ -1179,12 +1667,10 @@ struct OwlDetector::Impl {
     f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(expect));
     if (!f) return bad("读取文本 embedding 失败：" + embed_path);
     const std::string actual_md5 = md5_hex(raw.data(), raw.size());
-    if (has_md5) {
-      std::string exp_lower = expected_md5;
-      for (char& ch : exp_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      if (exp_lower != actual_md5) {
-        return bad("embed_md5 不匹配：json=" + expected_md5 + " bin=" + actual_md5);
-      }
+    std::string exp_lower = expected_md5;
+    for (char& ch : exp_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (exp_lower != actual_md5) {
+      return bad("embed_md5 不匹配：json=" + expected_md5 + " bin=" + actual_md5);
     }
     st.embed_md5 = actual_md5;
     // 只保留 YAML 选中的那一行 embedding 及其 L2 归一化结果。
@@ -1299,21 +1785,23 @@ struct OwlDetector::Impl {
     return true;
   }
 
-  bool init_text_paths(std::string* err) {
+  bool init_text_paths(const std::string& target, std::string* err) {
     namespace fs = std::filesystem;
     const fs::path eng(engine_path);
     const fs::path dir = eng.has_parent_path() ? eng.parent_path() : fs::path(".");
+    const std::string base = "owl_text_" + target;
     const char* env_meta = std::getenv("RM_OWL_TEXT_META");
     meta_path = (env_meta && *env_meta) ? std::string(env_meta)
-                                        : (dir / "owl_text_armor.json").string();
+                                        : (dir / (base + ".json")).string();
     std::string js;
     if (!read_text_file(meta_path, &js)) {
       *err = "读不到 OWL 文本元数据：" + meta_path +
-             "（需要与 engine 同目录的 owl_text_armor.json + owl_text_armor.bin）";
+             "（当前目标 target=" + target + "，需要与 engine 同目录的 " + base + ".json + " +
+             base + ".bin）";
       return false;
     }
     std::string embed_file;
-    if (!json_get_string(js, "embed_file", &embed_file)) embed_file = "owl_text_armor.bin";
+    if (!json_get_string(js, "embed_file", &embed_file)) embed_file = base + ".bin";
     const char* env_embed = std::getenv("RM_OWL_TEXT_EMBED");
     if (env_embed && *env_embed) {
       embed_path = env_embed;
@@ -1332,55 +1820,86 @@ struct OwlDetector::Impl {
     if (!rcfg.load(yaml_path)) {
       return fail("读不到 OWL 提示词配置 " + yaml_path + "：" + rcfg.error());
     }
-    const std::string pm = rcfg.get_string("model.prompt_mode", "");
-    if (pm.empty()) return fail("OWL 配置缺少 model.prompt_mode（必须 armor）：" + yaml_path);
-    if (pm != "armor") {
-      return fail("model.prompt_mode=" + pm + "（主循环只支持 armor，black_rect / dot_matrix 不接入）：" +
-                  yaml_path);
+    const std::string cfg_target = rcfg.get_string("model.prompt_mode", "");
+    if (cfg_target.empty()) {
+      return fail("OWL 配置缺少 model.prompt_mode（armor / black_rect / dot_matrix）：" + yaml_path);
     }
-    const cfg::Node* pnode = rcfg.get("model.prompts");
-    if (!pnode || !pnode->is_list()) return fail("model.prompts 缺失或不是 YAML 列表：" + yaml_path);
+    // 命令行 --target（pipeline/rm_infer/test 会设 RM_OWL_TARGET）优先于 YAML prompt_mode。
+    const char* env_target = std::getenv("RM_OWL_TARGET");
+    const std::string target = (env_target && *env_target) ? std::string(env_target) : cfg_target;
+    auto is_target = [](const std::string& t) {
+      return t == "armor" || t == "black_rect" || t == "dot_matrix";
+    };
+    if (!is_target(target)) {
+      return fail("检测目标非法：target=" + target + "（model.prompt_mode=" + cfg_target +
+                  "，RM_OWL_TARGET=" + (env_target && *env_target ? std::string(env_target) : std::string("<unset>")) +
+                  "；只支持 armor / black_rect / dot_matrix）：" + yaml_path);
+    }
+    const std::string pkey = "model.prompts." + target;
+    const cfg::Node* pnode = rcfg.get(pkey);
+    if (!pnode || !pnode->is_list()) {
+      return fail(pkey + " 缺失或不是 YAML 列表（每个目标一组提示词，如 prompts.armor/prompts.black_rect/"
+                  "prompts.dot_matrix）：" + yaml_path);
+    }
     for (const auto& item : pnode->list) {
-      if (!item.is_scalar()) return fail("model.prompts 里有非字符串条目：" + yaml_path);
+      if (!item.is_scalar()) return fail(pkey + " 里有非字符串条目：" + yaml_path);
     }
-    const std::vector<std::string> all_prompts = rcfg.get_strings("model.prompts");
-    if (all_prompts.empty()) return fail("model.prompts 为空：" + yaml_path);
+    const std::vector<std::string> all_prompts = rcfg.get_strings(pkey);
+    if (all_prompts.empty()) return fail(pkey + " 为空：" + yaml_path);
     for (size_t i = 0; i < all_prompts.size(); ++i) {
       bool blank = true;
       for (unsigned char c : all_prompts[i]) {
         if (!std::isspace(c)) { blank = false; break; }
       }
       if (blank) {
-        return fail("model.prompts 第 " + std::to_string(i) + " 条为空：" + yaml_path);
+        return fail(pkey + " 第 " + std::to_string(i) + " 条为空：" + yaml_path);
       }
     }
-    if (!rcfg.has("model.prompt")) {
-      return fail("缺少 model.prompt（提示词索引从 0 开始）：" + yaml_path);
+    // 提示词索引：命令行 --prompt-index（RM_OWL_PROMPT_INDEX）> YAML model.prompt
+    int prompt_index = 0;
+    const char* env_idx = std::getenv("RM_OWL_PROMPT_INDEX");
+    if (env_idx && *env_idx) {
+      char* end = nullptr;
+      const long v = std::strtol(env_idx, &end, 10);
+      if (!end || *end != '\0' || v < 0 || v > 100000) {
+        return fail(std::string("RM_OWL_PROMPT_INDEX=") + env_idx + " 非法（需要非负整数）");
+      }
+      prompt_index = static_cast<int>(v);
+    } else {
+      if (!rcfg.has("model.prompt")) {
+        return fail("缺少 model.prompt（提示词索引从 0 开始）：" + yaml_path);
+      }
+      prompt_index = rcfg.get_int("model.prompt", 0);
     }
-    const int prompt_index = rcfg.get_int("model.prompt", 0);
     if (prompt_index < 0 || static_cast<size_t>(prompt_index) >= all_prompts.size()) {
-      return fail("model.prompt=" + std::to_string(prompt_index) + " 越界（有效范围 0.." +
-                  std::to_string(all_prompts.size() - 1) + "，共 " + std::to_string(all_prompts.size()) +
-                  " 条）：" + yaml_path);
+      return fail("提示词索引 " + std::to_string(prompt_index) + "（model.prompt / --prompt-index）越界：" +
+                  target + " 组有效范围 0.." + std::to_string(all_prompts.size() - 1) + "，共 " +
+                  std::to_string(all_prompts.size()) + " 条：" + yaml_path);
     }
-    const double thr = rcfg.get_double("model.prompt_threshold", kDefaultThreshold);
+    const std::string tkey = "model.thresholds." + target;
+    if (!rcfg.has(tkey)) {
+      return fail("缺少 " + tkey + "（每个目标一条阈值，必须在 (0,1) 内）：" + yaml_path);
+    }
+    const double thr = rcfg.get_double(tkey, kDefaultThreshold);
     if (!std::isfinite(thr) || thr <= 0.0 || thr >= 1.0) {
       std::ostringstream os;
-      os << "model.prompt_threshold=" << thr << " 非法（必须在 (0,1) 内）：" << yaml_path;
+      os << tkey << "=" << thr << " 非法（必须在 (0,1) 内）：" << yaml_path;
       return fail(os.str());
     }
 
-    if (!init_text_paths(&err)) return fail(err);
+    if (!init_text_paths(target, &err)) return fail(err);
     std::string js;
     if (!read_text_file(meta_path, &js)) return fail("读不到 OWL 文本元数据：" + meta_path);
     TextState st;
-    if (!read_and_validate_text(js, all_prompts, prompt_index, static_cast<float>(thr), &st, &err)) {
+    if (!read_and_validate_text(js, all_prompts, prompt_index, static_cast<float>(thr), target,
+                                &st, &err)) {
       return fail("OWL 文本配置无效：" + err);
     }
     apply_state(std::move(st));
-    std::cout << "  [owl] prompt_config=" << yaml_path << " prompt_mode=" << prompt_mode
-              << " prompt_index=" << active_prompt << " prompt_total=" << prompt_total
-              << " prompt_threshold=" << yaml_threshold << std::endl;
+    std::cout << "  [owl] prompt_config=" << yaml_path << " target=" << prompt_mode
+              << " mode=" << prompt_mode << " prompt_index=" << active_prompt
+              << " prompt_total=" << prompt_total << " prompt_threshold=" << yaml_threshold
+              << std::endl;
     std::cout << "  [owl] prompt_selected=\"" << prompts[0] << "\" threshold=" << thresholds[0]
               << "（实际取 max(它, DetectOptions.conf_thres)）" << std::endl;
     std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompt_total << "," << embed_dim
@@ -1388,7 +1907,7 @@ struct OwlDetector::Impl {
               << " subpixel=" << (subpixel ? "true" : "false")
               << " nms_iou=" << nms_iou << " max_area_frac=" << max_area_frac
               << " min_box_px=" << min_box_px << " max_props=" << max_props << std::endl;
-    std::cout << "  [owl] prompts_yaml:";
+    std::cout << "  [owl] prompts_yaml[" << prompt_mode << "]:";
     for (size_t i = 0; i < all_prompts.size(); ++i) {
       std::cout << " [" << i << (static_cast<int>(i) == active_prompt ? "*" : "") << "]=\""
                 << all_prompts[i] << "\"";
@@ -1512,7 +2031,7 @@ struct OwlDetector::Impl {
     return props;
   }
 
-  // 后处理（CPU）：proposal 解码 + 框内精修 + 去重 + 颜色分类。
+  // 后处理（CPU）：proposal 解码 + 按当前目标框内精修 + 去重（+ armor 颜色分类）。
   // 同步 detect() 与异步 collect_async() 共用；ce/sh/sc/bx 指向本次推理槽的 host 输出。
   std::vector<Detection> postprocess(const cv::Mat& frame, const float conf_floor,
                                      const int nw, const int nh, const int left, const int top,
@@ -1520,35 +2039,63 @@ struct OwlDetector::Impl {
                                      const float* bx_h) {
     const int width = frame.cols, height = frame.rows;
     auto props = decode(nw, nh, left, top, width, height, conf_floor, ce_h, sh_h, sc_h, bx_h);
+    const bool is_armor = (prompt_mode == "armor");
 
     struct CandWithProp {
-      RefinedArmor armor;
-      float prop_score;
-      int prop_label;
+      std::string type;
+      std::array<cv::Point2f, 4> quad;      // TL, BL, BR, TR（原图）
+      std::array<cv::Point2f, 4> bar_left;  // armor 专用（TL,TR,BR,BL）
+      std::array<cv::Point2f, 4> bar_right;
+      float score = 0.f;
+      float prop_score = 0.f;
+      int prop_label = 0;
+      std::string method;
+      float contrast = 0.f;
     };
     std::vector<CandWithProp> cands;
     for (const auto& p : props) {
-      auto refined = refine_in_box_armor(frame, p.box, subpixel, 3);
-      for (auto& r : refined) {
-        CandWithProp c;
-        c.armor = std::move(r);
-        c.prop_score = p.score;
-        c.prop_label = p.label;
-        cands.push_back(std::move(c));
+      if (is_armor) {
+        auto refined = refine_in_box_armor(frame, p.box, subpixel, 3);
+        for (auto& r : refined) {
+          CandWithProp c;
+          c.type = "armor";
+          c.quad = r.quad;
+          c.bar_left = r.bar_left;
+          c.bar_right = r.bar_right;
+          c.score = r.score;
+          c.method = std::move(r.method);
+          c.prop_score = p.score;
+          c.prop_label = p.label;
+          cands.push_back(std::move(c));
+        }
+      } else {
+        auto refined = refine_in_box_target(frame, p.box, prompt_mode, subpixel, 3);
+        for (auto& r : refined) {
+          CandWithProp c;
+          c.type = r.type;
+          c.quad = r.quad;
+          c.score = r.score;
+          c.method = std::move(r.method);
+          c.contrast = r.contrast;
+          c.prop_score = p.score;
+          c.prop_label = p.label;
+          cands.push_back(std::move(c));
+        }
       }
     }
 
-    // 跨提案去重（同类型 armor：IoU>0.30 或包含>0.72 视为重复）
+    // 跨提案去重（同类型：IoU>0.30 或包含>0.72 视为重复；按 score 降序保留）
     std::stable_sort(cands.begin(), cands.end(),
                      [](const CandWithProp& a, const CandWithProp& b) {
-                       return a.armor.score > b.armor.score;
+                       return a.score > b.score;
                      });
     std::vector<CandWithProp> kept;
     for (auto& c : cands) {
-      const auto cb = box_of_quad(c.armor.quad);
+      const auto cb = box_of_quad(c.quad);
       bool dup = false;
       for (const auto& k : kept) {
-        const auto kb = box_of_quad(k.armor.quad);
+        if (k.type != c.type) continue;
+        const auto kb = box_of_quad(k.quad);
         if (iou_bbox(cb.data(), kb.data()) > 0.30f ||
             containment_bbox(cb.data(), kb.data()) > 0.72f) {
           dup = true;
@@ -1563,27 +2110,38 @@ struct OwlDetector::Impl {
     const bool dbg = std::getenv("RM_OWL_DEBUG") != nullptr;
     for (const auto& c : kept) {
       if (static_cast<int>(dets.size()) >= max_targets) break;
-      float sig = 0.f, fpos = 0.f;
-      int ncol = 0, ntot = 0;
-      const LightColor col = classify_armor_color(frame, c.armor.bar_left, c.armor.bar_right,
-                                                  &sig, &fpos, &ncol, &ntot);
-      if (dbg) {
+      int class_id = kClassBlueSmall;
+      if (is_armor) {
+        float sig = 0.f, fpos = 0.f;
+        int ncol = 0, ntot = 0;
+        const LightColor col = classify_armor_color(frame, c.bar_left, c.bar_right,
+                                                    &sig, &fpos, &ncol, &ntot);
+        if (dbg) {
+          std::fprintf(stderr,
+                       "[owl][dbg] cand type=armor score=%.3f prop=%.3f(label=%d) method=%s quad="
+                       "(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) color=%d sig=%.1f fpos=%.2f ncol=%d/%d\n",
+                       c.score, c.prop_score, c.prop_label, c.method.c_str(),
+                       c.quad[0].x, c.quad[0].y, c.quad[1].x, c.quad[1].y,
+                       c.quad[2].x, c.quad[2].y, c.quad[3].x, c.quad[3].y,
+                       static_cast<int>(col), sig, fpos, ncol, ntot);
+        }
+        if (col == LightColor::kUnknown) continue;
+        class_id = (col == LightColor::kBlue) ? kClassBlueSmall : kClassRedSmall;
+      } else if (dbg) {
         std::fprintf(stderr,
-                     "[owl][dbg] cand score=%.3f prop=%.3f(label=%d) method=%s quad="
-                     "(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) color=%d sig=%.1f fpos=%.2f ncol=%d/%d\n",
-                     c.armor.score, c.prop_score, c.prop_label, c.armor.method.c_str(),
-                     c.armor.quad[0].x, c.armor.quad[0].y, c.armor.quad[1].x, c.armor.quad[1].y,
-                     c.armor.quad[2].x, c.armor.quad[2].y, c.armor.quad[3].x, c.armor.quad[3].y,
-                     static_cast<int>(col), sig, fpos, ncol, ntot);
+                     "[owl][dbg] cand type=%s score=%.3f prop=%.3f(label=%d) method=%s contrast=%.1f quad="
+                     "(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) -> class=%d(BS)\n",
+                     c.type.c_str(), c.score, c.prop_score, c.prop_label, c.method.c_str(),
+                     c.contrast, c.quad[0].x, c.quad[0].y, c.quad[1].x, c.quad[1].y,
+                     c.quad[2].x, c.quad[2].y, c.quad[3].x, c.quad[3].y, kClassBlueSmall);
       }
-      if (col == LightColor::kUnknown) continue;
       Detection d;
-      d.class_id = (col == LightColor::kBlue) ? kClassBlueSmall : kClassRedSmall;
-      d.conf = std::max(0.f, std::min(1.f, c.armor.score));
+      d.class_id = class_id;
+      d.conf = std::max(0.f, std::min(1.f, c.score));
       float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
       for (int k = 0; k < 4; ++k) {
-        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.armor.quad[k].x));
-        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.armor.quad[k].y));
+        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.quad[k].x));
+        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.quad[k].y));
         xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
         ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
       }
