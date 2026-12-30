@@ -58,6 +58,8 @@ ap.add_argument("--save-cache", action="store_true", help="建好后存成 .blen
 ap.add_argument("--armor-model", default="",
                 help="替换装甲板模型：.blend（含前/右/后/左装甲板四个对象）或建模脚本；默认内置 Text")
 ap.add_argument("--cache", default="", help="缓存 .blend 路径（通常由 sim.py 传）")
+ap.add_argument("--live", action="store_true",
+                help="实时持续渲染：不写关键帧、不累积 ground_truth 列表，逐帧按 t 直接设置姿态和灯光并写 frame/gt；与 sim.py --live 配合")
 ap.add_argument("--blur", type=float, default=0.5,
                 help="运动模糊的快门比例，0 = 关；0.5 就是半个帧周期")
 ap.add_argument("--light-hz", type=float, default=0.0,
@@ -244,7 +246,8 @@ except Exception:
 
 # 运动模糊：EEVEE 的 motion blur 依赖**场景动画**（关键帧），
 # 所以下面渲染循环里要先把每帧姿态写成关键帧，再 frame_set + 渲染。
-if a.blur > 0:
+# 实时模式不写关键帧，运动模糊拿不到帧内速度，直接关掉。
+if a.blur > 0 and not a.live:
     SC.render.use_motion_blur = True
     SC.render.motion_blur_shutter = float(a.blur)
     for attr, val in (("motion_blur_steps", 8), ("motion_blur_max", 64)):
@@ -562,7 +565,7 @@ except Exception:
 
 dt = 1.0 / a.fps
 SC.frame_start = 0
-SC.frame_end = a.frames - 1
+SC.frame_end = max(0, a.frames - 1)
 
 # ---------------------------------------------------------------- 平动的轨迹
 # 平动要在**画面能看见的范围**里前后左右依次走。
@@ -601,7 +604,7 @@ def path_at(s):
     return (-AX, D_FAR - s)              # 左边：往前
 
 
-for i in range(a.frames):
+for i in (range(a.frames) if not a.live else ()):
     t = a.t0 + i * dt
     do_spin = a.motion in ("spin", "spin+translate")
     do_move = a.motion in ("translate", "spin+translate")
@@ -627,16 +630,54 @@ if a.motion in ("translate", "spin+translate"):
 if bg_lights:
     per = 1.0 / a.light_hz
     for lo, base, k in bg_lights:
-        for i in range(a.frames):
+        for i in (range(a.frames) if not a.live else ()):
             t = i * dt
             phase = math.sin(2 * math.pi * t / per + k * 1.7)
             lo.data.energy = max(0.0, base * (1.0 + a.light_amp * phase))
             lo.data.keyframe_insert("energy", frame=i)
 
 # ---------------------------------------------------------------- 渲染循环
+def write_json_atomic(path, obj):
+    """先写 .tmp 再 os.replace，sim.py 不会读到写了一半的 gt。"""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
 gt = []
-for i in range(a.frames):
+live_frames = (a.frames if a.frames > 0 else None) if a.live else None
+i = 0
+while True:
+    if a.live:
+        if live_frames is not None and i >= live_frames:
+            break
+    elif i >= a.frames:
+        break
     t = a.t0 + i * dt
+    if a.live:
+        # 实时模式：每帧直接按 t 算姿态和灯光，不插关键帧、不保留历史 gt 列表
+        if a.motion in ("spin", "spin+translate"):
+            car.rotation_euler = (0.0, 0.0, math.radians(a.speed * t))
+        else:
+            car.rotation_euler = (0.0, 0.0, 0.0)
+        if a.motion in ("translate", "spin+translate"):
+            x_off, d = path_at(a.trans_speed * t if a.motion == "spin+translate"
+                               else a.speed * t)
+        else:
+            x_off, d = 0.0, a.dist
+        car.location = (x_off - cx, (d - a.dist) - cy, -cz)
+        if bg_lights:
+            per = 1.0 / a.light_hz
+            tt = i * dt
+            for lo, base, k in bg_lights:
+                phase = math.sin(2 * math.pi * tt / per + k * 1.7)
+                lo.data.energy = max(0.0, base * (1.0 + a.light_amp * phase))
     SC.frame_set(i)
     bpy.context.view_layer.update()
 
@@ -668,27 +709,37 @@ for i in range(a.frames):
             "center_cam": [round(float(v), 5) for v in cp.mean(axis=0)],
         })
 
-    gt.append({"frame": i, "t": round(t, 4),
-               "yaw_deg": round(math.degrees(car.rotation_euler.z), 2),
-               "plates": plates_gt})
+    entry = {"frame": i, "t": round(t, 4),
+             "yaw_deg": round(math.degrees(car.rotation_euler.z), 2),
+             "plates": plates_gt}
+    if not a.live:
+        gt.append(entry)
 
     SC.render.filepath = os.path.join(OUT, "frames", "frame_%06d.png" % i)
     bpy.ops.render.render(write_still=True)
 
-    # 逐帧写一个小真值文件，这样 sim.py 可以"边渲边读边显示"
-    with open(os.path.join(OUT, "gt", "frame_%06d.json" % i), "w",
-              encoding="utf-8") as f:
-        json.dump({"width": W, "height": H, "fx": FX, "fy": FY,
-                   "cx": CX, "cy": CY, "fps": a.fps, "frame": gt[-1]},
-                  f, ensure_ascii=False)
+    frame_doc = {"width": W, "height": H, "fx": FX, "fy": FY,
+                 "cx": CX, "cy": CY, "fps": a.fps, "frame": entry}
+    gt_path = os.path.join(OUT, "gt", "frame_%06d.json" % i)
+    if a.live:
+        write_json_atomic(gt_path, frame_doc)
+    else:
+        # 逐帧写一个小真值文件，这样 sim.py 可以"边渲边读边显示"
+        with open(gt_path, "w", encoding="utf-8") as f:
+            json.dump(frame_doc, f, ensure_ascii=False)
+    i += 1
 
-with open(os.path.join(OUT, "ground_truth.json"), "w", encoding="utf-8") as f:
-    json.dump({"width": W, "height": H, "fx": FX, "fy": FY, "cx": CX, "cy": CY,
-               "fps": a.fps, "motion": a.motion, "speed": a.speed, "t0": a.t0,
-               "frames": gt}, f, ensure_ascii=False, indent=1)
+if not a.live:
+    with open(os.path.join(OUT, "ground_truth.json"), "w", encoding="utf-8") as f:
+        json.dump({"width": W, "height": H, "fx": FX, "fy": FY,
+                   "cx": CX, "cy": CY, "fps": a.fps, "motion": a.motion,
+                   "speed": a.speed, "t0": a.t0, "frames": gt}, f, ensure_ascii=False, indent=1)
 
 if a.save_cache and not CACHED:
     bpy.ops.wm.save_as_mainfile(filepath=BLEND_CACHE)
     print("CACHED %s" % BLEND_CACHE)
 
-print("SIMDONE %d 帧 %s %.1f → %s" % (a.frames, a.motion, a.speed, OUT))
+if a.live:
+    print("SIMDONE %d 帧 %s %.1f → %s（实时）" % (i, a.motion, a.speed, OUT))
+else:
+    print("SIMDONE %d 帧 %s %.1f → %s" % (a.frames, a.motion, a.speed, OUT))

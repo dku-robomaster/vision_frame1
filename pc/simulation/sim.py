@@ -37,21 +37,43 @@ WIN = "RM 仿真"
 PLATE_PHI_OFFSET = [0.0, 270.0, 180.0, 90.0]
 
 
-_CHILD = {"proc": None}
+_CHILD = {"procs": []}
+
+
+def _track_proc(p):
+    if p is not None:
+        _CHILD["procs"].append(p)
+    return p
+
+
+def _kill_proc(p):
+    """停掉一个子进程；Windows 上连同它启动的子进程一起杀（cmd 包装的 .cmd / shell 命令）。"""
+    if p is None or p.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True, timeout=15)
+        else:
+            p.terminate()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    if p.poll() is None:
+        try:
+            p.kill()
+        except Exception:
+            pass
 
 
 def _kill_child():
-    p = _CHILD.get("proc")
-    if p is not None and p.poll() is None:
-        try:
-            p.terminate()
-            p.wait(timeout=3)
-        except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
-        _CHILD["proc"] = None
+    procs = list(_CHILD.get("procs") or [])
+    _CHILD["procs"] = []
+    for p in procs:
+        _kill_proc(p)
 
 
 atexit.register(_kill_child)
@@ -328,6 +350,25 @@ def match(dets, gts):
     return pairs
 
 
+class _LiveDets(object):
+    """实时模式的检测来源：按帧号读外部命令写进 <out>/dets_live/frame_%06d.json 的结果。"""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def get(self, idx, default=None):
+        p = os.path.join(self.folder, "frame_%06d.json" % idx)
+        try:
+            with open(p, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if int(doc.get("frame", idx)) != idx:
+                return default
+            ds = doc.get("detections")
+            return ds if isinstance(ds, list) else default
+        except Exception:
+            return default
+
+
 def run_external(cmd, fdir, out):
     """按 protocol.md 的**文件协议**跑外部视觉框架，读回 dets.json。
 
@@ -446,6 +487,9 @@ def main():
     ap.add_argument("--our-color", default=None, choices=["red", "blue"])
     ap.add_argument("--cmd", default="__ours__",
                     help="外部视觉框架命令；默认用我们自己的 YOLO；传 \"\" 关掉检测")
+    ap.add_argument("--live", action="store_true",
+                    help="实时流模式：Blender 持续渲染，外部 --cmd 只启动一次并逐帧写 <out>\\dets_live\\frame_%%06d.json；"
+                         "只配合外部 --cmd 用（批量文件协议的命令需支持 --live 或读 RM_SIM_LIVE=1，例如 owl_sim_bridge.py）")
     ap.add_argument("--v0", type=float, default=22.0)
     ap.add_argument("--no-shot", action="store_true")
     ap.add_argument("--no-aim", action="store_true",
@@ -461,6 +505,10 @@ def main():
 
     if a.fast:
         a.width, a.height = 640, 480
+    if a.live and (not a.cmd or a.cmd.strip() in ("", "__ours__")):
+        print("--live 只能配合外部检测命令 --cmd 使用，例如：\n"
+              "  python pc\\simulation\\sim.py --live --fast --cmd \"python pc\\simulation\\owl_sim_bridge.py --frames {frames} --out {out}\"")
+        return 2
 
     if a.armor_model:
         a.armor_model = os.path.abspath(a.armor_model)
@@ -475,36 +523,44 @@ def main():
             if f.endswith((".png", ".json")):
                 os.remove(os.path.join(d, f))
 
-        try:
-            import cv2
-            import glob as _g
-            cands = _g.glob(os.path.join(ROOT, "pc", "data", "上交视频", "*.mp4"))
-            if cands:
-                # 挑**最亮**的一帧当背景：原来固定取第 120 帧，实测那一帧
-                # mean=8.4（几乎是纯黑），而训练集照片 mean=73.6，
-                # 于是装甲板看起来"亮得和背景不相称"，模型也更难认。
-                cap = cv2.VideoCapture(cands[0])
-                best, best_m = None, -1.0
-                try:
-                    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                except Exception:
-                    total = 600
-                for _i in range(0, max(60, min(total, 1500)), 15):
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, _i)
-                    okb, frm = cap.read()
-                    if okb and frm is not None:
-                        m = float(frm.mean())
-                        if m > best_m:
-                            best, best_m = frm, m
-                cap.release()
-                frame, okb = best, best is not None
-                if okb and frame is not None:
-                    bp = os.path.join(out, "backdrop.png")
-                    cv2.imencode(".png", frame)[1].tofile(bp)
-                    print("背景板：%s（第 %d 帧附近最亮，mean=%.1f）"
-                          % (os.path.basename(cands[0]), _i, best_m))
-        except Exception as e:
-            print("背景板准备失败：%s" % e)
+    ldir = os.path.join(out, "dets_live")
+    if a.live:
+        # 实时模式的逐帧检测结果由外部命令写进来；先清掉上一轮残留，避免新帧配上旧检测
+        os.makedirs(ldir, exist_ok=True)
+        for f in os.listdir(ldir):
+            if f.endswith((".json", ".tmp")):
+                os.remove(os.path.join(ldir, f))
+
+    try:
+        import cv2
+        import glob as _g
+        cands = _g.glob(os.path.join(ROOT, "pc", "data", "上交视频", "*.mp4"))
+        if cands:
+            # 挑**最亮**的一帧当背景：原来固定取第 120 帧，实测那一帧
+            # mean=8.4（几乎是纯黑），而训练集照片 mean=73.6，
+            # 于是装甲板看起来"亮得和背景不相称"，模型也更难认。
+            cap = cv2.VideoCapture(cands[0])
+            best, best_m = None, -1.0
+            try:
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            except Exception:
+                total = 600
+            for _i in range(0, max(60, min(total, 1500)), 15):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, _i)
+                okb, frm = cap.read()
+                if okb and frm is not None:
+                    m = float(frm.mean())
+                    if m > best_m:
+                        best, best_m = frm, m
+            cap.release()
+            frame, okb = best, best is not None
+            if okb and frame is not None:
+                bp = os.path.join(out, "backdrop.png")
+                cv2.imencode(".png", frame)[1].tofile(bp)
+                print("背景板：%s（第 %d 帧附近最亮，mean=%.1f）"
+                      % (os.path.basename(cands[0]), _i, best_m))
+    except Exception as e:
+        print("背景板准备失败：%s" % e)
 
     kill_stale_blender()
     blender = find_blender(a.blender)
@@ -581,7 +637,368 @@ def main():
     batch_no = 0
     gt_hist = []
     ext_dets = None
+    ext_source = None
     last_lead = None
+
+
+    def process_frame(shown, t_batch):
+        """处理一帧已渲染好的图（含 ext_source 的检测结果），叠加、打分、显示。
+        返回 True=处理过，False=读图/真值失败跳过，"quit"=用户按了 ESC/Q。"""
+        nonlocal total_shown, last_lead, vw, gt_hist
+        raw = rd_rgba(os.path.join(fdir, "frame_%06d.png" % shown))
+        if raw is None:
+            return False
+        img = raw[:, :, :3] if raw.shape[2] == 4 else raw
+        try:
+            gj = json.load(open(os.path.join(gdir, "frame_%06d.json" % shown),
+                                encoding="utf-8"))
+        except Exception:
+            return False
+        fr = gj["frame"]
+        gt_hist.append(fr)
+        if len(gt_hist) > 400:
+            gt_hist = gt_hist[-400:]
+        K = np.array([[gj["fx"], 0, gj["cx"]], [0, gj["fy"], gj["cy"]], [0, 0, 1]],
+                     np.float64)
+        vis = img.copy()
+        gts = [p for p in (fr.get("plates") or []) if p.get("visible", True)]
+        st["n_gt"] += len(gts)
+
+        for g in gts:
+            cv2.polylines(vis, [order_quad(g["corners_px"]).astype(np.int32)],
+                          True, (255, 120, 0), 1)
+        if gts:
+            # 取**最大的**短边：最正对的那块板才是检测器实际要看的尺寸。
+            # 取最小值的话，永远侧对着的那块板（10 px）会一直触发"目标太小"的警告。
+            st["short"].append(max(float(g.get("short_px", 0.0)) for g in gts))
+            if len(st["short"]) > 200:
+                st["short"] = st["short"][-200:]
+
+        # ---- 检测（每一帧都做）----
+        if det is not None:
+            dets = det.detect(img)
+            if enemy_prefix:
+                dets = [d for d in dets if d["class"].startswith(enemy_prefix)]
+        elif ext_source is not None:
+            dets = list(ext_source.get(shown, []) or [])
+        else:
+            dets = []
+
+        # ---- 尺寸过滤（和 jetson/include/armor_filter.hpp 同一套判据）----
+        # 目标转起来以后误检的特征很稳定：两条灯条不等长、不平行、角点顺序错。
+        # 容差是从训练集 13506 个标注框实测出来的，不是拍脑袋。
+        kept = []
+        for d in dets:
+            q = np.asarray(d["corners"], np.float32).reshape(4, 2)
+            ok, why = filt.check_quad(q, filt_cfg)
+            if ok:
+                kept.append(d)
+            else:
+                st["rej"][why] = st["rej"].get(why, 0) + 1
+        n_raw = len(dets)
+        dets = kept
+        st["n_raw"] += n_raw
+
+        # ---- 每个检测做 PnP，顺便把观测喂给框架自己的 EKF ----
+        poses = {}
+        obs = []
+        for di, dd in enumerate(dets):
+            q = order_quad(dd["corners"])
+            pose = solve_pnp(q, K, armor_w, armor_h)
+            if pose is None:
+                continue
+            poses[di] = pose
+            # 板相对车体的角度偏移（0/90/180/270）。
+            # 仿真里四块板长得一样（都是数字 3），检测器分不出是哪一块；
+            # 靠**底盘姿态**（odometry，真实系统里来自 IMU）折算。
+            rel = math.degrees(pose["yaw_rad"]) + float(fr.get("yaw_deg", 0.0)) - 180.0
+            off = round(rel / 90.0) * 90.0 % 360.0
+            obs.append({"pos": [float(v) for v in pose["pos"]],
+                        "yaw_rad": float(pose["yaw_rad"]),
+                        "phi_offset": math.radians(off)})
+
+        ekf_state = None
+        if ekf is not None and obs:
+            ekf_state = ekf.step(fr["t"] * 1000.0, obs)
+
+        # EKF 现在锁的是哪一块板（用它的 phi_offset 反查）——
+        # 算预测误差时必须对同一块板，否则换板瞬间会凭空多出几十毫米。
+        track_idx = None
+        if ekf_state and ekf_state.get("initialized"):
+            off_deg = float(ekf_state.get("phi_offset_deg", 0.0)) % 360.0
+            best = min(range(len(PLATE_PHI_OFFSET)),
+                       key=lambda i: abs(((PLATE_PHI_OFFSET[i] - off_deg + 180.0)
+                                          % 360.0) - 180.0))
+            if abs(((PLATE_PHI_OFFSET[best] - off_deg + 180.0) % 360.0) - 180.0) < 20.0:
+                track_idx = best
+
+        pairs = match(dets, gts) if (dets and gts) else []
+        st["n_hit"] += len(pairs)
+        # 没对上真值的检测也要画出来（品红）。以前只画匹配上的那些，
+        # 于是"检出了但没落到真值 150 px 以内"在屏幕上完全看不见，
+        # 左上角那个 det 统计的又是匹配数——看起来就像根本不检测。
+        matched = set(di for _, di in pairs)
+        for di, dd in enumerate(dets):
+            if di in matched:
+                continue
+            q = order_quad(dd["corners"])
+            cv2.polylines(vis, [q.astype(np.int32)], True, (255, 0, 255), 1)
+            cv2.putText(vis, "%s %.2f" % (dd.get("class", "?"), dd.get("confidence", 0)),
+                        tuple((q[0] + np.array([0, -8])).astype(int)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
+        for gi, di in pairs:
+            g, dd = gts[gi], dets[di]
+            q = order_quad(dd["corners"])
+            e = float(np.linalg.norm(q - order_quad(g["corners_px"]), axis=1).mean())
+            st["cerr"].append(e)
+            cv2.polylines(vis, [q.astype(np.int32)], True, (0, 255, 0), 2)
+            for pt in q:
+                cv2.circle(vis, tuple(pt.astype(int)), 3, (0, 255, 255), -1)
+            cv2.putText(vis, "%s %.2f" % (dd.get("class", "?"), dd.get("confidence", 0)),
+                        tuple((q[0] + np.array([0, -8])).astype(int)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            pose = poses.get(di)
+            if pose is None:
+                continue
+            st["derr"].append(pose["dist"] - float(np.linalg.norm(g["center_cam"])))
+            # 检测出来的板心（现在）：白点
+            pc = proj(K, pose["pos"])
+            if pc:
+                cv2.circle(vis, pc, 4, (255, 255, 255), -1)
+
+            if solver:
+                try:
+                    # ① 先按"现在看到的位置"解一次弹道，拿到**飞行时间**
+                    sol0 = solver.solve(pose["pos"], v0=a.v0)
+                    flight_ms = float(sol0.get("hit_time_ms", 0.0)) if sol0.get("ok") else 0.0
+                    target = pose["pos"]
+                    # ② 提前量 = 飞行时间 + 系统延迟（视觉+通信），让 EKF
+                    #    预测"炮弹到达时板在哪"
+                    if ekf_state is not None and ekf_state.get("initialized"):
+                        st2 = ekf.step(fr["t"] * 1000.0, obs,
+                                       lead_ms=flight_ms + delays_ms,
+                                       predict_only=True)
+                        if st2 and st2.get("initialized"):
+                            target = np.array(st2["armor"], np.float64)
+                    # ③ 用预测位置重新解弹道 —— 绿环就是**预测的弹点**
+                    sol = solver.solve(target, v0=a.v0)
+                    if sol.get("ok"):
+                        cp = proj(K, sol["cross"])
+                        if cp:
+                            cv2.line(vis, (cp[0] - 8, cp[1]), (cp[0] + 8, cp[1]), (0, 0, 255), 2)
+                            cv2.line(vis, (cp[0], cp[1] - 8), (cp[0], cp[1] + 8), (0, 0, 255), 2)
+                            cv2.putText(vis, "cur", (cp[0] + 10, cp[1] + 4),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+                        rp = proj(K, sol["ring"])
+                        if rp:
+                            cv2.circle(vis, rp, 9, (0, 255, 0), 2)
+                            cv2.putText(vis, "aim", (rp[0] + 12, rp[1] + 4),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+                        pts = [proj(K, x) for x in sol["traj"]]
+                        pts = [x for x in pts if x]
+                        if len(pts) > 1:
+                            cv2.polylines(vis, [np.array(pts, np.int32)], False,
+                                          (0, 220, 255), 1)
+                        # 提前量：让面板能直接看出"绿圈为什么在那边"
+                        last_lead = (flight_ms + delays_ms,
+                                     float(target[0]) - float(pose["pos"][0]))
+                        # 从当前板心画一条箭头到预测板心
+                        p_now = proj(K, pose["pos"])
+                        p_new = proj(K, target)
+                        if p_now and p_new:
+                            cv2.arrowedLine(vis, p_now, p_new, (0, 255, 255), 1,
+                                            tipLength=0.25)
+                        # 预测误差：弹着点 vs 那一刻板的真实位置。
+                        # 必须对**同一块板**：四块板都在转，用"最近的那块"当真值
+                        # 会在换板时对错对象，误差凭空多几十毫米。
+                        tc = true_center(gt_hist, fr["t"] + (sol["hit_time_ms"] + delays_ms) / 1000.0,
+                                         track_idx)
+                        if os.environ.get("RM_SIM_DEBUG"):
+                            print("t=%.2f yaw=%+.0f 检测(%s %.2f) PnP中心=(%.2f,%.2f,%.2f) "
+                                  "EKFω=%+.0f°/s 预测板心=(%.2f,%.2f,%.2f) "
+                                  "flight=%.0fms lead=%.0fms 真值板心=%s"
+                                  % (fr["t"], fr.get("yaw_deg", 0), dd.get("class", "?"),
+                                     dd.get("confidence", 0),
+                                     pose["pos"][0], pose["pos"][1], pose["pos"][2],
+                                     (ekf_state or {}).get("omega_deg", 0.0),
+                                     target[0], target[1], target[2],
+                                     flight_ms, flight_ms + delays_ms,
+                                     "-" if tc is None else
+                                     "(%.2f,%.2f,%.2f)" % (tc[0], tc[1], tc[2])))
+                        if tc is not None:
+                            err = float(np.linalg.norm(np.array(sol["traj"][-1]) - tc))
+                            st["miss"].append(err)
+                            st["pred"].append(err)
+                except Exception:
+                    pass
+
+        # ---- 屏幕面板 ----
+        total_shown += 1
+        el = time.time() - t_batch
+        n_vis = len(gts)
+        lines = ["frame %d  yaw %.0f  t=%.1fs" % (total_shown, fr.get("yaw_deg", 0), fr["t"]),
+                 "det %d  match %d/%d  visible %d"
+                 % (len(dets), st["n_hit"], st["n_gt"], n_vis)]
+        if n_vis == 0:
+            lines.append("no plate facing camera")
+        if st["short"]:
+            sp = float(np.mean(st["short"][-10:]))
+            if sp < 25.0:
+                lines.append("目标只有 %.0f px：这个模型约 40 px 以下认不出，把 --dist 调小"
+                             % sp)
+        if st["cerr"]:
+            lines.append("corner %.1f px" % float(np.mean(st["cerr"][-6:])))
+        if st["derr"]:
+            lines.append("dist %+.0f mm" % (float(np.mean(st["derr"][-6:])) * 1000))
+        if st["miss"]:
+            lines.append("预测弹点误差 %.0f mm" % (float(np.mean(st["miss"][-6:])) * 1000))
+        if last_lead is not None:
+            lines.append("提前 %.0f ms  预测位移 %+.0f mm（右为正）"
+                         % (last_lead[0], last_lead[1] * 1000))
+        if st["rej"]:
+            lines.append("尺寸过滤剔除 %d（%s）"
+                         % (sum(st["rej"].values()),
+                            " ".join("%s×%d" % (k, v) for k, v in sorted(st["rej"].items()))))
+        lines.append("%.1f fps" % (total_shown / max(0.1, el)))
+        for i, s in enumerate(lines):
+            cv2.putText(vis, s, (10, 28 + i * 24), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65, (0, 255, 0), 2)
+
+        if a.video:
+            if vw is None:
+                vw = cv2.VideoWriter(a.video, cv2.VideoWriter_fourcc(*"mp4v"), 30,
+                                     (img.shape[1], img.shape[0]))
+            vw.write(vis)
+        if not a.no_window:
+            cv2.imshow(WIN, vis)
+            if cv2.waitKey(1) & 0xFF in (27, ord("q")):
+                return "quit"
+        return True
+
+
+    if a.live:
+        # 实时模式：Blender 只启一次持续渲染，外部命令只启一次、边收帧边写 dets_live
+        live_cmd = ext_cmd.replace("{frames}", fdir).replace("{out}", out)
+        env = os.environ.copy()
+        env["RM_SIM_LIVE"] = "1"
+        env["RM_SIM_LIVE_FRAMES"] = str(max(0, a.frames))
+        env.setdefault("PYTHONUNBUFFERED", "1")
+        print("实时模式：Blender 持续渲染 + 外部检测流（--batch 忽略；%s）" % (
+            "跑满 %d 帧后结束" % a.frames if a.frames > 0 else "一直跑到 ESC/Q 或 Ctrl+C"))
+        print("实时外部框架：%s" % live_cmd)
+        t_live_start = time.time()
+        log = open(os.path.join(out, "render.log"), "wb")
+        try:
+            bridge_proc = _track_proc(subprocess.Popen(live_cmd, shell=True, cwd=ROOT, env=env))
+            bcmd = [blender, "--background", "--factory-startup",
+                    "--python", os.path.join(HERE, "scene.py"), "--",
+                    "--motion", a.motion, "--speed", str(a.speed),
+                    "--frames", str(max(0, a.frames)), "--dist", str(a.dist),
+                    "--width", str(a.width), "--height", str(a.height),
+                    "--blur", str(a.blur), "--light-hz", str(a.light_hz),
+                    "--engine", a.engine, "--samples", str(a.samples),
+                    "--t0", str(t0), "--out", out, "--live"]
+            if a.rebuild:
+                bcmd.append("--rebuild")
+            if a.armor_model:
+                bcmd += ["--armor-model", a.armor_model]
+            bcmd += ["--cache", cache]
+            if save_cache:
+                bcmd.append("--save-cache")
+            blender_proc = _track_proc(subprocess.Popen(bcmd, stdout=log, stderr=subprocess.STDOUT))
+            print("Blender 启动中（PID %d），桥接进程 PID %d；等第一帧检测结果回来就开窗口…"
+                  % (blender_proc.pid, bridge_proc.pid))
+            ext_source = _LiveDets(ldir)
+            shown = -1
+            blender_rc = None
+            bridge_rc = None
+            last_wait_note = time.time()
+            while True:
+                # 把已经同时有 png + gt + dets_live 的帧按顺序立即处理掉
+                while True:
+                    nxt = shown + 1
+                    if a.frames > 0 and nxt >= a.frames:
+                        break
+                    if not (os.path.exists(os.path.join(fdir, "frame_%06d.png" % nxt)) and
+                            os.path.exists(os.path.join(gdir, "frame_%06d.json" % nxt)) and
+                            os.path.exists(os.path.join(ldir, "frame_%06d.json" % nxt))):
+                        break
+                    shown = nxt
+                    r = process_frame(shown, t_live_start)
+                    if r == "quit":
+                        print("实时模式：按了 ESC/Q，退出（已显示 %d 帧）" % total_shown)
+                        _kill_child()
+                        if log is not None and not log.closed:
+                            log.close()
+                        return finish(st, vw, a, wait_key=False)
+                if a.frames > 0 and shown >= a.frames - 1:
+                    break
+                if blender_proc.poll() is not None and blender_rc is None:
+                    blender_rc = blender_proc.returncode
+                if bridge_proc.poll() is not None and bridge_rc is None:
+                    bridge_rc = bridge_proc.returncode
+                if blender_rc is not None:
+                    if blender_rc != 0:
+                        raise RuntimeError("Blender 异常退出（code %d），已显示 %d 帧；看 %s"
+                                           % (blender_rc, total_shown, os.path.join(out, "render.log")))
+                    if a.frames <= 0:
+                        raise RuntimeError("Blender 无限模式意外退出（code 0），已显示 %d 帧" % total_shown)
+                if bridge_rc is not None:
+                    if bridge_rc != 0:
+                        raise RuntimeError("外部检测进程异常退出（code %d），已显示 %d 帧"
+                                           % (bridge_rc, total_shown))
+                    if a.frames <= 0:
+                        raise RuntimeError("外部检测进程无限模式意外退出（code 0），已显示 %d 帧" % total_shown)
+                if blender_rc is not None and bridge_rc is not None and shown < a.frames - 1:
+                    raise RuntimeError("Blender 和外部检测进程都已退出，只处理了 %d/%d 帧"
+                                       % (total_shown, a.frames))
+                # 没有新帧：等几 ms；窗口已经出现时顺手响应 ESC/Q
+                if not a.no_window and total_shown > 0:
+                    if cv2.waitKey(1) & 0xFF in (27, ord("q")):
+                        print("实时模式：按了 ESC/Q，退出（已显示 %d 帧）" % total_shown)
+                        _kill_child()
+                        if log is not None and not log.closed:
+                            log.close()
+                        return finish(st, vw, a, wait_key=False)
+                now = time.time()
+                if total_shown == 0 and now - last_wait_note > 5.0:
+                    last_wait_note = now
+                    print("等待第一帧检测结果…已等 %.0f s（Blender %s，桥接 %s）" % (
+                        now - t_live_start,
+                        "运行中" if blender_proc.poll() is None else "已退出",
+                        "运行中" if bridge_proc.poll() is None else "已退出"))
+                time.sleep(0.003)
+            # 有限帧全部处理完
+            el = time.time() - t_live_start
+            print("实时模式：%d 帧全部处理完，用时 %.1f s（%.1f fps）" % (
+                total_shown, el, total_shown / max(0.1, el)))
+            for p in (bridge_proc, blender_proc):
+                if p is not None and p.poll() is None:
+                    try:
+                        p.wait(timeout=2.0)
+                    except Exception:
+                        pass
+            _kill_child()
+            if log is not None and not log.closed:
+                log.close()
+            return finish(st, vw, a)
+        except KeyboardInterrupt:
+            print("\n实时模式：收到 Ctrl+C，清理 Blender 和桥接进程…")
+            _kill_child()
+            if log is not None and not log.closed:
+                log.close()
+            try:
+                finish(st, vw, a, wait_key=False)
+            except Exception:
+                pass
+            return 130
+        except Exception as e:
+            print("实时模式出错：%s" % e)
+            _kill_child()
+            if log is not None and not log.closed:
+                log.close()
+            return 1
+
 
     while True:
         batch_no += 1
@@ -607,8 +1024,7 @@ def main():
         if save_cache:
             cmd.append("--save-cache")
         log = open(os.path.join(out, "render.log"), "wb")
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
-        _CHILD["proc"] = proc
+        proc = _track_proc(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT))
         save_cache = False
 
         shown = -1
@@ -621,6 +1037,7 @@ def main():
             _kill_child()
             proc = None
             ext_dets = run_external(ext_cmd, fdir, out)
+            ext_source = ext_dets
         while True:
             nxt = None
             for i in range(shown + 1, n_frames):
@@ -634,237 +1051,12 @@ def main():
                 time.sleep(0.01)
                 continue
             shown = nxt
-            raw = rd_rgba(os.path.join(fdir, "frame_%06d.png" % shown))
-            if raw is None:
-                continue
-            img = raw[:, :, :3] if raw.shape[2] == 4 else raw
-            try:
-                gj = json.load(open(os.path.join(gdir, "frame_%06d.json" % shown),
-                                    encoding="utf-8"))
-            except Exception:
-                continue
-            fr = gj["frame"]
-            gt_hist.append(fr)
-            if len(gt_hist) > 400:
-                gt_hist = gt_hist[-400:]
-            K = np.array([[gj["fx"], 0, gj["cx"]], [0, gj["fy"], gj["cy"]], [0, 0, 1]],
-                         np.float64)
-            vis = img.copy()
-            gts = [p for p in (fr.get("plates") or []) if p.get("visible", True)]
-            st["n_gt"] += len(gts)
-
-            for g in gts:
-                cv2.polylines(vis, [order_quad(g["corners_px"]).astype(np.int32)],
-                              True, (255, 120, 0), 1)
-            if gts:
-                # 取**最大的**短边：最正对的那块板才是检测器实际要看的尺寸。
-                # 取最小值的话，永远侧对着的那块板（10 px）会一直触发"目标太小"的警告。
-                st["short"].append(max(float(g.get("short_px", 0.0)) for g in gts))
-                if len(st["short"]) > 200:
-                    st["short"] = st["short"][-200:]
-
-            # ---- 检测（每一帧都做）----
-            if det is not None:
-                dets = det.detect(img)
-                if enemy_prefix:
-                    dets = [d for d in dets if d["class"].startswith(enemy_prefix)]
-            elif ext_dets is not None:
-                dets = list(ext_dets.get(shown, []))
-            else:
-                dets = []
-
-            # ---- 尺寸过滤（和 jetson/include/armor_filter.hpp 同一套判据）----
-            # 目标转起来以后误检的特征很稳定：两条灯条不等长、不平行、角点顺序错。
-            # 容差是从训练集 13506 个标注框实测出来的，不是拍脑袋。
-            kept = []
-            for d in dets:
-                q = np.asarray(d["corners"], np.float32).reshape(4, 2)
-                ok, why = filt.check_quad(q, filt_cfg)
-                if ok:
-                    kept.append(d)
-                else:
-                    st["rej"][why] = st["rej"].get(why, 0) + 1
-            n_raw = len(dets)
-            dets = kept
-            st["n_raw"] += n_raw
-
-            # ---- 每个检测做 PnP，顺便把观测喂给框架自己的 EKF ----
-            poses = {}
-            obs = []
-            for di, dd in enumerate(dets):
-                q = order_quad(dd["corners"])
-                pose = solve_pnp(q, K, armor_w, armor_h)
-                if pose is None:
-                    continue
-                poses[di] = pose
-                # 板相对车体的角度偏移（0/90/180/270）。
-                # 仿真里四块板长得一样（都是数字 3），检测器分不出是哪一块；
-                # 靠**底盘姿态**（odometry，真实系统里来自 IMU）折算。
-                rel = math.degrees(pose["yaw_rad"]) + float(fr.get("yaw_deg", 0.0)) - 180.0
-                off = round(rel / 90.0) * 90.0 % 360.0
-                obs.append({"pos": [float(v) for v in pose["pos"]],
-                            "yaw_rad": float(pose["yaw_rad"]),
-                            "phi_offset": math.radians(off)})
-
-            ekf_state = None
-            if ekf is not None and obs:
-                ekf_state = ekf.step(fr["t"] * 1000.0, obs)
-
-            # EKF 现在锁的是哪一块板（用它的 phi_offset 反查）——
-            # 算预测误差时必须对同一块板，否则换板瞬间会凭空多出几十毫米。
-            track_idx = None
-            if ekf_state and ekf_state.get("initialized"):
-                off_deg = float(ekf_state.get("phi_offset_deg", 0.0)) % 360.0
-                best = min(range(len(PLATE_PHI_OFFSET)),
-                           key=lambda i: abs(((PLATE_PHI_OFFSET[i] - off_deg + 180.0)
-                                              % 360.0) - 180.0))
-                if abs(((PLATE_PHI_OFFSET[best] - off_deg + 180.0) % 360.0) - 180.0) < 20.0:
-                    track_idx = best
-
-            pairs = match(dets, gts) if (dets and gts) else []
-            st["n_hit"] += len(pairs)
-            # 没对上真值的检测也要画出来（品红）。以前只画匹配上的那些，
-            # 于是"检出了但没落到真值 150 px 以内"在屏幕上完全看不见，
-            # 左上角那个 det 统计的又是匹配数——看起来就像根本不检测。
-            matched = set(di for _, di in pairs)
-            for di, dd in enumerate(dets):
-                if di in matched:
-                    continue
-                q = order_quad(dd["corners"])
-                cv2.polylines(vis, [q.astype(np.int32)], True, (255, 0, 255), 1)
-                cv2.putText(vis, "%s %.2f" % (dd.get("class", "?"), dd.get("confidence", 0)),
-                            tuple((q[0] + np.array([0, -8])).astype(int)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 255), 1)
-            for gi, di in pairs:
-                g, dd = gts[gi], dets[di]
-                q = order_quad(dd["corners"])
-                e = float(np.linalg.norm(q - order_quad(g["corners_px"]), axis=1).mean())
-                st["cerr"].append(e)
-                cv2.polylines(vis, [q.astype(np.int32)], True, (0, 255, 0), 2)
-                for pt in q:
-                    cv2.circle(vis, tuple(pt.astype(int)), 3, (0, 255, 255), -1)
-                cv2.putText(vis, "%s %.2f" % (dd.get("class", "?"), dd.get("confidence", 0)),
-                            tuple((q[0] + np.array([0, -8])).astype(int)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                pose = poses.get(di)
-                if pose is None:
-                    continue
-                st["derr"].append(pose["dist"] - float(np.linalg.norm(g["center_cam"])))
-                # 检测出来的板心（现在）：白点
-                pc = proj(K, pose["pos"])
-                if pc:
-                    cv2.circle(vis, pc, 4, (255, 255, 255), -1)
-
-                if solver:
-                    try:
-                        # ① 先按"现在看到的位置"解一次弹道，拿到**飞行时间**
-                        sol0 = solver.solve(pose["pos"], v0=a.v0)
-                        flight_ms = float(sol0.get("hit_time_ms", 0.0)) if sol0.get("ok") else 0.0
-                        target = pose["pos"]
-                        # ② 提前量 = 飞行时间 + 系统延迟（视觉+通信），让 EKF
-                        #    预测"炮弹到达时板在哪"
-                        if ekf_state is not None and ekf_state.get("initialized"):
-                            st2 = ekf.step(fr["t"] * 1000.0, obs,
-                                           lead_ms=flight_ms + delays_ms,
-                                           predict_only=True)
-                            if st2 and st2.get("initialized"):
-                                target = np.array(st2["armor"], np.float64)
-                        # ③ 用预测位置重新解弹道 —— 绿环就是**预测的弹点**
-                        sol = solver.solve(target, v0=a.v0)
-                        if sol.get("ok"):
-                            cp = proj(K, sol["cross"])
-                            if cp:
-                                cv2.line(vis, (cp[0] - 8, cp[1]), (cp[0] + 8, cp[1]), (0, 0, 255), 2)
-                                cv2.line(vis, (cp[0], cp[1] - 8), (cp[0], cp[1] + 8), (0, 0, 255), 2)
-                                cv2.putText(vis, "cur", (cp[0] + 10, cp[1] + 4),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
-                            rp = proj(K, sol["ring"])
-                            if rp:
-                                cv2.circle(vis, rp, 9, (0, 255, 0), 2)
-                                cv2.putText(vis, "aim", (rp[0] + 12, rp[1] + 4),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
-                            pts = [proj(K, x) for x in sol["traj"]]
-                            pts = [x for x in pts if x]
-                            if len(pts) > 1:
-                                cv2.polylines(vis, [np.array(pts, np.int32)], False,
-                                              (0, 220, 255), 1)
-                            # 提前量：让面板能直接看出"绿圈为什么在那边"
-                            last_lead = (flight_ms + delays_ms,
-                                         float(target[0]) - float(pose["pos"][0]))
-                            # 从当前板心画一条箭头到预测板心
-                            p_now = proj(K, pose["pos"])
-                            p_new = proj(K, target)
-                            if p_now and p_new:
-                                cv2.arrowedLine(vis, p_now, p_new, (0, 255, 255), 1,
-                                                tipLength=0.25)
-                            # 预测误差：弹着点 vs 那一刻板的真实位置。
-                            # 必须对**同一块板**：四块板都在转，用"最近的那块"当真值
-                            # 会在换板时对错对象，误差凭空多几十毫米。
-                            tc = true_center(gt_hist, fr["t"] + (sol["hit_time_ms"] + delays_ms) / 1000.0,
-                                             track_idx)
-                            if os.environ.get("RM_SIM_DEBUG"):
-                                print("t=%.2f yaw=%+.0f 检测(%s %.2f) PnP中心=(%.2f,%.2f,%.2f) "
-                                      "EKFω=%+.0f°/s 预测板心=(%.2f,%.2f,%.2f) "
-                                      "flight=%.0fms lead=%.0fms 真值板心=%s"
-                                      % (fr["t"], fr.get("yaw_deg", 0), dd.get("class", "?"),
-                                         dd.get("confidence", 0),
-                                         pose["pos"][0], pose["pos"][1], pose["pos"][2],
-                                         (ekf_state or {}).get("omega_deg", 0.0),
-                                         target[0], target[1], target[2],
-                                         flight_ms, flight_ms + delays_ms,
-                                         "-" if tc is None else
-                                         "(%.2f,%.2f,%.2f)" % (tc[0], tc[1], tc[2])))
-                            if tc is not None:
-                                err = float(np.linalg.norm(np.array(sol["traj"][-1]) - tc))
-                                st["miss"].append(err)
-                                st["pred"].append(err)
-                    except Exception:
-                        pass
-
-            # ---- 屏幕面板 ----
-            total_shown += 1
-            el = time.time() - t_batch
-            n_vis = len(gts)
-            lines = ["frame %d  yaw %.0f  t=%.1fs" % (total_shown, fr.get("yaw_deg", 0), fr["t"]),
-                     "det %d  match %d/%d  visible %d"
-                     % (len(dets), st["n_hit"], st["n_gt"], n_vis)]
-            if n_vis == 0:
-                lines.append("no plate facing camera")
-            if st["short"]:
-                sp = float(np.mean(st["short"][-10:]))
-                if sp < 25.0:
-                    lines.append("目标只有 %.0f px：这个模型约 40 px 以下认不出，把 --dist 调小"
-                                 % sp)
-            if st["cerr"]:
-                lines.append("corner %.1f px" % float(np.mean(st["cerr"][-6:])))
-            if st["derr"]:
-                lines.append("dist %+.0f mm" % (float(np.mean(st["derr"][-6:])) * 1000))
-            if st["miss"]:
-                lines.append("预测弹点误差 %.0f mm" % (float(np.mean(st["miss"][-6:])) * 1000))
-            if last_lead is not None:
-                lines.append("提前 %.0f ms  预测位移 %+.0f mm（右为正）"
-                             % (last_lead[0], last_lead[1] * 1000))
-            if st["rej"]:
-                lines.append("尺寸过滤剔除 %d（%s）"
-                             % (sum(st["rej"].values()),
-                                " ".join("%s×%d" % (k, v) for k, v in sorted(st["rej"].items()))))
-            lines.append("%.1f fps" % (total_shown / max(0.1, el)))
-            for i, s in enumerate(lines):
-                cv2.putText(vis, s, (10, 28 + i * 24), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.65, (0, 255, 0), 2)
-
-            if a.video:
-                if vw is None:
-                    vw = cv2.VideoWriter(a.video, cv2.VideoWriter_fourcc(*"mp4v"), 30,
-                                         (img.shape[1], img.shape[0]))
-                vw.write(vis)
-            if not a.no_window:
-                cv2.imshow(WIN, vis)
-                if cv2.waitKey(1) & 0xFF in (27, ord("q")):
-                    _kill_child()
-                    if log is not None and not log.closed:
-                        log.close()
-                    return finish(st, vw, a)
+            r = process_frame(shown, t_batch)
+            if r == "quit":
+                _kill_child()
+                if log is not None and not log.closed:
+                    log.close()
+                return finish(st, vw, a)
         # 批次结束
         if log is not None and not log.closed:
             log.close()
@@ -877,7 +1069,7 @@ def main():
     return finish(st, vw, a)
 
 
-def finish(st, vw, a):
+def finish(st, vw, a, wait_key=True):
     if vw is not None:
         vw.release()
         print("视频 → %s" % a.video)
@@ -896,10 +1088,11 @@ def finish(st, vw, a):
         print("预测弹点误差 %.0f mm（弹着点 vs 那一刻板的真实位置）"
               % (float(np.mean(st["miss"])) * 1000))
     if not a.no_window:
-        print("\n窗口保持打开，按 ESC 或 Q 关闭。")
-        while True:
-            if cv2.waitKey(50) & 0xFF in (27, ord("q")):
-                break
+        if wait_key:
+            print("\n窗口保持打开，按 ESC 或 Q 关闭。")
+            while True:
+                if cv2.waitKey(50) & 0xFF in (27, ord("q")):
+                    break
         cv2.destroyAllWindows()
     return 0
 
