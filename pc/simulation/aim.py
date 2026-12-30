@@ -59,7 +59,7 @@ class Ekf:
             universal_newlines=True)
         self.timeout = timeout
 
-    def step(self, ts_ms, obs, lead_ms=None, predict_only=False):
+    def step(self, ts_ms, obs, lead_ms=None, predict_only=False, predict_phi_offset=None):
         """喂一帧观测，返回 EKF 的状态。
 
         obs: [{"pos":[x,y,z], "yaw_rad":..., "phi_offset":...}]
@@ -75,6 +75,8 @@ class Ekf:
             req["lead_ms"] = float(lead_ms)
         if predict_only:
             req["predict_only"] = True
+        if predict_phi_offset is not None:
+            req["predict_phi_offset"] = float(predict_phi_offset)
         try:
             self.proc.stdin.write(json.dumps(req) + "\n")
             self.proc.stdin.flush()

@@ -125,6 +125,8 @@ int main(int argc, char** argv) {
     json_num(line, "lead_ms", pos, &lead);
     double predict_only = 0;
     json_num(line, "predict_only", pos, &predict_only);
+    double predict_phi_offset = 0.0;
+    const bool has_predict_phi = json_num(line, "predict_phi_offset", pos, &predict_phi_offset);
 
     // 观测：可以有多条（多块板），逐条喂
     std::vector<rm::ArmorObs> obs;
@@ -149,14 +151,34 @@ int main(int argc, char** argv) {
       }
     }
 
-    // 选观测：正对优先（和 Aimer::step 同一口径：用面法线与视线的夹角最小）
-    // 这里没有 PnP 的 face，直接用"板离光轴最近"当代理：|x|/|z| 最小。
+    // 选观测：EKF 已初始化时按「预测板位 vs 观测板位」的残差选，并且残差过大
+    // 直接当外点丢掉（例如把两块板的相邻灯条配成的一块超宽误检：它的 PnP 深度
+    // 会比真实车心近 0.5 m，以前按 |x|/|z| 选会把它喂进 EKF，把 ω 和 z 拉崩）。
+    // 未初始化时仍按离光轴最近选。
     const rm::ArmorObs* chosen = nullptr;
-    for (const auto& o : obs) {
-      const float ax = std::fabs(o.pos[0]);
-      const float az = std::fabs(o.pos[2]);
-      if (!chosen || ax / (az + 1e-3f) < std::fabs(chosen->pos[0]) / (std::fabs(chosen->pos[2]) + 1e-3f)) {
-        chosen = &o;
+    if (ekf.initialized() && !obs.empty()) {
+      const double dt_now = ts_ms - static_cast<double>(ekf.last_ts_ms());
+      const float dt_f = dt_now > 0.0 ? static_cast<float>(dt_now) : 0.f;
+      float best_resid = 1e9f;
+      for (const auto& o : obs) {
+        float pred[3] = {0.f, 0.f, 0.f};
+        ekf.predict_armor_ms(dt_f, o.phi_offset, pred);
+        const float dx = o.pos[0] - pred[0];
+        const float dz = o.pos[2] - pred[2];
+        const float r = std::sqrt(dx * dx + dz * dz);
+        if (r < best_resid) {
+          best_resid = r;
+          chosen = &o;
+        }
+      }
+      if (best_resid > 0.30f) chosen = nullptr;   // 全是外点：只外推，不更新
+    } else {
+      for (const auto& o : obs) {
+        const float ax = std::fabs(o.pos[0]);
+        const float az = std::fabs(o.pos[2]);
+        if (!chosen || ax / (az + 1e-3f) < std::fabs(chosen->pos[0]) / (std::fabs(chosen->pos[2]) + 1e-3f)) {
+          chosen = &o;
+        }
       }
     }
 
@@ -193,6 +215,9 @@ int main(int argc, char** argv) {
           const float dev = std::fabs(dyaw) * 57.29578f;
           if (dev > 45.f) obs2.yaw_valid = 0.f;
           ekf.step(obs2);
+          if (std::fabs(ekf.phi_rate_deg_per_s()) > 500.f) {
+            ekf.clamp_omega(static_cast<float>(500.0 * kPi / 180.0));
+          }
           locked_phi_offset = obs2.phi_offset;
         }
       }
@@ -201,7 +226,10 @@ int main(int argc, char** argv) {
 
     float armor[3] = {0, 0, 0};
     if (ekf.initialized()) {
-      ekf.predict_armor_ms(static_cast<float>(lead), locked_phi_offset, armor);
+      const float armor_offset = has_predict_phi
+                                     ? static_cast<float>(predict_phi_offset)
+                                     : locked_phi_offset;
+      ekf.predict_armor_ms(static_cast<float>(lead), armor_offset, armor);
     }
     const float c[3] = {ekf.center_pos(0), ekf.center_pos(1), ekf.center_pos(2)};
     std::printf("{\"ok\":%s,\"initialized\":%s,\"n_obs\":%zu,\"omega_deg\":%.4f,"

@@ -35,6 +35,7 @@ WIN = "RM Sim"
 # 相机系里板的法线方位角 = A - 车体朝向，A = 前180° / 右90° / 后0° / 左-90°；
 # EKF 用的 phi_offset = A - 180 → 前 0° / 右 270° / 后 180° / 左 90°。
 PLATE_PHI_OFFSET = [0.0, 270.0, 180.0, 90.0]
+PLATE_NAME_INDEX = {"前装甲板": 0, "右装甲板": 1, "后装甲板": 2, "左装甲板": 3}
 
 
 _CHILD = {"procs": []}
@@ -758,6 +759,7 @@ def main():
             obs.append({"pos": [float(v) for v in pose["pos"]],
                         "yaw_rad": float(pose["yaw_rad"]),
                         "phi_offset": math.radians(off)})
+            pose["phi_offset"] = math.radians(off)
 
         ekf_state = None
         if ekf is not None and obs:
@@ -810,16 +812,17 @@ def main():
 
             if solver:
                 try:
-                    # ① 先按"现在看到的位置"解一次弹道，拿到**飞行时间**
+                    # ① 先按"现在看到的位置"解一次弹道，拿到命中时刻（已含飞行+系统延迟）
                     sol0 = solver.solve(pose["pos"], v0=a.v0)
-                    flight_ms = float(sol0.get("hit_time_ms", 0.0)) if sol0.get("ok") else 0.0
+                    hit_ms = float(sol0.get("hit_time_ms", 0.0)) if sol0.get("ok") else 0.0
                     target = pose["pos"]
-                    # ② 提前量 = 飞行时间 + 系统延迟（视觉+通信），让 EKF
-                    #    预测"炮弹到达时板在哪"
+                    # ② 提前量 = 命中时刻 hit_time_ms（angle_solver 已把 shoot/comm/vision 算进去，
+                    #    不能再加一遍 delays_ms）；按**当前这块板**的 phi_offset 预测它的位置
                     if ekf_state is not None and ekf_state.get("initialized"):
                         st2 = ekf.step(fr["t"] * 1000.0, obs,
-                                       lead_ms=flight_ms + delays_ms,
-                                       predict_only=True)
+                                       lead_ms=hit_ms,
+                                       predict_only=True,
+                                       predict_phi_offset=pose.get("phi_offset"))
                         if st2 and st2.get("initialized"):
                             target = np.array(st2["armor"], np.float64)
                     # ③ 用预测位置重新解弹道 —— 绿环就是**预测的弹点**
@@ -842,8 +845,9 @@ def main():
                             cv2.polylines(vis, [np.array(pts, np.int32)], False,
                                           (0, 220, 255), 1)
                         # 提前量：让面板能直接看出"绿圈为什么在那边"
-                        last_lead = (flight_ms + delays_ms,
-                                     float(target[0]) - float(pose["pos"][0]))
+                        plate_idx = PLATE_NAME_INDEX.get(g.get("name"), track_idx)
+                        if last_lead is None or (track_idx is not None and plate_idx == track_idx):
+                            last_lead = (hit_ms, float(target[0]) - float(pose["pos"][0]))
                         # 从当前板心画一条箭头到预测板心
                         p_now = proj(K, pose["pos"])
                         p_new = proj(K, target)
@@ -853,18 +857,19 @@ def main():
                         # 预测误差：弹着点 vs 那一刻板的真实位置。
                         # 必须对**同一块板**：四块板都在转，用"最近的那块"当真值
                         # 会在换板时对错对象，误差凭空多几十毫米。
-                        tc = true_center(gt_hist, fr["t"] + (sol["hit_time_ms"] + delays_ms) / 1000.0,
-                                         track_idx)
+                        tc = true_center(gt_hist,
+                                         fr["t"] + float(sol.get("hit_time_ms", hit_ms)) / 1000.0,
+                                         plate_idx)
                         if os.environ.get("RM_SIM_DEBUG"):
                             print("t=%.2f yaw=%+.0f 检测(%s %.2f) PnP中心=(%.2f,%.2f,%.2f) "
                                   "EKFω=%+.0f°/s 预测板心=(%.2f,%.2f,%.2f) "
-                                  "flight=%.0fms lead=%.0fms 真值板心=%s"
+                                  "lead=%.0fms 真值板心=%s"
                                   % (fr["t"], fr.get("yaw_deg", 0), dd.get("class", "?"),
                                      dd.get("confidence", 0),
                                      pose["pos"][0], pose["pos"][1], pose["pos"][2],
                                      (ekf_state or {}).get("omega_deg", 0.0),
                                      target[0], target[1], target[2],
-                                     flight_ms, flight_ms + delays_ms,
+                                     hit_ms,
                                      "-" if tc is None else
                                      "(%.2f,%.2f,%.2f)" % (tc[0], tc[1], tc[2])))
                         if tc is not None:
