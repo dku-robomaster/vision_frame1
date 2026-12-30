@@ -77,11 +77,7 @@ cd ~/rm_vision/jetson
 ```bash
 sudo ip link set can0 up type can bitrate 1000000
 ```
-默认检测器是 `src/algorithms/detection/owl_detector.cpp`（`OwlDetector`）：OWL-ViT TensorRT 给候选框 → OpenCV 在框内找装甲板双灯条（移植 `owl/target_refiner.py` 的 armor 路径，含数字亮度硬条件）→ 灯条内部彩度像素按 B−R 判蓝/红，输出 `class_id` 6=BS（蓝）/13=RS（红）、`pts` TL→BL→BR→TR、`conf` = 精修分 clamp 到 0..1。只支持 armor 模式；黑矩形/点阵屏没有接入主循环（下游 PnP 按 132×54 mm、颜色决定敌我，不能混用）。proposal NMS/面积上限/阈值在 `owl_text_armor.json`，可用 `./set_prompt.sh`（`tools/owl_prompt.py`）一条命令换词并热加载，旧脚本 `tools/gen_owl_text_embed.py` 继续兼容；接口仍走 `include/detector.hpp` 的 `Detector`，PnP/选板/EKF/弹道/MPC/传输/叠加不用动。旧的 YOLO `TrtModule` 仍在 `trt_module.cpp`，供对照或显式回退。
-
 ### 更换主循环挂载的提示词（OWL armor）
-主循环**不是**在运行时读 `owl_targets.py`：`OwlDetector::load()` 启动时加载 `models/owl_text_armor.json`（`prompts`、逐条 `thresholds`、`nms_iou`、`max_area_frac`、`subpixel` 等）和 `models/owl_text_armor.bin`（`[Q,512]` float32 行主序文本 embedding，行顺序与 `prompts` 一致）。运行时 `detect()` 每帧检查这两个文件的 **mtime+size**：有变化就完整重读并校验（`mode=armor`、prompts/thresholds 数量、`Q×512×4` 字节、json 的 `embed_md5` 与 bin 实际 MD5），全部通过才原子替换内存里的 prompts/thresholds/embedding/NMS 参数，下一帧立即生效；任何失败保留旧配置并打印 `[owl] reload failed (...) keep old`（同一失败签名限频 ≥2s，每个轮询周期继续重试直到成功）。**换词不需要重启、不需要重新编译**；改 `rm_config.yaml`（例如 `model.conf_thres`）仍然需要重启。
-
 一条命令换词（Jetson 上，在 `~/rm_vision/jetson` 下）：
 ```bash
 cd ~/rm_vision/jetson

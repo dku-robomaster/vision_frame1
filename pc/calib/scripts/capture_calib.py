@@ -88,7 +88,7 @@ def main():
                     help="存图目录；不传则自动新建 pc\\calib\\captures\\session_<开始时间>")
     ap.add_argument("--device", type=int, default=0, help="相机序号")
     ap.add_argument("--backend", default="auto", choices=["auto", "mvs", "cv"])
-    ap.add_argument("--exposure", type=float, default=0, help="曝光 us，0 = 不改（覆盖自动调亮的结果）")
+    ap.add_argument("--exposure", type=float, default=0, help="曝光 us，0 = 不改（覆盖 rm_config 的固定曝光）")
     ap.add_argument("--gain", type=float, default=0, help="增益 dB，0 = 不改")
     ap.add_argument("--width", type=int, default=0, help="采集宽度，0 = 不改")
     ap.add_argument("--height", type=int, default=0, help="采集高度，0 = 不改")
@@ -118,9 +118,8 @@ def main():
     if args.height:
         backend.set_param("Height", args.height)
 
-    # 自动调亮已在 backend.open() 里按参数总源 rm_config.yaml 的
-    # camera.exposure.auto_bright 完成；
-    # 下面 --exposure / --gain 是手动覆盖（会盖掉自动调亮的结果）。
+    # backend.open() 已按参数总源 rm_config.yaml 的 camera.exposure 应用固定曝光/增益，
+    # 并强制关闭自动曝光/增益/白平衡；下面 --exposure / --gain 是手动覆盖。
 
     # 回读确认：节点名/类型不对时设置会静默失败，不回读就不知道有没有生效
     try:

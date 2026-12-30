@@ -51,6 +51,7 @@ READ_NODES = [
     ("Gain", "float", "增益 (dB)"),
     ("ExposureAuto", "enum", "自动曝光 (0=关 1=单次 2=持续)"),
     ("GainAuto", "enum", "自动增益 (0=关 1=单次 2=持续)"),
+    ("BalanceWhiteAuto", "enum", "自动白平衡 (0=关)"),
     ("ExposureMode", "enum", "曝光模式 (0=Timed 1=TriggerWidth 2=TriggerControlled)"),
     ("AcquisitionFrameRateEnable", "bool", "帧率使能"),
     ("AcquisitionFrameRate", "float", "实际帧率 (fps)"),
@@ -217,7 +218,7 @@ class MvsBackend:
         self._prefer_pixel = "BGR8"          # 彩色相机首选 BGR8（OpenCV 直接可用）
         # 自动调亮配置：open() 结束时按这个跑一遍，值由参数总源
         # rm_config.yaml 的 camera.exposure 段覆盖，命令行参数可以再改（见 main）。
-        self.auto_bright_cfg = {"enabled": True, "target": (45.0, 70.0),
+        self.auto_bright_cfg = {"enabled": False, "target": (45.0, 70.0),
                                 "min_fps": 60.0, "max_gain": 12.0}
         self._config_path = None           # 参数总源路径（None = 默认那个）
         self._ab_locked = set()             # 命令行显式指定过的键，yml 不许再改
@@ -333,20 +334,8 @@ class MvsBackend:
         self._grabbing = True
         time.sleep(0.2)
 
-        # 自动调亮：必须等取流起来才能量亮度，所以放在最后一步。
-        # 任何异常都只记一条日志——宁可画面暗，也不能打不开相机。
-        cfg = getattr(self, "auto_bright_cfg", None) or {}
-        if cfg.get("enabled"):
-            try:
-                mg = cfg.get("max_gain")
-                self.auto_bright_result = auto_bright(
-                    self,
-                    target=tuple(cfg.get("target") or (45.0, 70.0)),
-                    min_fps=float(cfg.get("min_fps") or 60.0),
-                    max_gain=float(12.0 if mg is None else mg))
-            except Exception as e:                   # noqa: BLE001
-                log("[auto] 自动调亮失败（不影响取流）：%s" % str(e).splitlines()[0])
-                self.auto_bright_result = None
+        # 自动调亮已禁用：固定曝光/增益，不在启动时改相机参数。
+        self.auto_bright_result = None
         return True
 
     def _apply_saved_exposure(self, quiet=False):
@@ -361,51 +350,35 @@ class MvsBackend:
             log("[warn] 参数总源里没有 camera.exposure 段，曝光沿用相机当前设置")
             exp = {}
 
-        def _auto_val(v):
-            if v is False or v is None:
-                return 0                      # Off
-            if v is True or str(v).lower() == "continuous":
-                return 2                      # Continuous
-            if str(v).lower() == "once":
-                return 1                      # Once
-            return 0
-
-        ea = _auto_val(exp.get("exposure_auto", False))
-        ga = _auto_val(exp.get("gain_auto", False))
-        self._try_set("ExposureAuto", ea, kind="enum", quiet=True)
-        self._try_set("GainAuto", ga, kind="enum", quiet=True)
-        t_us = exp.get("exposure_time_us")
-        g_db = exp.get("gain_db")
+        # 强制关闭全部自动项：配置里写 true 也不允许打开。
+        self._try_set("ExposureAuto", 0, kind="enum", quiet=True)
+        self._try_set("GainAuto", 0, kind="enum", quiet=True)
+        if not self._try_set("BalanceWhiteAuto", 0, kind="enum", quiet=True):
+            self._try_set("AutoWhiteBalance", 0, kind="enum", quiet=True)
+        t_us = exp.get("exposure_time_us", 2000)
+        g_db = exp.get("gain_db", 8.0)
         if t_us:
             self._try_set("ExposureTime", float(t_us), quiet=True)
         if g_db is not None:
             self._try_set("Gain", float(g_db), quiet=True)
 
-        # 自动调亮的参数也放在参数总源里：换场景只要改那里，不用改代码。
-        # 命令行显式给过的键（记在 _ab_locked 里）优先级更高，这里不覆盖。
+        # 自动调亮已禁用，配置和命令行都不能打开。
         cfg = getattr(self, "auto_bright_cfg", None)
         if isinstance(cfg, dict):
-            locked = getattr(self, "_ab_locked", set()) or set()
-            if "auto_bright" in exp and "enabled" not in locked:
-                cfg["enabled"] = bool(exp.get("auto_bright"))
-            tb = exp.get("target_bright")
-            if tb is not None and "target" not in locked:
-                cfg["target"] = parse_band(tb, cfg["target"])
-            if exp.get("min_fps") and "min_fps" not in locked:
-                cfg["min_fps"] = float(exp["min_fps"])
-            if exp.get("max_gain") is not None and "max_gain" not in locked:
-                cfg["max_gain"] = float(exp["max_gain"])
+            cfg["enabled"] = False
+            self.auto_bright_result = None
 
         if not quiet:
             got_t = self._try_get("ExposureTime", "float")
             got_g = self._try_get("Gain", "float")
-            log("[cam] 曝光按参数总源应用：ExposureAuto=%d GainAuto=%d  "
-                "ExposureTime=%s us  Gain=%s dB"
-                % (ea, ga,
+            got_wb = self._try_get("BalanceWhiteAuto", "enum")
+            if got_wb is None:
+                got_wb = self._try_get("AutoWhiteBalance", "enum")
+            log("[cam] 固定曝光/增益按参数总源应用：ExposureAuto=0 GainAuto=0  "
+                "BalanceWhiteAuto=%s  ExposureTime=%s us  Gain=%s dB"
+                % (got_wb,
                    ("%.0f" % got_t) if isinstance(got_t, (int, float)) else got_t,
                    ("%.2f" % got_g) if isinstance(got_g, (int, float)) else got_g))
-            if ea:
-                log("      ⚠ ExposureAuto=%d 时手动曝光会被覆盖；要固定亮度请设 exposure_auto: false" % ea)
 
     def _pick_pixel_format(self, prefer=None):
         """设置像素格式，返回最终的**符号名**。
@@ -1274,9 +1247,13 @@ def auto_bright(backend, target=(45.0, 70.0), min_fps=60.0, max_gain=12.0,
 def apply_settings(backend, args):
     """把命令行参数落到相机上。
 
-    手动给曝光/增益之前，必须先把对应的 Auto 节点关掉，
-    否则相机的一键自动会立刻把手动值顶掉（表现为「设了没反应」）。
+    自动曝光/自动增益/自动白平衡一律禁用；--exposure/--gain 只改固定值。
     """
+    if hasattr(backend, "_try_set"):
+        backend._try_set("ExposureAuto", 0, kind="enum", quiet=True)
+        backend._try_set("GainAuto", 0, kind="enum", quiet=True)
+        if not backend._try_set("BalanceWhiteAuto", 0, kind="enum", quiet=True):
+            backend._try_set("AutoWhiteBalance", 0, kind="enum", quiet=True)
     if args.exposure is not None:
         backend.set_param("ExposureAuto", 0, kind="enum")   # Off = 手动
         log("[set] ExposureTime = %s us（已关闭自动曝光）" % args.exposure)
@@ -1285,14 +1262,10 @@ def apply_settings(backend, args):
         backend.set_param("GainAuto", 0, kind="enum")       # Off = 手动
         log("[set] Gain = %s dB（已关闭自动增益）" % args.gain)
         backend.set_param("Gain", float(args.gain))
-    if getattr(args, "auto_exposure", "") in ("off", "once", "continuous"):
-        m = {"off": 0, "once": 1, "continuous": 2}
-        backend.set_param("ExposureAuto", m[args.auto_exposure], kind="enum")
-        log("[set] ExposureAuto = %s" % args.auto_exposure)
-    if getattr(args, "auto_gain", "") in ("off", "once", "continuous"):
-        m = {"off": 0, "once": 1, "continuous": 2}
-        backend.set_param("GainAuto", m[args.auto_gain], kind="enum")
-        log("[set] GainAuto = %s" % args.auto_gain)
+    if getattr(args, "auto_exposure", "") not in ("", "off"):
+        log("[set] 自动曝光已禁用，忽略 --auto-exposure %s" % args.auto_exposure)
+    if getattr(args, "auto_gain", "") not in ("", "off"):
+        log("[set] 自动增益已禁用，忽略 --auto-gain %s" % args.auto_gain)
     if args.width and args.height:
         log("[set] 分辨率 = %sx%s" % (args.width, args.height))
         backend.set_param("Width", int(args.width))
@@ -1666,11 +1639,11 @@ def main():
     ap.add_argument("--exposure", type=float, default=None, help="曝光时间 us")
     ap.add_argument("--gain", type=float, default=None, help="增益 dB")
     ap.add_argument("--auto-exposure", default="", choices=["", "off", "once", "continuous"],
-                    help="自动曝光；不给则保持相机当前设置")
+                    help="已禁用；只接受空或 off，其他值会被忽略")
     ap.add_argument("--auto-gain", default="", choices=["", "off", "once", "continuous"],
-                    help="自动增益；不给则保持相机当前设置")
+                    help="已禁用；只接受空或 off，其他值会被忽略")
     ap.add_argument("--auto-bright", dest="auto_bright", action="store_true", default=None,
-                    help="启动后自动把画面调到目标亮度带（默认开；给了 --exposure/--gain 则默认关）")
+                    help="已禁用；保留参数只为兼容，传入会被忽略")
     ap.add_argument("--no-auto-bright", dest="auto_bright", action="store_false",
                     help="关掉自动调亮，完全按 --exposure/--gain 或 yml 的固定值来")
     ap.add_argument("--target-bright", default="",
@@ -1720,33 +1693,14 @@ def main():
     if args.config and hasattr(backend, "_config_path"):
         backend._config_path = args.config
 
-    # 自动调亮（默认开）：现场光一变就差十几倍，让相机自己量，不要靠人猜。
-    # 显式给了 --exposure/--gain 就默认关掉，那是舰长想自己定死。
-    cli_auto = args.auto_bright              # None = 命令行没表态
-    if args.auto_bright is None:
-        args.auto_bright = args.exposure is None and args.gain is None
+    # 自动调亮已禁用：固定曝光/增益，不允许自动项；兼容旧参数但不生效。
+    if args.auto_bright:
+        log("[set] 自动调亮已禁用，忽略 --auto-bright")
+    args.auto_bright = False
     cfg = getattr(backend, "auto_bright_cfg", None)
     if isinstance(cfg, dict):
-        locked = set()
-        if cli_auto is not None or args.exposure is not None or args.gain is not None:
-            locked.add("enabled")            # 命令行定过自动调亮的开关，yml 不许再翻
-        if args.target_bright:
-            locked.add("target")
-        if args.fps or args.min_fps:
-            locked.add("min_fps")
-        if args.max_gain is not None:
-            locked.add("max_gain")
-        if hasattr(backend, "_ab_locked"):
-            backend._ab_locked = locked
-        cfg["enabled"] = bool(args.auto_bright)
-        if args.target_bright:
-            cfg["target"] = parse_band(args.target_bright, cfg["target"])
-        if args.fps:
-            cfg["min_fps"] = float(args.fps)
-        elif args.min_fps:
-            cfg["min_fps"] = float(args.min_fps)
-        if args.max_gain is not None:
-            cfg["max_gain"] = float(args.max_gain)
+        cfg["enabled"] = False
+        backend.auto_bright_result = None
 
     backend.open(args.device)
     log("\n[ok] 相机已打开（后端 %s）" % backend.name)
@@ -1754,8 +1708,6 @@ def main():
     if not args.fps:
         backend.set_param("AcquisitionFrameRateEnable", False)
     apply_settings(backend, args)
-    if args.auto_bright:
-        log("[auto] 要关掉自动调亮：--no-auto-bright（自己给 --exposure/--gain）")
     if args.save_exposure:
         res = getattr(backend, "auto_bright_result", None)
         if res and res[2] > 0:

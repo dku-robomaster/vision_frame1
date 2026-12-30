@@ -41,15 +41,16 @@ struct CameraConfig {
   int device_index = 0;
   int width = 1440;
   int height = 1080;
-  int exposure_us = 16667;      // 起始曝光
-  float gain_db = 12.0f;        // 起始增益
+  int exposure_us = 2000;       // 固定曝光 2 ms
+  float gain_db = 8.0f;         // 固定增益 8 dB
   bool trigger_mode = false;    // 必须 false（外触发模式收不到帧）
   // 相机自带的自动曝光/自动增益。**必须 false**：
   // 自动曝光会让帧率和延迟不可控，而且和"压曝光滤环境光"的思路冲突。
   // 配置里写成 true 会打警告并按 false 处理（不给一个能让自瞄变哑的开关）。
   bool exposure_auto = false;
   bool gain_auto = false;
-  bool auto_bright = true;      // 打开后自动把亮度扫进 [bright_lo, bright_hi]
+  bool white_balance_auto = false;   // 自动白平衡；必须 false，代码强制关闭
+  bool auto_bright = false;     // 已禁用：启动时不再自动调亮
   double bright_lo = 45.0;
   double bright_hi = 70.0;
   double min_fps = 30.0;        // 曝光上限 = 1/min_fps

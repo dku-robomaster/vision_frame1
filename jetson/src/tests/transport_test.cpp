@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         "intrinsics.fx 读出来是合理焦距");
     check(near(conf.get_double("ballistics.k1", 0), 3.0e-4, 1e-9), "ballistics.k1 读对");
     check(conf.get_string("aimer.ours", "") == "red", "aimer.ours 读对");
-    check(conf.get_bool("camera.exposure.auto_bright", false), "嵌套 bool 读对");
+    check(!conf.get_bool("camera.exposure.auto_bright", true), "嵌套 bool 读对（auto_bright=false）");
     const std::vector<double> band = conf.get_doubles("camera.exposure.target_bright");
     check(band.size() == 2 && near(band[0], 45.0) && near(band[1], 70.0), "行内列表读对");
     // 这一条测的是"嵌套 int 能不能正确解析"，具体数值只是抽样。

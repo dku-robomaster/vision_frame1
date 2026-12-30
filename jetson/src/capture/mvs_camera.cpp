@@ -16,6 +16,7 @@
 
 #ifdef RM_HAS_MVS
 
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -59,16 +60,37 @@ class MvsCamera : public Camera {
     }
 
     // 枚举类节点必须用 SetEnumValue（用 SetIntValue 会静默失败）
-    MV_CC_SetEnumValue(handle_, "TriggerMode", cfg_.trigger_mode ? 1 : 0);
-    MV_CC_SetEnumValue(handle_, "TriggerSource", 0);
-    MV_CC_SetEnumValue(handle_, "ExposureMode", 0);
-    MV_CC_SetEnumValue(handle_, "ExposureAuto", 0);
-    MV_CC_SetEnumValue(handle_, "GainAuto", 0);
+    auto set_enum = [&](const char* node, unsigned int v) -> bool {
+      const int r = MV_CC_SetEnumValue(handle_, node, v);
+      if (r != MV_OK) {
+        std::cerr << "[mvs] 设置 " << node << "=" << v << " 失败 0x"
+                  << std::hex << r << std::dec << std::endl;
+      }
+      return r == MV_OK;
+    };
+    set_enum("TriggerMode", cfg_.trigger_mode ? 1 : 0);
+    set_enum("TriggerSource", 0);
+    set_enum("ExposureMode", 0);
+    set_enum("ExposureAuto", 0);
+    set_enum("GainAuto", 0);
+    const char* wb_node = "BalanceWhiteAuto";
+    if (!set_enum(wb_node, 0)) {
+      const char* alt_wb = "AutoWhiteBalance";   // 个别固件的旧节点名
+      if (set_enum(alt_wb, 0)) wb_node = alt_wb;
+    }
     if (exposure_us_ > 0) {
-      MV_CC_SetFloatValue(handle_, "ExposureTime", static_cast<float>(exposure_us_));
+      const int r = MV_CC_SetFloatValue(handle_, "ExposureTime", static_cast<float>(exposure_us_));
+      if (r != MV_OK) {
+        std::cerr << "[mvs] 设置 ExposureTime=" << exposure_us_ << " 失败 0x"
+                  << std::hex << r << std::dec << std::endl;
+      }
     }
     if (gain_db_ >= 0.f) {
-      MV_CC_SetFloatValue(handle_, "Gain", gain_db_);
+      const int r = MV_CC_SetFloatValue(handle_, "Gain", gain_db_);
+      if (r != MV_OK) {
+        std::cerr << "[mvs] 设置 Gain=" << gain_db_ << " 失败 0x"
+                  << std::hex << r << std::dec << std::endl;
+      }
     }
     // 像素格式：必须在 StartGrabbing 之前改
     MV_CC_SetEnumValue(handle_, "PixelFormat", PixelType_Gvsp_BGR8_Packed);
@@ -82,17 +104,29 @@ class MvsCamera : public Camera {
     buf_.resize(1920 * 1200 * 3);
     std::cout << "[mvs] 相机已打开" << std::endl;
 
-    // 相机上电后用的是它自己的默认曝光，当前光线下往往很暗（PC 上踩过同一个坑）。
-    // 这里自动把亮度扫到目标带：先拉曝光（上限由帧率下限决定），到顶再动增益。
-    if (cfg_.auto_bright) {
-      auto_bright(cfg_.bright_lo, cfg_.bright_hi, cfg_.min_fps, cfg_.max_gain, cfg_.max_iter);
-    } else if (exposure_us_ > 0) {
-      MV_CC_SetFloatValue(handle_, "ExposureTime", static_cast<float>(exposure_us_));
+    // 固定曝光/增益/白平衡：不跑自动调亮，也不允许自动项重新打开。
+    MVCC_FLOATVALUE fv{}, gv{};
+    MVCC_ENUMVALUE ea{}, ga{}, wb{};
+    const int r_fv = MV_CC_GetFloatValue(handle_, "ExposureTime", &fv);
+    const int r_gv = MV_CC_GetFloatValue(handle_, "Gain", &gv);
+    const int r_ea = MV_CC_GetEnumValue(handle_, "ExposureAuto", &ea);
+    const int r_ga = MV_CC_GetEnumValue(handle_, "GainAuto", &ga);
+    const int r_wb = MV_CC_GetEnumValue(handle_, wb_node, &wb);
+    std::printf("[mvs] 固定控制回读：ExposureTime=%.0f us  Gain=%.2f dB  "
+                "ExposureAuto=%d  GainAuto=%d  BalanceWhiteAuto=%d\n",
+                r_fv == MV_OK ? fv.fCurValue : -1.f,
+                r_gv == MV_OK ? gv.fCurValue : -1.f,
+                r_ea == MV_OK ? static_cast<int>(ea.nCurValue) : -1,
+                r_ga == MV_OK ? static_cast<int>(ga.nCurValue) : -1,
+                r_wb == MV_OK ? static_cast<int>(wb.nCurValue) : -1);
+    if ((r_ea == MV_OK && ea.nCurValue != 0) || (r_ga == MV_OK && ga.nCurValue != 0) ||
+        (r_wb == MV_OK && wb.nCurValue != 0)) {
+      std::cerr << "[mvs] ⚠ 自动曝光/自动增益/自动白平衡没有完全关闭，检查相机节点" << std::endl;
     }
     return true;
   }
 
-  // 把平均亮度扫到 [lo, hi]；返回实测亮度（<0 表示取帧失败）
+  // 已禁用：固定曝光/增益，不再调用自动调亮。保留实现只为兼容旧代码引用。
   double auto_bright(double lo = 45.0, double hi = 70.0, double min_fps = 30.0,
                      double max_gain = 12.0, int max_iter = 8) {
     Frame f;

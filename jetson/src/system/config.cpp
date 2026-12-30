@@ -481,6 +481,7 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"camera.exposure.gain_db", "起始增益 dB", true},
       {"camera.exposure.exposure_auto", "相机自动曝光（必须 false）", true},
       {"camera.exposure.gain_auto", "相机自动增益（必须 false）", true},
+      {"camera.exposure.white_balance_auto", "相机自动白平衡（必须 false）", true},
       {"camera.exposure.auto_bright", "自动调亮开关", true},
       {"camera.exposure.target_bright", "目标亮度带", true},
       {"camera.exposure.min_fps", "曝光上限由此定", true},

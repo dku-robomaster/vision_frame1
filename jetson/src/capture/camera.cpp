@@ -15,14 +15,16 @@ CameraConfig load_camera_config(const cfg::Config& c) {
   cc.trigger_mode = c.get_bool("camera.trigger_mode", cc.trigger_mode);
   cc.exposure_auto = c.get_bool("camera.exposure.exposure_auto", cc.exposure_auto);
   cc.gain_auto = c.get_bool("camera.exposure.gain_auto", cc.gain_auto);
-  if (cc.exposure_auto || cc.gain_auto) {
-    std::printf("[camera] ⚠ 配置里相机自动曝光/自动增益是开的，已强制关掉。\n"
-                "         自动曝光会让帧率和延迟不可控，和自瞄要的固定曝光冲突。\n"
-                "         要调亮度请用 camera.exposure.auto_bright 那套。\n");
+  cc.white_balance_auto = c.get_bool("camera.exposure.white_balance_auto", cc.white_balance_auto);
+  cc.auto_bright = c.get_bool("camera.exposure.auto_bright", cc.auto_bright);
+  if (cc.exposure_auto || cc.gain_auto || cc.white_balance_auto || cc.auto_bright) {
+    std::printf("[camera] ⚠ 配置打开了自动曝光/自动增益/自动白平衡/自动调亮，全部强制关闭。\n"
+                "         固定曝光由 camera.exposure.exposure_time_us 决定，固定增益由 gain_db 决定。\n");
     cc.exposure_auto = false;
     cc.gain_auto = false;
+    cc.white_balance_auto = false;
+    cc.auto_bright = false;
   }
-  cc.auto_bright = c.get_bool("camera.exposure.auto_bright", cc.auto_bright);
   const std::vector<double> band = c.get_doubles("camera.exposure.target_bright");
   if (band.size() >= 2) {
     cc.bright_lo = band[0];
@@ -31,9 +33,8 @@ CameraConfig load_camera_config(const cfg::Config& c) {
   cc.min_fps = c.get_double("camera.exposure.min_fps", cc.min_fps);
   cc.max_gain = c.get_double("camera.exposure.max_gain", cc.max_gain);
   cc.max_iter = c.get_int("camera.exposure.max_iter", cc.max_iter);
-  std::printf("[camera] %dx%d, 曝光 %d us, 增益 %.1f dB, 自动调亮 %s（目标亮度 %.0f~%.0f）\n",
-              cc.width, cc.height, cc.exposure_us, cc.gain_db,
-              cc.auto_bright ? "开" : "关", cc.bright_lo, cc.bright_hi);
+  std::printf("[camera] %dx%d, 固定曝光 %d us, 固定增益 %.1f dB, 自动曝光/增益/白平衡/调亮 全关\n",
+              cc.width, cc.height, cc.exposure_us, cc.gain_db);
   return cc;
 }
 

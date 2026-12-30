@@ -6,22 +6,20 @@
 | 增益 | 同一个位置，`gain_db`，单位 dB；试参数用 `--gain`。 | 尽量低。从 0 dB 开始，画面不够亮先加曝光或开大光圈，仍不够才加增益，一般不超过 10 dB。增益越高噪点越多。 |
 | 光圈 | 镜头上手动转。 | 先试 f/4～f/5.6。画面暗就往小的 f 值转（光圈开大），但别开到最大。定好锁紧。 |
 | 对焦 | 镜头上手动转。 | 在实际比赛距离对着装甲板调，直到灯条和数字边缘最清楚，然后锁紧。换镜头或动过相机位置要重调。 |
-| 白平衡 | MVS 客户端。程序不设置这一项。 | 关掉自动白平衡，手动固定色温，先试 4500K，让白色物体看起来是白色。确认相机拔插后设置还在。 |
+| 白平衡 | 自动白平衡由程序强制关闭（`BalanceWhiteAuto=0`）；手动色温在 MVS 客户端调。 | 关掉自动白平衡，手动固定色温，先试 4500K，让白色物体看起来是白色。 |
 帧率不用单独调：曝光时间决定帧率上限，每帧至少要用掉这么长的曝光。曝光 10 ms，帧率最多 100 fps；实际帧率还可能被读出和传输拖低。要求实际帧率不低于 30 fps，就把曝光控制在 `1000000 / 30 ≈ 33333` 微秒以内。确实要固定帧率时用 `--fps 60`。
-## 必须关掉的三个自动功能
-- 相机的自动曝光、自动增益：配置里 `exposure_auto: false`、`gain_auto: false` 保持不动。自动模式会跟着画面明暗改参数，亮度和延迟都会变。
-- 程序启动时的自动调亮：配置项 `auto_bright`。它只看整张图平均亮度是不是在 45～70，不看灯条有没有过曝，而且每次启动都会按当时的光线重新选曝光和增益。参数固定后改成 `false`。用 `camera_capture.py` 试参数时，传了 `--exposure` 或 `--gain` 会自动关掉它；标定采图脚本 `capture_calib.py` 没有命令行开关，只能改配置。
-- 相机的自动白平衡：在 MVS 客户端里关。
+## 必须禁用的自动功能
+自动曝光、自动增益、自动白平衡和启动自动调亮全部禁用：配置项 `exposure_auto`、`gain_auto`、`white_balance_auto`、`auto_bright` 都保持 `false`；程序打开相机时会强制关闭对应节点，配置写成 `true` 也只打警告并按关闭处理。`camera_capture.py` 的 `--auto-bright`、`--auto-exposure continuous`、`--auto-gain continuous` 会被忽略。自动模式会跟着画面明暗改参数，亮度和延迟都不稳定。
 ## 调参步骤
-1. 装好镜头，打开 MVS 客户端，关掉自动曝光、自动增益、自动白平衡。
+1. 装好镜头；自动曝光、自动增益、自动白平衡由程序强制关闭。
 2. 在实际距离对焦并锁紧；光圈先定在 f/4～f/5.6。
 3. 用下面的命令手动试。增益先设 0 dB，曝光从 1000 微秒左右开始往上加，边看预览边调，直到灯条不过曝、数字边缘清楚、快速移动不拖影。
 ```powershell
 cd E:\robomaster\视觉框架\pc\camera
-python camera_capture.py --no-auto-bright --exposure 3000 --gain 0
+python camera_capture.py --exposure 2000 --gain 8
 ```
 4. 画面还暗，先把光圈开大或补光；仍不够再加增益，不超过 10 dB。
 5. 用 `camera_capture.py` 录一段实际运动的视频，再跑 `pc\vision\infer.py` 和 `pc\vision\corner_check.py`，检出稳定、角点不跳就算定好。
-6. 把最终曝光和增益填进 `rm_config.yaml` 的 `camera.exposure`，把 `auto_bright` 改成 `false`。
+6. 把最终曝光和增益填进 `rm_config.yaml` 的 `camera.exposure`；自动项保持全关。
 ## 当前配置说明
-配置里的 `exposure_time_us: 8000`、`gain_db: 12.0`、`auto_bright: true` 是换镜头前留下的启动值，不是检测推荐参数，其中 12 dB 偏高。装上 MVL-HF0824M-10MP 后按上面步骤重新调，不要直接拿来用。
+当前配置为固定 `exposure_time_us: 2000`（2 ms）、`gain_db: 8.0`、`white_balance_auto: false`、`auto_bright: false`，用于 3 m/s、6 rad/s 运动下的短曝光。

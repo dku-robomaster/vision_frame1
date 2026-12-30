@@ -36,11 +36,10 @@ cd E:\robomaster\视觉框架\pc\camera
 | `--backend auto\|mvs\|cv` | 采集后端，默认优先 MVS，失败试 OpenCV。 |
 | `--out DIR` | 输出目录，默认 `E:\robomaster\视觉框架\pc\out`。 |
 | `--config FILE` | 参数来源文件，默认 `jetson\config\rm_config.yaml`。 |
-| `--exposure us`、`--gain dB` | 手动曝光、增益；会关闭对应自动模式，并默认关闭自动调亮。 |
-| `--auto-exposure`、`--auto-gain` | `off`、`once`、`continuous`；不传保持相机当前设置。 |
-| `--auto-bright` / `--no-auto-bright` | 启动时自动粗调开关，默认开；给了 `--exposure` 或 `--gain` 时默认关。 |
-| `--target-bright 45,70`、`--min-fps N`、`--max-gain dB` | 自动粗调的目标平均灰度、最低帧率、增益上限。 |
-| `--save-exposure` | 把自动粗调定下的曝光、增益写回配置。 |
+| `--exposure us`、`--gain dB` | 手动曝光、增益；自动模式始终关闭。 |
+| `--auto-exposure`、`--auto-gain` | 已禁用；只接受 `off` 或留空，其他值会被忽略。 |
+| `--auto-bright` / `--no-auto-bright` | 自动调亮已禁用；传入 `--auto-bright` 会被忽略。 |
+| `--target-bright`、`--min-fps`、`--max-gain`、`--save-exposure` | 自动调亮参数，已禁用，保留兼容。 |
 | `--fps N` | 限制采集帧率和录像帧率；不传用实测自由帧率。 |
 | `--width W --height H`、`--roi x,y,w,h` | 设置分辨率或裁剪区域。 |
 | `--pixel FMT` | 像素格式：`BGR8`、`RGB8`、`BayerRG8`、`Mono8` 等；默认自动选 BGR8。 |
@@ -55,8 +54,5 @@ cd E:\robomaster\视觉框架\pc\camera
 | 录像并指定 `--save-frames N` | 除了上面的视频和首帧，每采集 N 帧另存一张原图 `MV-CS016-10UC_<时间戳>_f<五位帧号>.png`；视频照常录制。 |
 | 交互拍照 `--photo` | 每按一次空格保存一张 `photo_000_<时间戳>.png`（前缀可改）到 `--photo-dir`，默认 `pc\out\photos`；不生成视频和首帧图。 |
 录像默认先取前 20 帧实测帧率，再按实测值写文件，所以视频按真实时间播放。传了 `--fps N` 就按 N 写，采集帧率更高时抽掉多余帧。
-## 4. 自动调亮（只负责启动粗调）
-打开相机时自动试拍几帧，把整幅画面的平均灰度调到 `target_bright: [45, 70]`，选定曝光和增益后保持固定，不实时跟踪光线。平均灰度正常不代表检测可用：画面大部分暗、只有灯条极亮时平均值也可能合格，但灯条已过曝、数字看不清。视觉检测怎么定参数见 [docx/README.md](docx/README.md)。
-调整规则：太暗先加曝光，最多加到 `1000000 / min_fps` 微秒；到顶仍暗，才按 3 dB 一档加增益到 `max_gain`。太亮先减曝光到最低 500 微秒；仍亮再减增益到 0 dB。到达限制就停，太暗加不上会打印警告，仍可正常取流。日志最后一行 `[auto] 定档` 是最终曝光、增益和平均灰度。
-当前离线配置：`auto_bright: true`、`exposure_time_us: 8000`、`gain_db: 12.0`、`target_bright: [45, 70]`、`min_fps: 30`、`max_gain: 12`。这些是旧硬件的历史粗调起点，不是检测推荐参数；换新镜头后要实测重定。所有走 `camera_capture` 的 MVS 脚本（录像、拍照、`infer.py`、`pnp.py`、`capture_calib.py`）都读这段配置。
-正式检测、比赛、标定和训练采图要固定数值，建议把 `auto_bright` 设为 `false`；`camera_capture.py` 给 `--exposure` 或 `--gain` 时会自动关闭它，`capture_calib.py` 需要在配置里改。
+## 4. 固定曝光与禁用自动项
+程序每次打开相机都会强制关闭 `ExposureAuto`、`GainAuto`、`BalanceWhiteAuto` 和 `auto_bright`；配置里写成 `true` 只打警告并按关闭处理，`--auto-bright`、`--auto-exposure continuous`、`--auto-gain continuous` 也会被忽略。固定曝光/增益来自 `jetson\config\rm_config.yaml` 的 `camera.exposure`，当前为 `exposure_time_us: 2000`、`gain_db: 8.0`。`--exposure`/`--gain` 可临时覆盖固定值，`--save-exposure` 等自动调亮选项保留但不再生效。
