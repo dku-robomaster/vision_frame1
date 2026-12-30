@@ -111,7 +111,8 @@ sudo ip link set can0 up type can bitrate 1000000
 Jetson 已配置：`robomaster` 账户无密码（SSH 本机公钥/空密码、GDM 桌面自动登录），`sudo` 免密。
 
 已安装并启用 systemd 服务 `rm-vision.service`：每次上电自动拉起 `can0` 并运行
-`rm_pipeline --camera --mode test --target dot_matrix --seconds 0`。
+`rm_pipeline --camera --mode test --target black_rect --seconds 0`。
+服务启动前先跑 `jetson/wait_can.sh`：等 `can0` 进入 ERROR-ACTIVE 且总线上已经能收到帧（C 板/电调就绪）才启动 `rm_pipeline`，避免上电时 C 板尚未就绪、Jetson 先发 0x310 无人 ACK 把 `mttcan` 拖进 bus-off 循环。
 
 ```bash
 ssh robomaster@<Jetson IP>              # 无需密码
