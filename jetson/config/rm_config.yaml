@@ -86,6 +86,10 @@ camera:
     min_fps: 30.0
     max_gain: 12.0
     max_iter: 8
+    # 暗光提亮：MV-CS016-10UC 没有 GainSelector/HCG 节点（不支持 HCG 切换），
+    # 改开 Gamma（GammaSelector=User）提亮暗部；gamma 取 0.5~0.8。
+    gamma_enable: true
+    gamma: 0.60
 
   # ───────────────────────────── 标定板规格
   chessboard:
@@ -333,69 +337,6 @@ ekf:
                           # 小装甲约 0.13~0.16 m，**按自己车的实际尺寸量**（机械改了就改这里）
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  八、MPC 输出层（P7）
-# ═══════════════════════════════════════════════════════════════════════════
-#  P6 给的是"应该瞄哪"的瞬时角度，直接发给云台会猛甩、追不上横移目标。
-#  MPC 把未来 N 步一起规划，控制量是**加速度**，天然平滑。
-#  状态 x = [yaw, pitch, vyaw, vpitch]，控制 u = [ayaw, apitch]。
-#  ⚠ 下面的权重是扫参扫出来的，不是拍脑袋的。改动前先跑 rm_mpc_test --sweep。
-mpc:
-  step: 10                # 预测步数 N。视界 = N × dt = 0.2 秒。
-                          # N=5（视界 0.1s）时稳定时间 1.34s，N=10 时 0.70s。
-                          # 视界太短 MPC 就"不敢动"，表现出来是响应迟钝
-  dt: 0.02                # 控制周期（秒）= 50 Hz。实际调用时会传真实的 dt，
-                          # 这个值主要用于算增益矩阵 K（离线算一次）
-  q_angle: 1.0            # 角度跟随权重。调大 → 更积极地对准目标（也更容易过冲）
-  q_rate: 0.01            # 角速度跟随权重（阻尼项）。⚠ **不能大**：
-                          # 0.2 时稳定时间 3~7 秒（把速度罚死了），0.01 时 0.62 秒无超调
-  r_acc: 6.0e-6           # 加速度惩罚（动作平滑）。调大 → 动作更柔和但更迟钝
-  f_angle: 2.0            # 终端角度权重（预测窗末端的精度）。调大 → 更看重"最后对得准"
-  f_rate: 0.2             # 终端角速度权重。调大 → 末端要求速度收敛（不甩过头）
-  # ── 速率/加速度：2026-12-29 对齐 C/Infantry_v2/USER_Files/params.yaml ──
-  # 电控摇杆最大目标角速度：yaw_max_omega=6.5 rad/s（:879，≈372.4°/s）、
-  #   pitch_max_omega=3.4 rad/s（:886，≈194.8°/s）。
-  # 但云台位置环（默认 output_mode=position，电控也只用 yaw_deg/pitch_deg）的
-  #   PID_Angle 输出限幅 angle_omega_max=4.0 rad/s（:645，两轴共用；
-  #   crt_gimbal.cpp:44/66 把它作为 PID_Angle 的 Out_Max），这是位置模式下
-  #   电控真正能跟上的最大角速度。所以 yaw 取 4.0（≤6.5），pitch 取 3.4（≤4.0 且 =pitch_max_omega）。
-  #   两者分别是 229.2°/s、194.8°/s；旧值 6.0/4.0 中 pitch 4.0 > 3.4，已改。
-  #   velocity 模式下发送的 yaw_rate_deg_s/pitch_rate_deg_s 同样受这两个上限钳位
-  #   （但当前电控云台固件只消费角度字段，默认必须用 position）。
-  max_yaw_rate: 4.0       # 偏航角速度上限（弧度/秒）≈ 229.2°/s。
-                          # = params.yaml:645 angle_omega_max 4.0（位置环纠偏速度上限）
-                          #   ≤ params.yaml:879 yaw_max_omega 6.5（手动摇杆上限）
-  max_pitch_rate: 3.4     # 俯仰角速度上限（弧度/秒）≈ 194.8°/s。
-                          # = params.yaml:886 pitch_max_omega 3.4 ≤ angle_omega_max 4.0
-  max_yaw_acc: 60.0       # 偏航角加速度上限（弧度/秒²）< 电控 yaw_omega_slew_rate 300（params.yaml:1000）
-  max_pitch_acc: 40.0     # 俯仰角加速度上限（弧度/秒²）< 电控 omega_slew_rate 120（params.yaml:994）。
-                          #   靠近 ±30° 窗沿时电控另按 pitch_limit_decel=35（params.yaml:437）的
-                          #   sqrt(2*35*d) 速度上限独立制动，视觉加速度不替代它。
-  max_step_angle: 0.10    # 每帧最大角度变化（弧度）≈ 5.7°/帧。
-                          # 斜率限幅，防止单帧跳变把云台甩飞。mpc.cpp 实际每帧增量上限
-                          # 取 min(max_step_angle, max_rate*dt)：50 Hz（dt=0.02 s）下 yaw 4.0*0.02=0.08、
-                          # pitch 3.4*0.02=0.068，都小于 0.10，由速率上限主导。
-  # ── 角度边界：2026-12-29 对齐电控 ──
-  # yaw：电控无机械终点、可连续旋转（ita_gimbal_control.cpp:1227 "yaw 可 360 度转，不限"；
-  #   params.yaml:945 "yaw 没有机械终点"）。视觉 yaw 目标是 atan2(gx,gz) 的结果，
-  #   值域 (-π, π]；电控对视觉 yaw 做最近圈解缠（ita_gimbal_control.cpp:1178-1179），
-  #   所以这里不是机械限位，只是 MPC 内部状态允许覆盖的指令范围，取 ±π = ±180°。
-  #   ⚠ extrinsics.yaw_off_deg 当前为 0；若以后标定出非零偏置使解算值超出 ±π，
-  #     需把该边界放宽到 π+|yaw_off_deg|（或让上游先做最近圈解缠）。
-  yaw_min: -3.141592653589793   # 偏航指令下限（弧度）= -π ≈ -180°
-  yaw_max: 3.141592653589793    # 偏航指令上限（弧度）= +π ≈ +180°
-  # pitch：电控操作窗口是相对底盘水平 ±30°（params.yaml:426/428 pitch_op_min/max_angle = ∓30deg，
-  #   gimbal_test_config.h:60-61），crt_gimbal.cpp:222-245 Gimbal_Pitch_Target_Manager 和
-  #   :478-479 把目标钳在 [-30°, +30°] 内。视觉接管时电控关掉 world frame
-  #   （ita_gimbal_control.cpp:676-678 Set_Pitch_World_Frame(0)），视觉 pitch 按相对底盘
-  #   软件角解释（:822-823、:864-876），与电控 Get_Now_Pitch_Angle()（相对底盘水平，
-  #   抬头为正，零位=真实水平）同域，所以视觉侧也直接取 ±30° = ±π/6 rad。
-  #   pitch_recover_margin=0.15、pitch_limit_margin=0.05（params.yaml:430/432）在当前
-  #   固件只有宏定义没有使用（GIMBAL_TEST_PITCH_RECOVER_MARGIN/LIMIT_MARGIN 仅见
-  #   params_generated.h 与 gimbal_test_config.h），不据此缩边界；机械保护
-  #   [-1.317, +0.853] rad 在 ±30° 之外，只是电控兜底。
-  pitch_min: -0.5235987755982988  # 俯仰指令下限（弧度）= -30° ≈ -0.5236 rad
-  pitch_max: 0.5235987755982988   # 俯仰指令上限（弧度）= +30° ≈ +0.5236 rad
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -546,13 +487,8 @@ transport:
                           # 电控靠"连续收到帧"判断视觉还活着
     timeout_ms: 200       # 电控侧的看门狗阈值：超过这么久没收到视觉的帧，
                           # 电控应该降级到手动。
-    output_mode: position # ★★ 位置环 / 速度环 —— **跟电控对齐的开关**
-                          # position（默认）：发 yaw_deg / pitch_deg，电控用自己的 PID 转到位
-                          # velocity        ：发 yaw_rate_deg_s / pitch_rate_deg_s，电控自己积分
-                          # 帧里两组字段同时存在，切换只影响填哪一组（另一组置 0）。
-                          # 所以改这个**不用改代码、也不用改协议**，改完重启就行。
-                          # 兼容旧键名 send_angles（true=position, false=velocity），
-                          # 两个都写时以 output_mode 为准
+    output_mode: position # 已固定为位置控制：始终发 yaw_deg/pitch_deg（电控自己闭环），同时把解算角速度
+                          # 填进 yaw_rate_deg_s/pitch_rate_deg_s 一起发；保留此键只为旧配置兼容
     file_path: /tmp/rm_ec.bin   # 写文件路径（mode=file 时才用，离线复盘用）
     assist_hz: 25         # 操作手提示帧（cmd 3）的发送频率。0 = 不发。
                           # 这组数据给 C 板，由它包成官方 0x0310 帧走图传链路，

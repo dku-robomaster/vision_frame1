@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
     // 这一条测的是"嵌套 int 能不能正确解析"，具体数值只是抽样。
     // ⚠ 改 rm_config.yaml 里的 transport.ec.baud 时，这里要跟着改。
     check(conf.get_int("transport.ec.baud", 0) == 115200, "嵌套 int 读对");
-    check(near(conf.get_double("mpc.q_rate", 0), 0.01, 1e-9), "多层缩进读对");
+    check(near(conf.get_double("camera.exposure.min_fps", 0), 30.0, 1e-9), "多层缩进读对");
   }
 
   // ③ 协议 schema

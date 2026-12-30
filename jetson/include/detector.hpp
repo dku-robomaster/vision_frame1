@@ -1,6 +1,6 @@
 // detector.hpp —— 检测模块的对外契约（检测算法 ↔ 后面的所有环节）
 //
-// 后面的所有环节（aimer 的 PnP/选板、EKF、弹道、MPC、辅助标记、io/transport、
+// 后面的所有环节（aimer 的 PnP/选板、EKF、弹道、辅助标记、io/transport、
 // overlay）只依赖这里的 Detector 接口和 types.h 的 Detection 数据，不依赖任何
 // 具体检测算法。当前默认实现是 owl_detector.cpp 的 OWL-ViT 提案 + OpenCV 装甲板精修；
 // 旧的 YOLO26-pose + TensorRT（trt_module.cpp 的 TrtModule）保留作参考/显式回退。

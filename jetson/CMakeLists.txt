@@ -52,14 +52,13 @@ set(SRC_PNP src/algorithms/pnp/aimer.cpp)
 set(SRC_PREDICTION src/algorithms/prediction/predictor.cpp)
 set(SRC_BALLISTICS src/algorithms/ballistics/ballistics.cpp
                    src/algorithms/ballistics/angle_solver.cpp)
-set(SRC_CONTROL src/algorithms/control/mpc.cpp)
 set(SRC_ASSIST src/algorithms/assist/assist.cpp)
 set(SRC_CAPTURE src/capture/camera.cpp src/capture/file_camera.cpp)
 set(SRC_COMM src/comm/transport.cpp src/comm/messages.cpp)
 set(SRC_SYSTEM src/system/config.cpp src/system/runtime.cpp)
 set(COMMON_SOURCES ${SRC_DETECTION} ${SRC_CAPTURE} ${SRC_SYSTEM})
 
-set(TARGETS rm_infer rm_pipeline rm_owl_detector_test rm_predictor_test rm_selector_test rm_ballistics_test rm_mpc_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
+set(TARGETS rm_infer rm_pipeline rm_owl_detector_test rm_predictor_test rm_selector_test rm_ballistics_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
 
 if(MVS_INCLUDE_DIR AND MVS_LIB_DIR)
   message(STATUS "找到 MVS SDK：include=${MVS_INCLUDE_DIR}  lib=${MVS_LIB_DIR} → 打开相机支持")
@@ -76,7 +75,7 @@ endif()
 add_executable(rm_infer src/app/main.cpp ${COMMON_SOURCES})
 add_executable(rm_pipeline src/app/pipeline_main.cpp
                           ${SRC_PNP} ${SRC_PREDICTION} ${SRC_BALLISTICS}
-                          ${SRC_CONTROL} ${SRC_ASSIST} ${SRC_COMM}
+                          ${SRC_ASSIST} ${SRC_COMM}
                           ${COMMON_SOURCES})
 # OWL+OpenCV 检测器单图 / 帧率验证（默认工厂加载 OWL engine + 文本 embedding）
 add_executable(rm_owl_detector_test src/tests/owl_detector_test.cpp ${COMMON_SOURCES})
@@ -86,8 +85,6 @@ add_executable(rm_selector_test src/tests/selector_test.cpp ${SRC_PNP} ${SRC_PRE
 # P6 验收：弹道逆解 + 延迟补偿
 add_executable(rm_ballistics_test src/tests/ballistics_test.cpp ${SRC_BALLISTICS}
                                  src/system/config.cpp)
-# P7 验收：MPC 输出平滑性
-add_executable(rm_mpc_test src/tests/mpc_test.cpp ${SRC_CONTROL} src/system/config.cpp)
 # P8 验收：辅助瞄准标记
 add_executable(rm_assist_test src/tests/assist_test.cpp ${SRC_ASSIST}
                              src/algorithms/ballistics/ballistics.cpp)

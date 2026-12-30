@@ -43,6 +43,9 @@ struct CameraConfig {
   int height = 1080;
   int exposure_us = 2000;       // 固定曝光 2 ms
   float gain_db = 8.0f;         // 固定增益 8 dB
+  // Gamma 暗光提亮（<1 提亮暗部）：MV-CS016 没有 GainSelector/HCG 节点，用 Gamma 提亮
+  bool gamma_enable = true;
+  double gamma = 0.60;
   bool trigger_mode = false;    // 必须 false（外触发模式收不到帧）
   // 相机自带的自动曝光/自动增益。**必须 false**：
   // 自动曝光会让帧率和延迟不可控，而且和"压曝光滤环境光"的思路冲突。

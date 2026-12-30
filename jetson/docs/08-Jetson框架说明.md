@@ -4,8 +4,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 「检测 → 预测 → 控制」三级流水线走一遍，最后变成给 C 板的 CAN 分片帧。
 所有参数从一个 YAML 读，所有帧格式从一个 YAML 读。
 
-相机 ──► 检测 ──► 预测 ──► 控制 ──► CAN 分片帧（0x310/0x311）──► C 板
-     (Detector 接口) (PnP+EKF+弹道) (MPC)
+相机 ──► 检测 ──► 预测（目标解算）──► CAN 分片帧（0x310/0x311）──► C 板
+     (Detector 接口) (PnP+EKF+弹道+目标解算)
 ## src 文件速查
 源码按类别分在 `src/` 的子目录里；内部消息层没有 `.cpp`，是 `include/umt/`（UMT 总线）和 `include/pipeline_msgs.hpp`（线程间消息结构）；对外发送/接收在 `src/comm/`。
 ### app/ · 入口与运行
@@ -20,7 +20,6 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | `pnp/` | `aimer.cpp` | PnP 解算、三目标独立误检过滤（target_filter）、最近目标选择与切板策略 |
 | `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
 | `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
-| `control/` | `mpc.cpp` | MPC 增益求解和每步控制输出（平滑、限幅） |
 | `assist/` | `assist.cpp` | 辅助瞄准标记（红十字、绿环）计算和投影；`will_hit_now()` 判“当前开火会不会命中” |
 ### capture/ · 采集
 | 文件 | 干什么 |
@@ -50,7 +49,6 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | `armor_filter_test.cpp` | 误检过滤器自测：旧装甲板判据 + 三目标通用几何/独立长宽比/位姿规则（不需要 OpenCV） |
 | `assist_test.cpp` | 辅助瞄准标记验收 |
 | `ballistics_test.cpp` | 弹道解算和延迟补偿验收 |
-| `mpc_test.cpp` | MPC 平滑性、限幅、滞后和抖动验收 |
 | `predictor_test.cpp` | EKF 合成目标序列收敛验收 |
 | `selector_test.cpp` | PnP + EKF + 选板 + 切换全链路验收 |
 | `transport_test.cpp` | 配置解析 + CRC + 组帧拆帧 + 重同步 + CAN 分片/重组验收 |
@@ -64,7 +62,6 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | ① | `sensors` 采集 | 从相机 grab 一帧，clone 一份，发到总线 | `camera.cpp`、`mvs_camera.cpp` |
 | ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 阈值/NMS + 按当前目标的 OpenCV 框内精修；armor 做灯条颜色分类，dot_matrix/black_rect 输出 BS），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
 | ③ | `predict` 预测 | 按当前目标规则过滤误检 → PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`armor_filter.hpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
-| ④ | `control` 控制 | MPC 把目标角变成平滑、限幅过的云台指令 | `mpc.cpp` |
 | ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示 + `will_hit`）发给 C 板；收 `ec_to_vision`（含 `gun_yaw/gun_pitch`、`cam_vx/vy/vz`） | `transport.cpp`、`messages.cpp` |
 | ⑥ | `overlay` 叠加 | 画框、画车心、画预测点、画红十字绿环；显示或存 PNG | `pipeline_main.cpp` |
 | ⑦ | `debug` 调试 | 组 `debug_frame` 发给 PC（只发数值不发图） | `transport.cpp`、`messages.cpp` |
@@ -79,7 +76,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 采集 | 相机在取下一帧的时候，上一帧的图像还得留着给检测用 → 必须 clone 一份 |
 | 检测 | 推理要 8 ms，不能挡住采集，否则帧率掉一半 |
 | 预测 | PnP + EKF 是几十毫秒级，不能挡住推理 |
-| 控制 | MPC 必须以固定周期跑（50 Hz），不能被检测的抖动带偏 |
+| 输出 | 预测线程解算的目标角直接进 `vision_to_ec`（不再经 MPC 平滑/限幅），位置角与角速度参考一起发，电控自己闭环 |
 | 通信 | CAN/串口写可能阻塞，不能挡住任何计算线程 |
 | 叠加 | 画图很慢（存 PNG 尤其慢），必须独立，否则会拖慢整条链 |
 
@@ -89,8 +86,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 |---|---|---|---|---|
 | `frames` | `FrameMsg` | 采集 | 检测 | 克隆后的图像 + 时间戳 |
 | `dets` | `DetsMsg` | 检测 | 预测、叠加、调试 | `Detection` 列表（四角点 + 类别 + 置信度）+ 时间戳 |
-| `target` | `TargetCmd` | 预测 | 控制 | 解算出的目标角、距离、目标板号 |
-| `cmd` | `TargetCmd` | 控制 | 通信、叠加、调试 | MPC 之后最终要发的云台指令 |
+| `cmd` | `TargetCmd` | 预测 | 通信、叠加、调试 | 预测线程解算出的目标角/角速度、距离、目标板号（直接下发，无 MPC） |
 | `assist` | `AssistMsg` | 预测 | 叠加、调试 | 红十字/绿环要用的数据 |
 
 ### 2.3 为什么要发两条帧给 C 板
@@ -116,7 +112,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 层 | 文件 | 职责 |
 |---|---|---|
 | 应用层 | `pipeline_main.cpp` | 八线程的创建与编排、发布订阅、运行模式 |
-| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `mpc.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 / `will_hit` 判定 |
+| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 / `will_hit` 判定 |
 | 传输层 | `transport.cpp` `messages.cpp` | 帧编解码、CRC16、重同步、CAN 7 字节分片/重组、通道（SocketCAN/串口/UDP/文件）、应用层消息 |
 | 采集层 | `camera.cpp` `mvs_camera.cpp` `file_camera.cpp` | `Camera` 抽象（open/grab/close）、海康 MVS、离线图片目录 |
 | 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、按目标文本 embedding 相似度、proposal NMS、OpenCV 三目标精修（armor 灯条+B/R 颜色分类；dot_matrix 彩色面板；black_rect 暗矩形） |
@@ -369,7 +365,6 @@ cd ~/rm_vision/jetson
 | `rm_predictor_test 150` | EKF：车心 / 速度 / 角速度 / 外推 50 ms |
 | `rm_selector_test 150` | 切板策略：抖动 / 锁定板正对度 |
 | `rm_ballistics_test` | 弹道：逆解回代 / k1=0 退化 / 延迟补偿 |
-| `rm_mpc_test` | MPC：30° 阶跃 / 切换限幅 / 匀速滞后 / 末端抖动 |
 | `rm_assist_test` | 辅助瞄准：两个标记 + 投影回画面 |
 | `rm_transport_test config/rm_config.yaml config/protocol.yaml` | 配置解析 + CRC + 组帧拆帧 + 重同步 |
 | `rm_config_check config/rm_config.yaml` | 配置体检：缺键 / 多余键 / 逐键对账 |

@@ -1,4 +1,4 @@
-// mvs_camera.cpp —— 海康 MVS 相机接入口（**需要在装了 MVS SDK 的机器上编译**）
+﻿// mvs_camera.cpp —— 海康 MVS 相机接入口（**需要在装了 MVS SDK 的机器上编译**）
 //
 // ⚠ 状态：**未在真机编译验证**。目标机器（Jetson）目前没装 MVS SDK，
 //   所以这段代码只写好了接口和调用顺序，等 SDK 到位后打开编译开关再调。
@@ -92,6 +92,45 @@ class MvsCamera : public Camera {
                   << std::hex << r << std::dec << std::endl;
       }
     }
+    // 增益类型：MV-CS016-10UC 没有 GainSelector/GainMode/HCG 节点（0x80000109），
+    // 不支持切换 HCG；有 GainSelector 且提供 HCG 选项的机型才自动切过去。
+    {
+      MVCC_ENUMVALUE gs{};
+      const int r_gs = MV_CC_GetEnumValue(handle_, "GainSelector", &gs);
+      if (r_gs == MV_OK) {
+        bool switched = false;
+        for (unsigned i = 0; i < gs.nSupportedNum && i < 16; ++i) {
+          MVCC_ENUMENTRY e{};
+          e.nValue = gs.nSupportValue[i];
+          if (MV_CC_GetEnumEntrySymbolic(handle_, "GainSelector", &e) == MV_OK &&
+              std::strstr(e.chSymbolic, "HCG") != nullptr) {
+            const int r = MV_CC_SetEnumValue(handle_, "GainSelector", e.nValue);
+            std::printf("[mvs] GainSelector → %s (%s)\n", e.chSymbolic,
+                        r == MV_OK ? "OK" : "FAIL");
+            switched = true;
+            break;
+          }
+        }
+        if (!switched) std::printf("[mvs] GainSelector 存在但没有 HCG 选项\n");
+      } else {
+        std::printf("[mvs] 无 GainSelector/HCG 节点（ret=0x%x），保持固定增益 %.2f dB\n",
+                    r_gs, gain_db_);
+      }
+    }
+    // Gamma 提亮暗部：GammaSelector=User(1) + GammaEnable=true + Gamma（0.5~0.8 区间）
+    if (cfg_.gamma_enable) {
+      set_enum("GammaSelector", 1);
+      const int r_ge = MV_CC_SetBoolValue(handle_, "GammaEnable", true);
+      if (r_ge != MV_OK) {
+        std::cerr << "[mvs] 设置 GammaEnable 失败 0x" << std::hex << r_ge << std::dec
+                  << std::endl;
+      }
+      const int r_gam = MV_CC_SetFloatValue(handle_, "Gamma", static_cast<float>(cfg_.gamma));
+      if (r_gam != MV_OK) {
+        std::cerr << "[mvs] 设置 Gamma=" << cfg_.gamma << " 失败 0x" << std::hex << r_gam
+                  << std::dec << std::endl;
+      }
+    }
     // 像素格式：必须在 StartGrabbing 之前改
     MV_CC_SetEnumValue(handle_, "PixelFormat", PixelType_Gvsp_BGR8_Packed);
 
@@ -119,6 +158,18 @@ class MvsCamera : public Camera {
                 r_ea == MV_OK ? static_cast<int>(ea.nCurValue) : -1,
                 r_ga == MV_OK ? static_cast<int>(ga.nCurValue) : -1,
                 r_wb == MV_OK ? static_cast<int>(wb.nCurValue) : -1);
+    {
+      MVCC_FLOATVALUE gv_gamma{};
+      MVCC_ENUMVALUE gsel{};
+      bool gen = false;
+      const int r_gam = MV_CC_GetFloatValue(handle_, "Gamma", &gv_gamma);
+      const int r_gen = MV_CC_GetBoolValue(handle_, "GammaEnable", &gen);
+      const int r_gsel = MV_CC_GetEnumValue(handle_, "GammaSelector", &gsel);
+      std::printf("[mvs] Gamma 回读：GammaEnable=%d  GammaSelector=%d  Gamma=%.2f\n",
+                  r_gen == MV_OK ? static_cast<int>(gen) : -1,
+                  r_gsel == MV_OK ? static_cast<int>(gsel.nCurValue) : -1,
+                  r_gam == MV_OK ? gv_gamma.fCurValue : -1.f);
+    }
     if ((r_ea == MV_OK && ea.nCurValue != 0) || (r_ga == MV_OK && ga.nCurValue != 0) ||
         (r_wb == MV_OK && wb.nCurValue != 0)) {
       std::cerr << "[mvs] ⚠ 自动曝光/自动增益/自动白平衡没有完全关闭，检查相机节点" << std::endl;

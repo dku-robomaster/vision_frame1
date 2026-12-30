@@ -3,7 +3,7 @@
 // 为什么自己写而不是用 yaml-cpp：
 //   Jetson 上没装 yaml-cpp，也不打算为了读几个标量去装依赖。
 //   但配置要能**分节 + 嵌套**（相机/内参/外参/弹道/…），不能像现在这样
-//   每个模块各写一遍 `key: value` 的 if-else（aimer.cpp / angle_solver.cpp / mpc.cpp 各一份）。
+//   每个模块各写一遍 `key: value` 的 if-else（aimer.cpp / angle_solver.cpp 各一份）。
 //   所以这里实现一个**够用就好的 YAML 子集**：
 //     · 缩进嵌套 map        camera:  →  exposure:  →  target_bright: [...]
 //     · 标量 int/float/bool/字符串（含引号）

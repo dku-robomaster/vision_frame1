@@ -170,19 +170,19 @@ frames:
       - name: yaw_deg
         type: f32
         unit: deg
-        desc: 云台偏航指令（右为正）。output_mode=velocity 时这一项恒为 0
+        desc: 云台偏航目标角（右为正，度）。视觉始终按位置控制下发；同时 yaw_rate_deg_s 给出角速度参考
       - name: pitch_deg
         type: f32
         unit: deg
-        desc: 云台俯仰指令（上为正）。output_mode=velocity 时这一项恒为 0
+        desc: 云台俯仰目标角（上为正，度）。视觉始终按位置控制下发；同时 pitch_rate_deg_s 给出角速度参考
       - name: yaw_rate_deg_s
         type: f32
         unit: deg/s
-        desc: 偏航角速度指令。output_mode=position 时这一项恒为 0
+        desc: 偏航角速度参考（度/秒，目标角相邻帧差分低通）。位置控制下也同时发送，不再置 0
       - name: pitch_rate_deg_s
         type: f32
         unit: deg/s
-        desc: 俯仰角速度指令。output_mode=position 时这一项恒为 0
+        desc: 俯仰角速度参考（度/秒，目标角相邻帧差分低通）。位置控制下也同时发送，不再置 0
       - name: distance
         type: f32
         unit: m

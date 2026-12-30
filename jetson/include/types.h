@@ -7,7 +7,7 @@
 // ⚠ Detection 是“检测器 → 后续所有环节”的契约（detector.hpp 有完整说明）：
 //   检测器只填 pts[4] / class_id / conf / bbox；类别编号约定见下面 kClassNames。
 //   换检测算法（不再用 YOLO）时改检测器实现即可，后面的 PnP/选板/EKF/弹道/
-//   MPC/传输/叠加都不依赖具体检测算法，也不用改这些结构。
+//   传输/叠加都不依赖具体检测算法，也不用改这些结构。
 #pragma once
 
 #include <array>
@@ -83,13 +83,13 @@ struct Armor {
 // 角度和角速度**两组都填**，具体发哪一组由 transport.ec.output_mode 决定：
 //   · output_mode: position → 用电控的位置环，发 yaw/pitch（云台自己转到位）
 //   · output_mode: velocity → 用电控的速度环，发 yaw_rate/pitch_rate（云台按速度积分）
-// 为什么不只算一组：两组数据的来源不同（角度来自弹道解算，角速度来自 MPC），
+// 两组都填：角度来自弹道解算；角速度是相邻帧解算角差分低通（电控按位置环执行，速率作参考）。
 // 而且真实云台两种环都可能被抓；留两组就不用为了换环回去改算法。
 struct TargetCmd {
   float yaw = 0.f;             // 度，云台偏航**角度**指令
   float pitch = 0.f;           // 度，云台俯仰**角度**指令
-  float yaw_rate_deg = 0.f;    // 度/秒，云台偏航**角速度**指令（MPC 输出）
-  float pitch_rate_deg = 0.f;  // 度/秒，云台俯仰**角速度**指令（MPC 输出）
+  float yaw_rate_deg = 0.f;    // 度/秒，云台偏航角速度参考（目标角相邻帧差分低通）
+  float pitch_rate_deg = 0.f;  // 度/秒，云台俯仰角速度参考（目标角相邻帧差分低通）
   float distance = 0.f;        // 米
   float omega_deg = 0.f;       // 目标角速度（deg/s，反陀螺用）
   uint8_t target_id = 255;     // 目标板编号 1-7，255=无

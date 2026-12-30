@@ -1,6 +1,6 @@
 # jetson
 
-Jetson 上的 C++ 实时视觉主程序：相机取帧、OWL+OpenCV 检测、PnP/EKF、弹道、MPC 和 C 板通信。
+Jetson 上的 C++ 实时视觉主程序：相机取帧、OWL+OpenCV 检测、PnP/EKF、弹道/目标解算，以及 C 板通信。
 
 ## 1. 编译
 
@@ -101,7 +101,6 @@ sudo ip link set can0 up type can bitrate 1000000
 ./build/rm_transport_test config/rm_config.yaml config/protocol.yaml
 ./build/rm_predictor_test 150
 ./build/rm_ballistics_test
-./build/rm_mpc_test
 ```
 
 更详细的模块说明和排错见 `docs/08-Jetson框架说明.md`、`docs/08-Jetson踩坑与排错.md`；提示词工具见 `tools/README.md`。PC 的 `jetson\` 是主副本，板子 `~/rm_vision/jetson` 是上传副本，改完上传/编译。
@@ -112,8 +111,12 @@ Jetson 已配置：`robomaster` 账户无密码（SSH 本机公钥/空密码、G
 
 已安装并启用 systemd 服务 `rm-vision.service`：每次上电自动拉起 `can0` 并运行
 `rm_pipeline --camera --mode test --target black_rect --seconds 0`。
-服务启动前先跑 `jetson/wait_can.sh`：等 `can0` 进入 ERROR-ACTIVE 且总线上已经能收到帧（C 板/电调就绪）才启动 `rm_pipeline`，避免上电时 C 板尚未就绪、Jetson 先发 0x310 无人 ACK 把 `mttcan` 拖进 bus-off 循环。
-`wait_can.sh` 不设超时（unit 配了 `TimeoutStartSec=infinity`）。运行中相机连续 5 次取帧失败（线松/掉电 `0x80000007`）或 CAN 连续 50 次发送失败时，`rm_pipeline` 会主动退出，由 systemd `Restart=always` 重启并重新走 `wait_can`，自动重连相机/等待 CAN 恢复到有帧。
+服务启动前跑 `jetson/wait_can.sh`，但它只做**有界**的接口准备（最多 `WAIT_CAN_SECS`，默认 3 秒：试着把 `can0` 配成 1 Mbps / restart-ms 200），**不要求总线上有帧**，超时也 `exit 0` 放行 `rm_pipeline`。无云台/C 板（CAN RX=0）时相机→检测→UDP→viewer 照常启动和录像；unit 里 `TimeoutStartSec=20`，不会再卡在 `activating(start-pre)`。
+
+无 CAN / 总线异常时的降级与自动恢复在 `CanTransport`（`src/comm/transport.cpp`）里：
+独立 RX-only 监听线程持续看总线上任意 CAN 帧；**只有最近 400 ms 内总线上有帧（有别的节点能 ACK）才允许写 0x310**，否则进入降级态：`write()` 不碰内核发送队列（直接丢弃并计数，对上层仍算成功，不会触发 50 次失败退出），避免无 ACK 造成 `echo_skb occupied` / bus-off 循环；降级期间每 3 秒自动 `ip link set can0 down/up`（需要 root 权限时自动走免密 sudo），复位 mttcan 并继续只监听。C 板/云台重新接回、总线上出现帧后自动恢复发送，无需重启服务/Jetson。接口在启动时不存在也不阻塞：`CanTransport::open()` 仍返回 true，后台持续重试。
+
+相机连续 5 次取帧失败（线松/掉电 `0x80000007`）时 `rm_pipeline` 主动退出，由 systemd `Restart=always` 重启并重新 `open` 相机，USB 重新插上后自动恢复；UDP 调试链路无连接状态，viewer 重启后继续收，录像在收到第一帧后才创建文件。
 
 ```bash
 ssh robomaster@<Jetson IP>              # 无需密码
@@ -138,4 +141,6 @@ python pc\monitor\viewer.py --udp 5600 --seconds 5   # 跑 5 秒自动退出，�
 
 没收到帧也会显示等待窗口；录像在收到第一帧图像后才创建文件，一帧都没收到时退出会提示“未收到任何画面帧，录像文件未生成”。`transport.debug.image_max_bytes: 30000` 限制单帧（帧头+JPEG+CRC）大小，这条 WiFi 上 36 KB 以上的 UDP 包会丢，超限时自动降 JPEG 质量/缩图。
 
-当前测试配置：`camera.exposure.exposure_time_us: 6000`、`gain_db: 8.0`，其余相机自动项保持关闭；自启服务参数 `--mode test --target black_rect --seconds 0`。
+当前测试配置：`camera.exposure.exposure_time_us: 6000`、`gain_db: 8.0`、`gamma_enable: true`、`gamma: 0.60`（MV-CS016-10UC 没有 `GainSelector`/`GainMode`/`HCG` 节点，不支持切 HCG，改用 Gamma 提亮暗部），其余相机自动项保持关闭；自启服务参数 `--mode test --target black_rect --seconds 0`。
+
+目标解算结果由预测线程直接推给 io 线程发 `vision_to_ec`，已删除 MPC（不再做 MPC 平滑/限幅）。`yaw_deg/pitch_deg` 始终按位置控制填解算目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 同时填相邻帧目标角差分低通得到的角速度参考；`transport.ec.output_mode` 保留只为配置兼容。

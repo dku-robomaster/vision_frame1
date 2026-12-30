@@ -55,7 +55,6 @@
 #include "config.hpp"
 #include "messages.hpp"
 #include "runtime.hpp"
-#include "mpc.hpp"
 #include "transport.hpp"
 #include "camera.hpp"
 #include "pipeline_msgs.hpp"
@@ -372,8 +371,7 @@ int main(int argc, char** argv) {
   //   检测 0 帧）。这里三个 publisher 都提前创建，subs 循环里再把 Stopped 当「还没就绪」重试。
   umt::Publisher<rm::FrameMsg> pub_frames("frames");
   umt::Publisher<rm::DetsMsg> pub_dets("dets");
-  umt::Publisher<rm::TargetCmd> pub_target("target");
-  umt::Publisher<rm::TargetCmd> pub_cmd("cmd");     // P7：MPC 之后的云台指令
+  umt::Publisher<rm::TargetCmd> pub_cmd("cmd");     // 目标解算结果直接下发
   umt::Publisher<rm::AssistMsg> pub_assist("assist"); // P8：辅助瞄准标记数据
   // 合成画面：overlay 线程画完 → 图像线程编码成 JPEG 发给 PC（只在 test 模式）
   umt::Publisher<rm::CanvasMsg> pub_canvas("canvas");
@@ -401,11 +399,6 @@ int main(int argc, char** argv) {
   rm::AngleSolver solver;
   solver.load(rcfg);
   const rm::SolverConfig scfg = solver.config();
-
-  // P7：输出层 MPC
-  rm::MpcConfig mcfg;
-  rm::MpcController mpc(mcfg);
-  mpc.load(rcfg);
 
   // 相机参数
   const rm::CameraConfig camcfg = rm::load_camera_config(rcfg);
@@ -526,7 +519,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  rm::ThreadStats st_pred, st_io, st_ctrl;
+  rm::ThreadStats st_pred, st_io;
   // 电控帧实际发送统计（should_send 通过且 send 成功才计入；CAN/file/serial 通用）
   Latency lat_tx_gap;
   uint64_t tx_v2e_ok = 0, tx_assist_ok = 0;
@@ -913,6 +906,11 @@ int main(int argc, char** argv) {
   std::thread th_pred([&]() {
     umt::Subscriber<rm::DetsMsg> sub("dets", 1);
     const float default_v0 = static_cast<float>(solver.config().ball.v0);
+    // 目标解算结果直接下发：云台目标角速度由相邻帧解算角差分 + 低通得到，
+    // 和位置角一起填进 vision_to_ec（电控按位置环执行，速率字段作参考/前馈）。
+    double prev_yaw = 0.0, prev_pitch = 0.0, prev_ts = 0.0;
+    double rate_yaw = 0.0, rate_pitch = 0.0;
+    bool have_prev = false;
     while (g_running) {
       rm::DetsMsg dm;
       try {
@@ -966,11 +964,25 @@ int main(int argc, char** argv) {
               aimer.predict_armor_at(t_ms, out);
               lead_pos[0] = out[0]; lead_pos[1] = out[1]; lead_pos[2] = out[2];
             });
-        if (!sol.ok) { pub_target.push(cmd); ++st_pred.count; continue; }
+        if (!sol.ok) { pub_cmd.push(cmd); ++st_pred.count; continue; }
         cmd.yaw = static_cast<float>(sol.yaw_rad * 57.29578);
         cmd.pitch = static_cast<float>(sol.pitch_rad * 57.29578);
         cmd.distance = static_cast<float>(sol.dist);
         cmd.omega_deg = dec.omega_deg;          // 目标角速度（给电控判反陀螺）
+        {
+          const double dt = have_prev ? (static_cast<double>(cmd.ts) - prev_ts) / 1000.0 : 0.0;
+          if (have_prev && dt > 1e-3 && dt < 0.5) {
+            double ry = (cmd.yaw - prev_yaw) / dt;
+            double rp = (cmd.pitch - prev_pitch) / dt;
+            ry = std::max(-180.0, std::min(180.0, ry));
+            rp = std::max(-180.0, std::min(180.0, rp));
+            rate_yaw = 0.7 * rate_yaw + 0.3 * ry;
+            rate_pitch = 0.7 * rate_pitch + 0.3 * rp;
+          }
+          prev_yaw = cmd.yaw; prev_pitch = cmd.pitch; prev_ts = cmd.ts; have_prev = true;
+          cmd.yaw_rate_deg = static_cast<float>(rate_yaw);
+          cmd.pitch_rate_deg = static_cast<float>(rate_pitch);
+        }
         // 类别 → 板号：模型类别是 B1..B5,BO,BS,R1..R5,RO,RS；
         // 敌方那一组的类别序号 +1 就是板号（BO/BS = 大装甲/英雄，算 6/7）
         const int enemy_base = (cur_ours == rm::TeamColor::kRed) ? 0 : 7;
@@ -998,62 +1010,7 @@ int main(int argc, char** argv) {
       if (st_pred.count == 0) st_pred.t_first_ms = now_ms();
       st_pred.t_last_ms = now_ms();
       ++st_pred.count;
-      pub_target.push(cmd);
-    }
-  });
-
-  // ---- 线程 5（P7）：控制层 MPC ----
-  // 输入：predict 给的「应该瞄哪」；输出：平滑、限幅过的「云台指令」
-  std::thread th_ctrl([&]() {
-    umt::Subscriber<rm::TargetCmd> sub("target", 1);
-    double prev_yaw = 0.0, prev_pitch = 0.0, prev_ts = 0.0;
-    bool have_prev = false;
-    double rate_yaw = 0.0, rate_pitch = 0.0;
-    while (g_running) {
-      rm::TargetCmd cmd;
-      try {
-        cmd = sub.pop_for(200);
-      } catch (const umt::MessageError_Stopped&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        continue;
-      } catch (const umt::MessageError_Timeout&) {
-        continue;
-      } catch (const rm::TargetCmd&) {
-        continue;
-      } catch (const std::exception& e) {
-        std::cerr << "[control] 退出：" << e.what() << std::endl;
-        break;
-      }
-      const double dt = have_prev ? (static_cast<double>(cmd.ts) - prev_ts) / 1000.0 : 0.0;
-      // 目标角速度：相邻两帧有限差分 + 低通（差分对跳变敏感，必须滤）
-      if (have_prev && dt > 1e-3 && dt < 0.5) {
-        double ry = (cmd.yaw - prev_yaw) / dt;
-        double rp = (cmd.pitch - prev_pitch) / dt;
-        ry = std::max(-180.0, std::min(180.0, ry));
-        rp = std::max(-180.0, std::min(180.0, rp));
-        rate_yaw = 0.7 * rate_yaw + 0.3 * ry;
-        rate_pitch = 0.7 * rate_pitch + 0.3 * rp;
-      }
-      prev_yaw = cmd.yaw; prev_pitch = cmd.pitch; prev_ts = cmd.ts;
-      have_prev = true;
-
-      // distance<=0 表示这一帧没有有效目标 → 云台回中
-      const bool has_target = cmd.distance > 0.1f;
-      const double ref_yaw = has_target ? cmd.yaw * 0.01745329 : 0.0;
-      const double ref_pitch = has_target ? cmd.pitch * 0.01745329 : 0.0;
-      const auto out = mpc.step(ref_yaw, ref_pitch,
-                                has_target ? rate_yaw * 0.01745329 : 0.0,
-                                has_target ? rate_pitch * 0.01745329 : 0.0, dt);
-      rm::TargetCmd c2 = cmd;
-      c2.yaw = static_cast<float>(out.yaw * 57.29578);
-      c2.pitch = static_cast<float>(out.pitch * 57.29578);
-      // 角速度指令也一起带上：output_mode=velocity 时用的是这一组
-      c2.yaw_rate_deg = static_cast<float>(out.yaw_rate * 57.29578);
-      c2.pitch_rate_deg = static_cast<float>(out.pitch_rate * 57.29578);
-      if (st_ctrl.count == 0) st_ctrl.t_first_ms = now_ms();
-      st_ctrl.t_last_ms = now_ms();
-      ++st_ctrl.count;
-      pub_cmd.push(c2);
+      pub_cmd.push(cmd);
     }
   });
 
@@ -1067,7 +1024,7 @@ int main(int argc, char** argv) {
   //     0：不输出目标、不发 assist_to_ec，只按 tx_hz 发 valid=0 的安全心跳，
   //        让 C 板 Manifold.Get_Status() 保持 ENABLE（X 键才能继续在 C 板切回 AUTO）。
   std::thread th_io([&]() {
-    umt::Subscriber<rm::TargetCmd> sub("cmd", 1);   // P7：收 MPC 之后的指令
+    umt::Subscriber<rm::TargetCmd> sub("cmd", 1);   // 收目标解算结果（predict 直接发布）
     umt::Subscriber<rm::AssistMsg> sub_assist("assist", 1);  // 最近一次解算（will_hit 用）
     uint64_t last_print = 0;
     rm::tx::VisionToEc v;
@@ -1195,13 +1152,12 @@ int main(int argc, char** argv) {
           // 检测/解算线程仍在跑，但结果在这里被门控掉（suppressed）。
           fill_safe_heartbeat(++seq);
         } else {
-          // 位置环 / 速度环：只填要用的那一组，另一组按协议约定置 0 ——
-          // 这样电控那边"收到什么就按什么执行"，不需要自己猜是哪一种。
-          const bool pos_mode = (ec_lc.output_mode == rm::tx::OutputMode::kPosition);
-          v.yaw_deg = pos_mode ? cmd.yaw : 0.f;
-          v.pitch_deg = pos_mode ? cmd.pitch : 0.f;
-          v.yaw_rate_deg_s = pos_mode ? 0.f : cmd.yaw_rate_deg;
-          v.pitch_rate_deg_s = pos_mode ? 0.f : cmd.pitch_rate_deg;
+          // 视觉始终按位置控下发：yaw/pitch 是解算出来的绝对目标角（电控自己闭环）；
+          // 同时把同一解的目标角速度填进 rate 字段，供电控参考/前馈，不再置 0。
+          v.yaw_deg = cmd.yaw;
+          v.pitch_deg = cmd.pitch;
+          v.yaw_rate_deg_s = cmd.yaw_rate_deg;
+          v.pitch_rate_deg_s = cmd.pitch_rate_deg;
           v.distance = cmd.distance;
           v.omega_deg_s = cmd.omega_deg;
           v.valid = (cmd.distance > 0.1f) ? 1 : 0;
@@ -1473,7 +1429,6 @@ int main(int argc, char** argv) {
   th_det.join();
   th_ovl.join();
   th_pred.join();
-  th_ctrl.join();
   th_io.join();
   th_dbg.join();
   th_img.join();
@@ -1512,8 +1467,6 @@ int main(int argc, char** argv) {
               (unsigned long long)st_ovl.count, st_ovl.fps());
   std::printf("  predict    帧 %6llu   %.1f fps   有效目标 %d 帧\n",
               (unsigned long long)st_pred.count, st_pred.fps(), n_valid_target.load());
-  std::printf("  control    帧 %6llu   %.1f fps\n",
-              (unsigned long long)st_ctrl.count, st_ctrl.fps());
   std::printf("  io         帧 %6llu   %.1f fps\n",
               (unsigned long long)st_io.count, st_io.fps());
   if (n_valid_target.load() > 0) {
