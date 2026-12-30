@@ -46,6 +46,12 @@ struct CameraConfig {
   // Gamma 暗光提亮（<1 提亮暗部）：MV-CS016 没有 GainSelector/HCG 节点，用 Gamma 提亮
   bool gamma_enable = true;
   double gamma = 0.60;
+  // 手动白平衡：MV-CS016-10UC 的 BalanceRatio 是 int 节点（1..16376，由 BalanceRatioSelector
+  // 选 Red/Green/Blue）。相机不保存参数，每次 open() 都要重写；三项都 >0 且开关打开才生效。
+  bool white_balance_manual = false;
+  int wb_red = 0;
+  int wb_green = 0;
+  int wb_blue = 0;
   bool trigger_mode = false;    // 必须 false（外触发模式收不到帧）
   // 相机自带的自动曝光/自动增益。**必须 false**：
   // 自动曝光会让帧率和延迟不可控，而且和"压曝光滤环境光"的思路冲突。

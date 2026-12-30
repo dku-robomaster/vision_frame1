@@ -71,11 +71,13 @@ camera:
                           # 这个值只是"打开相机时申请的上限"
 
   # ───────────────────────────── 曝光与增益（固定，禁止自动）
-  # 当前测试固定 6 ms、增益 8 dB。自动曝光/自动增益/自动白平衡/
-  # 启动自动调亮全部禁用（代码也会强制关闭，不允许通过配置打开）。
+  # 硬约束（2026-12-30 舰长）：exposure_time_us 必须严格 < 3000 us。
+  # 现行值 2800 us / 14.6 dB / Gamma 0.60 / 手动白平衡：真机 1440×1080 实测
+  # mean 117.7、p50 110、p95 224、p99 237、≥250 像素 0.07%、白桌 R/G 0.999、B/G 0.998。
+  # 自动曝光/自动增益/自动白平衡/启动自动调亮全部禁用（代码强制关闭，不允许配置打开）。
   exposure:
-    exposure_time_us: 6000   # 固定曝光 6 ms（6000 us，测试用）
-    gain_db: 8.0             # 固定增益 8 dB
+    exposure_time_us: 2800   # 固定曝光 2.8 ms（严格 <3000 us；6000→2800 少 1.10 stop 进光）
+    gain_db: 14.6            # 固定增益 14.6 dB（补偿曝光损失；节点上限 16.981 dB）
     exposure_auto: false     # 必须 false，代码强制关闭
     gain_auto: false         # 必须 false，代码强制关闭
     white_balance_auto: false  # 必须 false，代码强制关闭自动白平衡
@@ -89,7 +91,14 @@ camera:
     # 暗光提亮：MV-CS016-10UC 没有 GainSelector/HCG 节点（不支持 HCG 切换），
     # 改开 Gamma（GammaSelector=User）提亮暗部；gamma 取 0.5~0.8。
     gamma_enable: true
-    gamma: 0.60
+    gamma: 0.60              # 保持 0.60；实测 0.65/0.70/0.75 提对比但高光更易溢出
+    # 手动白平衡：MV-CS016-10UC 的 BalanceRatio 是 int 节点（1..16376），三通道由
+    # BalanceRatioSelector 选。数值来自 2026-12-30 白桌 ROI 标定（Red 1153/Green 1024/Blue 2751）；
+    # 相机断电不保存，每次 open() 由 mvs_camera.cpp 重写。环境光明显变化后需重新标。
+    white_balance_manual: true
+    wb_red: 1153
+    wb_green: 1024
+    wb_blue: 2751
 
   # ───────────────────────────── 标定板规格
   chessboard:
@@ -180,6 +189,11 @@ armor:
 #    · armor 额外检查两条灯条：长度差 ≤ strip_len_diff_tol、夹角 ≤ strip_parallel_tol_deg
 #    · black_rect / dot_matrix 没有灯条，不做等长/平行检查
 #    · 每个目标各自配置 aspect_min/aspect_max 与位姿限制（深度/正面朝向/重投影/支深度比）
+#    · led_square: true = 启用 2027 新方形 LED 点阵屏快速通道（armor / dot_matrix 各自可关）：
+#      OwlDetector 先用高亮蓝/红 LED 颜色找方形候选 → 以候选为中心裁 4×候选大小的聚焦 ROI
+#      放大送 OWL（5m 远距小屏整图缩到 512 只有 ~13px，文本分数 0.02~0.03 检不到；裁 160px
+#      放大后同一提示词 0.15~0.35）→ LED 方框精修（minAreaRect 四角）。
+#      旧式双灯条装甲板（armor）与旧全亮 LED 大屏（dot_matrix）仍走原有精修路径。
 #
 #  ⚠ armor 灯条容差不是拍脑袋写的，来自训练集 pc/data/XJTLU_2023_Detection_ALL
 #    全部 13506 个标注框实测：
@@ -197,8 +211,8 @@ target_filter:
   max_area_frac: 0.95          # 四边形面积 / 当前帧整图面积 上限
   targets:
     armor:                     # 装甲板：灯条配对目标
-      aspect_min: 0.05         # 宽/高 允许范围（正对时 132/54≈2.44；侧视趋近 0，俯视变大）
-      aspect_max: 12.0
+      aspect_min: 0.35         # 宽/高 允许范围：旧双灯条板正对 132/54≈2.44，2027 方形 LED 点阵板 ≈1.0
+      aspect_max: 6.0          # 原 [0.05,12] 收窄；仍覆盖旧板斜视/大倾角，同时挡住细长误检
       width_mm: 132.0          # PnP 物点物理宽/高（毫米）；armor 固定用 132×54
       height_mm: 54.0
       allow_swap_wh: false     # 装甲板方向固定，不自动交换宽高
@@ -209,6 +223,7 @@ target_filter:
       require_front_facing: true    # 发光面必须朝向相机（背面解是 PnP 二义性错解）
       branch_depth_ratio: 3.0       # PnP 两支深度差超过这个倍数 → 关键点退化
       max_reproj_px: 8.0            # 重投影 RMS 误差上限
+      led_square: true              # 2027 新方形 LED 点阵装甲板快速通道（颜色候选→聚焦裁剪→LED 方框精修）
     black_rect:                # 复写纸/深色矩形（仅 test 模式）
       aspect_min: 0.167        # 约 1/6（对应 Python 快速精修 max/min side ≤ 6）
       aspect_max: 6.0
@@ -221,16 +236,17 @@ target_filter:
       branch_depth_ratio: 3.0
       max_reproj_px: 25.0      # 纸张是大目标，像素重投影按绝对像素放宽（参考图实测 16.1px）
     dot_matrix:                # 点阵屏/LED 面板（默认目标）
-      aspect_min: 0.222        # 约 1/4.5（对应 Python 面板精修 max/min side ≤ 4.5）
-      aspect_max: 4.5
+      aspect_min: 0.50         # 2027 方形 LED 屏：实测投影宽/高 0.72~1.32，收紧到 [0.50,2.0]
+      aspect_max: 2.0          # 旧全亮方屏 ≈0.93 兼容；旧横/竖非方屏不再放行
       width_mm: 160.0          # PnP 物点：点阵屏实际宽×高 160×160 mm
       height_mm: 160.0
       allow_swap_wh: true      # 横屏/竖屏自动匹配宽高方向
       min_depth_m: 0.20        # 160×160 点阵屏近距测试允许到 0.20 m（参考图约 0.28 m）
-      max_depth_m: 12.0
+      max_depth_m: 18.0        # 5m@15mm 素材小屏 ~35px，按 160mm + 本机 fx 解出 9.5~14.3m；四角略收时到 16.0m，留余量到 18m
       require_front_facing: true    # LED 面板只看得见发光面
       branch_depth_ratio: 3.0
       max_reproj_px: 20.0      # 点阵屏大目标：绝对像素上限放宽（参考图实测 11.5px；armor 仍 8px）
+      led_square: true         # 2027 暗底 LED 方形点阵屏快速通道（颜色候选→聚焦裁剪→LED 方框精修）
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -360,14 +376,29 @@ model:
   #   black_rect 复写纸/深色矩形（不做颜色分类，输出 6=BS；⚠ 只允许 --mode test，其他运行模式启动前报错退出）
   #   dot_matrix 点阵屏/LED 面板（不做颜色分类，输出 6=BS）
   # 命令行 --target 覆盖 prompt_mode；--prompt-index N 覆盖 prompt；环境变量 RM_OWL_TARGET / RM_OWL_PROMPT_INDEX 同效。
+  # 2027 新提示词（按官方 5m@15mm 视频实测，阈值 0.060）：
+  #   armor 组：0 颜色中立（蓝/红都可用）、1 蓝方专用、2 红方专用、3 LED 方形补充、
+  #             4..7 旧双灯条装甲板（原 0..3 条，切换 --prompt-index 4 起）
+  #   dot_matrix 组：0 颜色中立、1 蓝方专用、2 红方专用、
+  #                  3..6 旧全亮 LED 大屏（原 0..3 条，切换 --prompt-index 3 起）
+  #   实测（160px 裁剪、Blue3/Red3 代表帧）：中性词 "a glowing neon square on a robot"
+  #     蓝 0.190(min 0.120) / 红 0.156(min 0.064)
+  #     蓝专用 "a glowing blue square on a robot" 0.252(min 0.187)
+  #     红专用 "a glowing red square on a robot" 0.214(min 0.085)
+  #   旧 "a glowing blue LED dot matrix display" 在新屏裁剪上仅 0.021，旧板词 "a glowing robot
+  #   vehicle in a competition" 在新屏上 0.055；故 2027 用新词，旧词保留在该组末尾。
   prompt_mode: dot_matrix   # 默认检测目标：armor / black_rect / dot_matrix（默认 test 模式 + 点阵屏）
   prompt: 0                 # 当前目标挂载该组第几条提示词（0 起）；只改这里 + 重启即可切换，无需重生成
   thresholds:               # 各目标默认置信度阈值，必须在 (0,1)；实际阈值 = max(thresholds[target], conf_thres)
-    armor: 0.085            # 装甲板
+    armor: 0.060            # 装甲板（2027 新词聚焦裁剪实测 0.156~0.252；旧词 0.6+ 仍过）
     black_rect: 0.080       # 复写纸/深色矩形（仅 test 模式）
-    dot_matrix: 0.045       # 点阵屏
+    dot_matrix: 0.060       # 点阵屏（2027 新词聚焦裁剪实测 0.156~0.252；旧全亮屏 0.094 仍过）
   prompts:                  # 每个目标一组；组内顺序与 models/owl_text_<target>.bin 的行一一对应
-    armor:                  # 4 条；改文本后必须重新生成 owl_text_armor.bin/json
+    armor:                  # 8 条；改文本后必须重新生成 owl_text_armor.bin/json
+      - "a glowing neon square on a robot"
+      - "a glowing blue square on a robot"
+      - "a glowing red square on a robot"
+      - "a glowing LED square on a robot"
       - "a robot vehicle with a white number and glowing LED lights"
       - "a robot vehicle with glowing lights on both sides of a white number"
       - "a robot vehicle with glowing lights in a competition"
@@ -375,7 +406,10 @@ model:
     black_rect:             # 2 条；改文本后必须重新生成 owl_text_black_rect.bin/json
       - "a dark matte rectangular sheet of black construction paper"
       - "a rectangular sheet of black construction paper"
-    dot_matrix:             # 4 条；改文本后必须重新生成 owl_text_dot_matrix.bin/json
+    dot_matrix:             # 7 条；改文本后必须重新生成 owl_text_dot_matrix.bin/json
+      - "a glowing neon square on a robot"
+      - "a glowing blue square on a robot"
+      - "a glowing red square on a robot"
       - "a glowing blue LED dot matrix display"
       - "a bright red LED dot matrix display"
       - "a bright glowing LED dot matrix display"

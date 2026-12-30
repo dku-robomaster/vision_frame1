@@ -81,6 +81,10 @@ AimerConfig load_aimer_config(const cfg::Config& c) {
     r->branch_depth_ratio =
         static_cast<float>(c.get_double(p + "branch_depth_ratio", r->branch_depth_ratio));
     r->max_reproj_px = static_cast<float>(c.get_double(p + "max_reproj_px", r->max_reproj_px));
+    // black_rect（复写纸）不启用 2027 LED 方屏通道，也不要求 YAML 里有 black_rect.led_square
+    if (std::string(name) != "black_rect") {
+      r->led_square = c.get_bool(p + "led_square", r->led_square);
+    }
   };
   tf.armor.strip_checks = true;       // 只有 armor 跑灯条等长/平行特殊规则
   tf.black_rect.strip_checks = false;

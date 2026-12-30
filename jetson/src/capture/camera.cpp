@@ -14,6 +14,11 @@ CameraConfig load_camera_config(const cfg::Config& c) {
   cc.gain_db = static_cast<float>(c.get_double("camera.exposure.gain_db", cc.gain_db));
   cc.gamma_enable = c.get_bool("camera.exposure.gamma_enable", cc.gamma_enable);
   cc.gamma = c.get_double("camera.exposure.gamma", cc.gamma);
+  cc.white_balance_manual =
+      c.get_bool("camera.exposure.white_balance_manual", cc.white_balance_manual);
+  cc.wb_red = c.get_int("camera.exposure.wb_red", cc.wb_red);
+  cc.wb_green = c.get_int("camera.exposure.wb_green", cc.wb_green);
+  cc.wb_blue = c.get_int("camera.exposure.wb_blue", cc.wb_blue);
   cc.trigger_mode = c.get_bool("camera.trigger_mode", cc.trigger_mode);
   cc.exposure_auto = c.get_bool("camera.exposure.exposure_auto", cc.exposure_auto);
   cc.gain_auto = c.get_bool("camera.exposure.gain_auto", cc.gain_auto);
@@ -36,9 +41,10 @@ CameraConfig load_camera_config(const cfg::Config& c) {
   cc.max_gain = c.get_double("camera.exposure.max_gain", cc.max_gain);
   cc.max_iter = c.get_int("camera.exposure.max_iter", cc.max_iter);
   std::printf("[camera] %dx%d, 固定曝光 %d us, 固定增益 %.1f dB, Gamma %s(%.2f), "
-              "自动曝光/增益/白平衡/调亮 全关\n",
+              "手动白平衡 %s(R=%d G=%d B=%d), 自动曝光/增益/白平衡/调亮 全关\n",
               cc.width, cc.height, cc.exposure_us, cc.gain_db,
-              cc.gamma_enable ? "开" : "关", cc.gamma);
+              cc.gamma_enable ? "开" : "关", cc.gamma,
+              cc.white_balance_manual ? "开" : "关", cc.wb_red, cc.wb_green, cc.wb_blue);
   return cc;
 }
 

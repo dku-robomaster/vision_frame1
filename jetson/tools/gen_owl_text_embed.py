@@ -44,7 +44,8 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 MODEL_NAME = "google/owlvit-base-patch32"
 TARGETS = ("armor", "black_rect", "dot_matrix")
-DEFAULT_THRESH = {"armor": 0.085, "black_rect": 0.080, "dot_matrix": 0.045}
+# 2027-12：armor / dot_matrix 换新方形 LED 点阵屏提示词，聚焦裁剪实测 0.156~0.252，阈值统一 0.060
+DEFAULT_THRESH = {"armor": 0.060, "black_rect": 0.080, "dot_matrix": 0.060}
 DEFAULT_THRESH_ARMOR = DEFAULT_THRESH["armor"]   # 兼容旧引用
 DEFAULT_MAX_AREA_FRAC = {"armor": 0.62, "black_rect": 0.60, "dot_matrix": 0.90}
 DEFAULT_MAX_AREA_BY_TARGET = DEFAULT_MAX_AREA_FRAC
@@ -177,9 +178,9 @@ def read_config_all(config_path):
                 t, config_path))
 
     try:
-        conf_thres = float(m.get("conf_thres", 0.085))
+        conf_thres = float(m.get("conf_thres", 0.04))
     except (TypeError, ValueError):
-        conf_thres = 0.085
+        conf_thres = 0.04
     return {
         "prompt_mode": mode,
         "prompt": raw_idx,

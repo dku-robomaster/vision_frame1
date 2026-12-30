@@ -7,7 +7,7 @@
 用法（在 Jetson 的 ~/rm_vision/jetson 下）：
   python3 tools/owl_prompt.py --show                                   # 看当前 mode/prompt/文本 + 三目标 json/bin 一致性
   python3 tools/owl_prompt.py --target armor --show                    # 额外显示指定目标的提示词组
-  python3 tools/owl_prompt.py --target armor "p1" "p2" [--threshold 0.085]
+  python3 tools/owl_prompt.py --target armor "p1" "p2" [--threshold 0.060]
   python3 tools/owl_prompt.py --target dot_matrix --prompt "p1" --prompt "p2"
   python3 tools/owl_prompt.py --target black_rect --file prompts.txt [--threshold 0.080]
   python3 tools/owl_prompt.py --target armor --select 1                # 改 model.prompt（当前目标索引），不重生成 bin

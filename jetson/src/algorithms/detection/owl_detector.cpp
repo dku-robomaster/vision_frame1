@@ -996,6 +996,278 @@ std::vector<DarkCand> find_dark_scaled(const cv::Mat& roi_bgr, int max_cands = 3
   return out;
 }
 
+// ------------------------------------------------------------------ 2027 新方形 LED 点阵屏（装甲板 / 点阵屏）
+// 5m@15mm 官方素材：2027 新装甲板是方形黑色 LED 点阵模块（外围一圈 LED 点阵边框 +
+// 中间点阵数字 1/3/4/7，蓝/红单色），不是旧的双灯条 + 白色数字板。
+// 5m 时目标在 1440×810 上只有 ~35px 宽，整图送 512×512 OWL 只剩 ~13px，文本分数
+// 0.02~0.03（低于阈值）；把候选周围裁一小块（4×bbox，最小 112px）放大到 512 后，
+// 同一提示词分数 0.15~0.35、框正好落在屏上。因此流程是：
+//   高亮蓝/红 LED 方形候选（颜色+结构初筛，排除蓝箱/红桶等实心塑料）
+//   → 聚焦 ROI（只裁候选附近一小块）→ OWL 语义确认 → LED 方框精修
+//   → armor 颜色分类（BS/RS）/ dot_matrix 统一 BS → PnP → target_filter。
+struct LedSquareCand {
+  float box[4] = {0.f, 0.f, 0.f, 0.f};   // 原图 bbox
+  float area = 0.f;                      // 颜色连通域面积
+  int color = 0;                         // 1=蓝 2=红
+};
+
+struct FocusRoi {
+  bool active = false;
+  int x = 0, y = 0, w = 0, h = 0;
+};
+
+std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) {
+  std::vector<LedSquareCand> out;
+  const int W = frame_bgr.cols, H = frame_bgr.rows;
+  if (W < 32 || H < 32) return out;
+  // 0.5× 最近邻缩略图上做颜色/形态学/连通域：LED 点阵在 2×2 最近邻下仍保留约 1/4 亮点
+  // （离线 101 帧实测召回 100/101、每帧平均 1.01 个候选），全图像素运算量降为 1/4。
+  // 候选框还原到原图后再做结构初筛（原图精度）。
+  cv::Mat small;
+  cv::resize(frame_bgr, small, cv::Size(std::max(16, W / 2), std::max(16, H / 2)), 0, 0,
+             cv::INTER_NEAREST);
+  const int SW = small.cols, SH = small.rows;
+  const float sx = static_cast<float>(W) / static_cast<float>(SW);
+  const float sy = static_cast<float>(H) / static_cast<float>(SH);
+  // 向量化（OpenCV 算术/位运算走 NEON）：通道拆开 → 16S 差值阈值 → bitwise_and。
+  // 等价于 blue: B>=195 && B-G>=65 && B-R>=105；red: R>=195 && R-G>=65 && R-B>=90。
+  cv::Mat chb[3];
+  cv::split(small, chb);
+  cv::Mat b16, g16, r16, bg, br, rg, rb, tmp16, mb16, mr16;
+  chb[0].convertTo(b16, CV_16S);
+  chb[1].convertTo(g16, CV_16S);
+  chb[2].convertTo(r16, CV_16S);
+  cv::subtract(b16, g16, bg);
+  cv::subtract(b16, r16, br);
+  cv::subtract(r16, g16, rg);
+  cv::subtract(r16, b16, rb);
+  cv::threshold(bg, mb16, 64.0, 255.0, cv::THRESH_BINARY);
+  cv::threshold(br, tmp16, 104.0, 255.0, cv::THRESH_BINARY);
+  cv::bitwise_and(mb16, tmp16, mb16);
+  cv::threshold(b16, tmp16, 194.0, 255.0, cv::THRESH_BINARY);
+  cv::bitwise_and(mb16, tmp16, mb16);
+  cv::threshold(rg, mr16, 64.0, 255.0, cv::THRESH_BINARY);
+  cv::threshold(rb, tmp16, 89.0, 255.0, cv::THRESH_BINARY);
+  cv::bitwise_and(mr16, tmp16, mr16);
+  cv::threshold(r16, tmp16, 194.0, 255.0, cv::THRESH_BINARY);
+  cv::bitwise_and(mr16, tmp16, mr16);
+  cv::Mat bm, rm;
+  mb16.convertTo(bm, CV_8U);
+  mr16.convertTo(rm, CV_8U);
+  const cv::Mat kernel3 = cv::Mat::ones(3, 3, CV_8U);
+  for (int ci = 0; ci < 2; ++ci) {
+    cv::Mat m = (ci == 0) ? bm : rm;
+    if (cv::countNonZero(m) < 30) continue;
+    cv::morphologyEx(m, m, cv::MORPH_CLOSE, kernel3);
+    cv::dilate(m, m, kernel3);
+    cv::Mat labels, stats, cent;
+    const int n = cv::connectedComponentsWithStats(m, labels, stats, cent, 8, CV_32S);
+    for (int k = 1; k < n; ++k) {
+      const int x = stats.at<int>(k, cv::CC_STAT_LEFT);
+      const int y = stats.at<int>(k, cv::CC_STAT_TOP);
+      const int w = stats.at<int>(k, cv::CC_STAT_WIDTH);
+      const int h = stats.at<int>(k, cv::CC_STAT_HEIGHT);
+      const int area = stats.at<int>(k, cv::CC_STAT_AREA);
+      if (w < 6 || h < 6 || w > 350 || h > 350 || area < 30) continue;
+      const float ar = static_cast<float>(w) / static_cast<float>(h);
+      if (ar < 0.55f || ar > 1.85f) continue;
+      const int bx0 = std::max(0, std::min(W - 1, static_cast<int>(std::floor(x * sx))));
+      const int by0 = std::max(0, std::min(H - 1, static_cast<int>(std::floor(y * sy))));
+      const int bx1 = std::max(bx0 + 1, std::min(W, static_cast<int>(std::ceil((x + w) * sx))));
+      const int by1 = std::max(by0 + 1, std::min(H, static_cast<int>(std::ceil((y + h) * sy))));
+      // 结构初筛（原图上）：LED 屏内部有暗底 + 数字、有过曝 LED 点、亮度方差大；
+      // 蓝箱子 / 红桶这类实心高饱和塑料内部几乎全饱和、没有过曝点、亮度方差很小。
+      const int ix0 = bx0 + (bx1 - bx0) * 3 / 10, ix1 = bx0 + (bx1 - bx0) * 7 / 10;
+      const int iy0 = by0 + (by1 - by0) * 3 / 10, iy1 = by0 + (by1 - by0) * 7 / 10;
+      long long inner_n = 0, inner_sat = 0, n255 = 0, ntot = 0;
+      double sv = 0.0, sv2 = 0.0;
+      for (int yy = by0; yy < by1; ++yy) {
+        const cv::Vec3b* src = frame_bgr.ptr<cv::Vec3b>(yy);
+        for (int xx = bx0; xx < bx1; ++xx) {
+          const int b = src[xx][0], g = src[xx][1], r = src[xx][2];
+          const int v = std::max(b, std::max(g, r));
+          const int mnv = std::min(b, std::min(g, r));
+          if (v >= 253) ++n255;
+          sv += v;
+          sv2 += static_cast<double>(v) * v;
+          ++ntot;
+          if (xx >= ix0 && xx < ix1 && yy >= iy0 && yy < iy1) {
+            ++inner_n;
+            const float sat = static_cast<float>(v - mnv) / static_cast<float>(std::max(1, v));
+            if (v >= 180 && sat >= 0.60f) ++inner_sat;
+          }
+        }
+      }
+      if (ntot <= 0) continue;
+      const double sat_inner = inner_n > 0 ? static_cast<double>(inner_sat) / inner_n : 0.0;
+      const double frac255 = static_cast<double>(n255) / ntot;
+      const double mean = sv / ntot;
+      const double vstd = std::sqrt(std::max(0.0, sv2 / ntot - mean * mean));
+      if (frac255 < 0.010 && vstd < 45.0) continue;          // 无过曝 LED 点的实心红/蓝塑料
+      if (sat_inner > 0.75 && frac255 < 0.010 && vstd < 52.0) continue;  // 蓝箱内部几乎全饱和
+      LedSquareCand c;
+      c.box[0] = static_cast<float>(bx0); c.box[1] = static_cast<float>(by0);
+      c.box[2] = static_cast<float>(bx1); c.box[3] = static_cast<float>(by1);
+      c.area = static_cast<float>(area) * sx * sy;
+      c.color = ci == 0 ? 1 : 2;
+      out.push_back(c);
+    }
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const LedSquareCand& a, const LedSquareCand& b) { return a.area > b.area; });
+  if (out.size() > 4) out.resize(4);
+  return out;
+}
+
+// 选面积最大的 LED 候选作为聚焦中心：ROI 边长 = 4×候选长边（下限 112px，封顶整帧），
+// 让 5m 的小屏在 512×512 OWL 输入里占 ~100~130px（与离线 160px 裁剪实测一致）。
+FocusRoi choose_led_focus(const cv::Mat& frame_bgr, const std::vector<LedSquareCand>& cands) {
+  FocusRoi f;
+  if (cands.empty()) return f;
+  const LedSquareCand& c = cands[0];
+  const float bw = c.box[2] - c.box[0], bh = c.box[3] - c.box[1];
+  const float side = std::max(112.0f, 4.0f * std::max(bw, bh));
+  const int max_side = std::min(frame_bgr.cols, frame_bgr.rows);
+  int sw = static_cast<int>(std::lround(static_cast<double>(side)));
+  if (sw > max_side) sw = max_side;
+  if (sw < 32) return f;
+  sw &= ~1;
+  const int cx = static_cast<int>(std::lround(static_cast<double>((c.box[0] + c.box[2]) * 0.5f)));
+  const int cy = static_cast<int>(std::lround(static_cast<double>((c.box[1] + c.box[3]) * 0.5f)));
+  f.active = true;
+  f.w = sw; f.h = sw;
+  f.x = std::max(0, std::min(frame_bgr.cols - sw, cx - sw / 2));
+  f.y = std::max(0, std::min(frame_bgr.rows - sw, cy - sw / 2));
+  return f;
+}
+
+// 在给定 bbox 内精修暗底 LED 方形屏（2027 新装甲板 / 点阵屏），输出 TL,BL,BR,TR 四角。
+// 与 find_panel_scaled（要求面板 ≥60% 面积高饱和，只适合全亮旧屏）互补：
+// 本函数找“亮 LED 边框 + 中央数字”的方形外轮廓（minAreaRect），并计算主导色。
+bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
+                              std::array<cv::Point2f, 4>* quad_out, float* score_out,
+                              float* sat_frac_out, int* color_out) {
+  const int W = frame_bgr.cols, H = frame_bgr.rows;
+  const float x1 = bbox[0], y1 = bbox[1], x2 = bbox[2], y2 = bbox[3];
+  const float bw = x2 - x1, bh = y2 - y1;
+  if (bw < 3.f || bh < 3.f) return false;
+  const float mx = std::max(8.f, 0.25f * bw);
+  const float my = std::max(8.f, 0.25f * bh);
+  const int ox = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(x1 - mx))));
+  const int oy = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(y1 - my))));
+  const int ex = static_cast<int>(std::min(static_cast<double>(W), std::ceil(static_cast<double>(x2 + mx))));
+  const int ey = static_cast<int>(std::min(static_cast<double>(H), std::ceil(static_cast<double>(y2 + my))));
+  const int rw = ex - ox, rh = ey - oy;
+  if (rw < 12 || rh < 12) return false;
+  const cv::Mat patch = frame_bgr(cv::Rect(ox, oy, rw, rh));
+  cv::Mat bgr[3];
+  cv::split(patch, bgr);
+  cv::Mat V8 = cv::max(cv::max(bgr[0], bgr[1]), bgr[2]);
+  cv::Mat mn8 = cv::min(cv::min(bgr[0], bgr[1]), bgr[2]);
+  const double v99 = percentile_u8(V8, 99.0);
+  const double vmin = std::max(60.0, 0.30 * v99);
+  // 主导色：亮且饱和像素的 B/R 均值（蓝屏 B 占优，红屏 R 占优）
+  double sb = 0.0, sr = 0.0;
+  int ncol = 0;
+  for (int y = 0; y < rh; ++y) {
+    const uchar* bp = bgr[0].ptr<uchar>(y);
+    const uchar* rp = bgr[2].ptr<uchar>(y);
+    const uchar* vp = V8.ptr<uchar>(y);
+    const uchar* mp = mn8.ptr<uchar>(y);
+    for (int x = 0; x < rw; ++x) {
+      const float v = static_cast<float>(vp[x]);
+      const float sat = static_cast<float>(vp[x] - mp[x]) /
+                        static_cast<float>(std::max(1, static_cast<int>(vp[x])));
+      if (v >= vmin && sat >= 0.60f) { sb += bp[x]; sr += rp[x]; ++ncol; }
+    }
+  }
+  if (ncol < 10) return false;
+  const bool blue = sb > sr;
+  cv::Mat raw(rh, rw, CV_8U);
+  for (int y = 0; y < rh; ++y) {
+    const uchar* bp = bgr[0].ptr<uchar>(y);
+    const uchar* gp = bgr[1].ptr<uchar>(y);
+    const uchar* rp = bgr[2].ptr<uchar>(y);
+    const uchar* vp = V8.ptr<uchar>(y);
+    const uchar* mp = mn8.ptr<uchar>(y);
+    uchar* dst = raw.ptr<uchar>(y);
+    for (int x = 0; x < rw; ++x) {
+      const float v = static_cast<float>(vp[x]);
+      const float mnv = static_cast<float>(mp[x]);
+      const float sat = (v - mnv) / std::max(1.0f, v);
+      bool ok = (v >= vmin && sat >= 0.60f);
+      if (ok) ok = blue ? (bp[x] >= gp[x] && bp[x] >= rp[x]) : (rp[x] >= gp[x] && rp[x] >= bp[x]);
+      dst[x] = ok ? 255 : 0;
+    }
+  }
+  const int k = (std::min(rh, rw) < 60) ? 3 : ((std::min(rh, rw) < 160) ? 5 : 7);
+  cv::Mat mask;
+  cv::morphologyEx(raw, mask, cv::MORPH_CLOSE, cv::Mat::ones(k, k, CV_8U));
+  cv::morphologyEx(mask, mask, cv::MORPH_OPEN, cv::Mat::ones(2, 2, CV_8U));
+  std::vector<std::vector<cv::Point>> cnts;
+  cv::findContours(mask, cnts, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+  std::vector<std::pair<double, size_t>> order;
+  order.reserve(cnts.size());
+  for (size_t i = 0; i < cnts.size(); ++i) order.emplace_back(cv::contourArea(cnts[i]), i);
+  std::stable_sort(order.begin(), order.end(),
+                   [](const std::pair<double, size_t>& a, const std::pair<double, size_t>& b) {
+                     return a.first > b.first;
+                   });
+  const double roi_area = static_cast<double>(rw) * rh;
+  for (const auto& oi : order) {
+    const double a = oi.first;
+    if (a < std::max(24.0, 0.03 * roi_area)) break;
+    const std::vector<cv::Point>& c = cnts[oi.second];
+    const cv::RotatedRect rr = cv::minAreaRect(c);
+    cv::Point2f pts[4];
+    rr.points(pts);
+    std::array<cv::Point2f, 4> quad = {pts[0], pts[1], pts[2], pts[3]};
+    quad = order_quad_rm(quad);
+    if (!is_convex(quad)) continue;
+    const float qw = 0.5f * (std::hypot(quad[0].x - quad[3].x, quad[0].y - quad[3].y) +
+                             std::hypot(quad[1].x - quad[2].x, quad[1].y - quad[2].y));
+    const float qh = 0.5f * (std::hypot(quad[0].x - quad[1].x, quad[0].y - quad[1].y) +
+                             std::hypot(quad[3].x - quad[2].x, quad[3].y - quad[2].y));
+    if (qw < 1.f || qh < 1.f) continue;
+    const float asp = qw / qh;
+    if (asp < 0.50f || asp > 2.0f) continue;
+    const double qa = quad_area(quad);
+    if (qa <= 1.0) continue;
+    const double fill = a / qa;
+    if (fill < 0.55 || fill > 1.35) continue;
+    cv::Mat qm = cv::Mat::zeros(rh, rw, CV_8U);
+    std::vector<cv::Point> qpts;
+    qpts.reserve(4);
+    for (int i = 0; i < 4; ++i) qpts.emplace_back(round_even(quad[i].x), round_even(quad[i].y));
+    const std::vector<std::vector<cv::Point>> qpolys = {qpts};
+    cv::fillPoly(qm, qpolys, cv::Scalar(1));
+    long long inside_n = 0, bright_n = 0;
+    for (int y = 0; y < rh; ++y) {
+      const uchar* qr = qm.ptr<uchar>(y);
+      const uchar* rr2 = raw.ptr<uchar>(y);
+      for (int x = 0; x < rw; ++x) {
+        if (!qr[x]) continue;
+        ++inside_n;
+        if (rr2[x]) ++bright_n;
+      }
+    }
+    const double sat_frac = static_cast<double>(bright_n) / static_cast<double>(std::max(1LL, inside_n));
+    if (sat_frac < 0.06) continue;
+    const float score = static_cast<float>(0.55 + 0.25 * std::min(1.0, sat_frac * 2.5) +
+                                           0.10 * std::min(1.0, fill));
+    for (int i = 0; i < 4; ++i) {
+      quad[i].x += static_cast<float>(ox);
+      quad[i].y += static_cast<float>(oy);
+    }
+    if (quad_out) *quad_out = quad;
+    if (score_out) *score_out = score;
+    if (sat_frac_out) *sat_frac_out = static_cast<float>(sat_frac);
+    if (color_out) *color_out = blue ? 1 : 2;
+    return true;
+  }
+  return false;
+}
+
 // refine_in_box 的 dot_matrix（彩色面板）/ black_rect（暗矩形）路径（hint 专用，不互走）。
 std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const float bbox[4],
                                                 const std::string& target, bool subpixel,
@@ -1079,6 +1351,22 @@ std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const 
       rt.method = subpixel ? "color_panel+subpixel" : "color_panel+contour";
       rt.area_px = static_cast<float>(area_full);
       out.push_back(rt);
+    }
+    if (out.empty()) {
+      // 2027 新暗底 LED 方屏：旧的彩色高饱和面板路径不适用（只有边框+数字亮），
+      // 改走 LED 方形精修（minAreaRect 四角）。
+      std::array<cv::Point2f, 4> q;
+      float sc = 0.f, sf = 0.f;
+      int lc = 0;
+      if (refine_led_square_in_box(frame_bgr, bbox, &q, &sc, &sf, &lc)) {
+        RefinedTarget rt;
+        rt.type = "dot_matrix";
+        rt.quad = q;
+        rt.score = sc;
+        rt.method = "led_square+contour";
+        rt.area_px = static_cast<float>(quad_area(q));
+        out.push_back(rt);
+      }
     }
     if (!out.empty()) {
       std::stable_sort(out.begin(), out.end(),
@@ -1460,6 +1748,7 @@ struct OwlDetector::Impl {
     const unsigned char* bgr = nullptr;
     int width = 0, height = 0, step = 0;
     int nw = 0, nh = 0, left = 0, top = 0;
+    FocusRoi focus;          // 本帧送给 OWL 的聚焦 ROI（空 = 整图）
     float conf_floor = 0.f;
     float pre_ms = 0.f;
     double t_enq_ms = 0.0;
@@ -1487,6 +1776,7 @@ struct OwlDetector::Impl {
   int max_props = kDefaultMaxProps;
   int max_targets = kDefaultMaxTargets;
   bool subpixel = false;
+  bool led_square = true;   // 2027 方形 LED 屏快速通道（YAML target_filter.targets.<target>.led_square）
   bool ok = false;
   unsigned long long frames = 0;
 
@@ -1835,6 +2125,12 @@ struct OwlDetector::Impl {
                   "，RM_OWL_TARGET=" + (env_target && *env_target ? std::string(env_target) : std::string("<unset>")) +
                   "；只支持 armor / black_rect / dot_matrix）：" + yaml_path);
     }
+    // 2027 新方形 LED 点阵屏通道开关（armor / dot_matrix 各自独立；black_rect 不启用）。
+    bool led_sq_cfg = true;
+    {
+      const std::string lkey = "target_filter.targets." + target + ".led_square";
+      if (rcfg.has(lkey)) led_sq_cfg = rcfg.get_bool(lkey, true);
+    }
     const std::string pkey = "model.prompts." + target;
     const cfg::Node* pnode = rcfg.get(pkey);
     if (!pnode || !pnode->is_list()) {
@@ -1895,6 +2191,11 @@ struct OwlDetector::Impl {
                                 &st, &err)) {
       return fail("OWL 文本配置无效：" + err);
     }
+    // 2027 聚焦 LED 通道只配新提示词行：armor 0..3 / dot_matrix 0..2（见 rm_config.yaml model 段注释）。
+    // 切到旧词行（旧双灯条装甲板 / 旧全亮 LED 大屏）时自动按旧整图流程走，避免旧图里的蓝/红灯条
+    // 或大屏 LED 点被误当候选聚焦到错误 ROI。
+    const int new_prompt_last = (target == "armor") ? 3 : ((target == "dot_matrix") ? 2 : -1);
+    led_square = led_sq_cfg && new_prompt_last >= 0 && prompt_index <= new_prompt_last;
     apply_state(std::move(st));
     std::cout << "  [owl] prompt_config=" << yaml_path << " target=" << prompt_mode
               << " mode=" << prompt_mode << " prompt_index=" << active_prompt
@@ -1905,6 +2206,7 @@ struct OwlDetector::Impl {
     std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompt_total << "," << embed_dim
               << "] active_row=" << active_prompt << " md5=" << active_md5 << " meta=" << meta_path
               << " subpixel=" << (subpixel ? "true" : "false")
+              << " led_square=" << (led_square ? "true" : "false")
               << " nms_iou=" << nms_iou << " max_area_frac=" << max_area_frac
               << " min_box_px=" << min_box_px << " max_props=" << max_props << std::endl;
     std::cout << "  [owl] prompts_yaml[" << prompt_mode << "]:";
@@ -2072,12 +2374,24 @@ struct OwlDetector::Impl {
 
   // 后处理（CPU）：proposal 解码 + 按当前目标框内精修 + 去重（+ armor 颜色分类）。
   // 同步 detect() 与异步 collect_async() 共用；ce/sh/sc/bx 指向本次推理槽的 host 输出。
-  std::vector<Detection> postprocess(const cv::Mat& frame, const float conf_floor,
+  std::vector<Detection> postprocess(const cv::Mat& frame, const FocusRoi& focus,
+                                     const float conf_floor,
                                      const int nw, const int nh, const int left, const int top,
                                      const float* ce_h, const float* sh_h, const float* sc_h,
                                      const float* bx_h) {
     const int width = frame.cols, height = frame.rows;
-    auto props = decode(nw, nh, left, top, width, height, conf_floor, ce_h, sh_h, sc_h, bx_h);
+    // focus.active：输入是原图里的一个方形 ROI，decode 得到的是 ROI 坐标，要加上偏移。
+    const int src_w = focus.active ? focus.w : width;
+    const int src_h = focus.active ? focus.h : height;
+    auto props = decode(nw, nh, left, top, src_w, src_h, conf_floor, ce_h, sh_h, sc_h, bx_h);
+    if (focus.active) {
+      for (auto& p : props) {
+        p.box[0] += static_cast<float>(focus.x);
+        p.box[2] += static_cast<float>(focus.x);
+        p.box[1] += static_cast<float>(focus.y);
+        p.box[3] += static_cast<float>(focus.y);
+      }
+    }
     const bool is_armor = (prompt_mode == "armor");
 
     struct CandWithProp {
@@ -2090,11 +2404,29 @@ struct OwlDetector::Impl {
       int prop_label = 0;
       std::string method;
       float contrast = 0.f;
+      int led_color = 0;                    // 新 LED 方框路径：1=蓝 2=红（0=走旧灯条分类）
     };
     std::vector<CandWithProp> cands;
     for (const auto& p : props) {
       if (is_armor) {
         auto refined = refine_in_box_armor(frame, p.box, subpixel, 3);
+        if (refined.empty() && led_square) {
+          // 2027 新装甲板：方形 LED 点阵屏（没有两侧灯条，旧灯条配对返回空）→ LED 方框精修
+          std::array<cv::Point2f, 4> q;
+          float sc = 0.f, sf = 0.f;
+          int lc = 0;
+          if (refine_led_square_in_box(frame, p.box, &q, &sc, &sf, &lc)) {
+            CandWithProp c;
+            c.type = "armor";
+            c.quad = q;
+            c.score = sc;
+            c.method = "led_square+contour";
+            c.led_color = lc;
+            c.prop_score = p.score;
+            c.prop_label = p.label;
+            cands.push_back(std::move(c));
+          }
+        }
         for (auto& r : refined) {
           CandWithProp c;
           c.type = "armor";
@@ -2153,8 +2485,14 @@ struct OwlDetector::Impl {
       if (is_armor) {
         float sig = 0.f, fpos = 0.f;
         int ncol = 0, ntot = 0;
-        const LightColor col = classify_armor_color(frame, c.bar_left, c.bar_right,
-                                                    &sig, &fpos, &ncol, &ntot);
+        LightColor col = LightColor::kUnknown;
+        if (c.led_color == 1) {
+          col = LightColor::kBlue;
+        } else if (c.led_color == 2) {
+          col = LightColor::kRed;
+        } else {
+          col = classify_armor_color(frame, c.bar_left, c.bar_right, &sig, &fpos, &ncol, &ntot);
+        }
         if (dbg) {
           std::fprintf(stderr,
                        "[owl][dbg] cand type=armor score=%.3f prop=%.3f(label=%d) method=%s quad="
@@ -2198,8 +2536,16 @@ struct OwlDetector::Impl {
     const double t0 = now_ms();
     const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
                         static_cast<size_t>(step));
+    FocusRoi focus;
+    if (led_square && (prompt_mode == "armor" || prompt_mode == "dot_matrix")) {
+      focus = choose_led_focus(frame, find_led_square_candidates(frame));
+    }
     int nw = 0, nh = 0, left = 0, top = 0;
-    preprocess(frame, host_in, &nw, &nh, &left, &top);
+    if (focus.active) {
+      preprocess(frame(cv::Rect(focus.x, focus.y, focus.w, focus.h)), host_in, &nw, &nh, &left, &top);
+    } else {
+      preprocess(frame, host_in, &nw, &nh, &left, &top);
+    }
     if (frames == 0) {
       if (const char* dump_dir = std::getenv("RM_OWL_DUMP_DIR")) {
         auto dump = [&](const std::string& name, const void* data, size_t bytes) {
@@ -2246,7 +2592,7 @@ struct OwlDetector::Impl {
     }
 
     const float conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
-    auto dets = postprocess(frame, conf_floor, nw, nh, left, top,
+    auto dets = postprocess(frame, focus, conf_floor, nw, nh, left, top,
                             ce_host, shift_host, scale_host, boxes_host);
     const double t3 = now_ms();
     if (timing) {
@@ -2272,8 +2618,16 @@ struct OwlDetector::Impl {
     const double t0 = now_ms();
     const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
                         static_cast<size_t>(step));
+    if (led_square && (prompt_mode == "armor" || prompt_mode == "dot_matrix")) {
+      s.focus = choose_led_focus(frame, find_led_square_candidates(frame));
+    }
     float* hin = (slot == 0) ? host_in : host_in2;
-    preprocess(frame, hin, &s.nw, &s.nh, &s.left, &s.top);
+    if (s.focus.active) {
+      preprocess(frame(cv::Rect(s.focus.x, s.focus.y, s.focus.w, s.focus.h)), hin,
+                 &s.nw, &s.nh, &s.left, &s.top);
+    } else {
+      preprocess(frame, hin, &s.nw, &s.nh, &s.left, &s.top);
+    }
     const bool first = (submitted_frames == 0);
     ++submitted_frames;
     if (first) {
@@ -2361,7 +2715,7 @@ struct OwlDetector::Impl {
       }
       const cv::Mat frame(s.height, s.width, CV_8UC3, const_cast<unsigned char*>(s.bgr),
                           static_cast<size_t>(s.step));
-      dets = postprocess(frame, s.conf_floor, s.nw, s.nh, s.left, s.top,
+      dets = postprocess(frame, s.focus, s.conf_floor, s.nw, s.nh, s.left, s.top,
                          ce_h, sh_h, sc_h, bx_h);
     } else if (es != cudaSuccess) {
       static bool warned = false;

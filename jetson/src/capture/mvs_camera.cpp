@@ -1,4 +1,4 @@
-﻿// mvs_camera.cpp —— 海康 MVS 相机接入口（**需要在装了 MVS SDK 的机器上编译**）
+// mvs_camera.cpp —— 海康 MVS 相机接入口（**需要在装了 MVS SDK 的机器上编译**）
 //
 // ⚠ 状态：**未在真机编译验证**。目标机器（Jetson）目前没装 MVS SDK，
 //   所以这段代码只写好了接口和调用顺序，等 SDK 到位后打开编译开关再调。
@@ -131,6 +131,29 @@ class MvsCamera : public Camera {
                   << std::dec << std::endl;
       }
     }
+    // 手动白平衡：BalanceWhiteAuto 已在上面强制 Off。MV-CS016-10UC 的 BalanceRatio 是
+    // int 节点（1..16376），三通道由 BalanceRatioSelector 选择；相机断电不保存，每次 open() 重写。
+    // 数值来自 2026-12-30 真机白桌标定（Red=1153, Green=1024, Blue=2751，白桌 R/G=0.999、B/G=0.998）。
+    if (cfg_.white_balance_manual) {
+      const char* ch_names[3] = {"Red", "Green", "Blue"};
+      const int ch_vals[3] = {cfg_.wb_red, cfg_.wb_green, cfg_.wb_blue};
+      if (cfg_.wb_red <= 0 || cfg_.wb_green <= 0 || cfg_.wb_blue <= 0) {
+        std::cerr << "[mvs] 手动白平衡开关打开但 wb_red/wb_green/wb_blue 有非正值，跳过手动白平衡"
+                  << std::endl;
+      } else {
+        for (int i = 0; i < 3; ++i) {
+          const int r_sel =
+              MV_CC_SetEnumValueByString(handle_, "BalanceRatioSelector", ch_names[i]);
+          const int r_val =
+              MV_CC_SetIntValueEx(handle_, "BalanceRatio", static_cast<int64_t>(ch_vals[i]));
+          if (r_sel != MV_OK || r_val != MV_OK) {
+            std::cerr << "[mvs] 设置手动白平衡 " << ch_names[i] << "=" << ch_vals[i]
+                      << " 失败 sel=0x" << std::hex << r_sel << " val=0x" << r_val << std::dec
+                      << std::endl;
+          }
+        }
+      }
+    }
     // 像素格式：必须在 StartGrabbing 之前改
     MV_CC_SetEnumValue(handle_, "PixelFormat", PixelType_Gvsp_BGR8_Packed);
 
@@ -158,6 +181,20 @@ class MvsCamera : public Camera {
                 r_ea == MV_OK ? static_cast<int>(ea.nCurValue) : -1,
                 r_ga == MV_OK ? static_cast<int>(ga.nCurValue) : -1,
                 r_wb == MV_OK ? static_cast<int>(wb.nCurValue) : -1);
+    if (cfg_.white_balance_manual) {
+      std::printf("[mvs] 手动白平衡回读：");
+      const char* ch_names[3] = {"Red", "Green", "Blue"};
+      for (int i = 0; i < 3; ++i) {
+        MVCC_INTVALUE_EX iv{};
+        const int r_sel =
+            MV_CC_SetEnumValueByString(handle_, "BalanceRatioSelector", ch_names[i]);
+        const int r_get = MV_CC_GetIntValueEx(handle_, "BalanceRatio", &iv);
+        std::printf("%s%s=%lld", i ? "  " : "", ch_names[i],
+                    (r_sel == MV_OK && r_get == MV_OK) ? static_cast<long long>(iv.nCurValue)
+                                                       : -1LL);
+      }
+      std::printf("\n");
+    }
     {
       MVCC_FLOATVALUE gv_gamma{};
       MVCC_ENUMVALUE gsel{};
@@ -170,6 +207,7 @@ class MvsCamera : public Camera {
                   r_gsel == MV_OK ? static_cast<int>(gsel.nCurValue) : -1,
                   r_gam == MV_OK ? gv_gamma.fCurValue : -1.f);
     }
+    std::fflush(stdout);  // 服务常驻时把上面的启动回读日志立刻刷进 journal
     if ((r_ea == MV_OK && ea.nCurValue != 0) || (r_ga == MV_OK && ga.nCurValue != 0) ||
         (r_wb == MV_OK && wb.nCurValue != 0)) {
       std::cerr << "[mvs] ⚠ 自动曝光/自动增益/自动白平衡没有完全关闭，检查相机节点" << std::endl;

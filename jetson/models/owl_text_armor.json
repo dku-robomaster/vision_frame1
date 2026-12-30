@@ -3,29 +3,37 @@
   "mode": "armor",
   "model": "google/owlvit-base-patch32",
   "prompts": [
+    "a glowing neon square on a robot",
+    "a glowing blue square on a robot",
+    "a glowing red square on a robot",
+    "a glowing LED square on a robot",
     "a robot vehicle with a white number and glowing LED lights",
     "a robot vehicle with glowing lights on both sides of a white number",
     "a robot vehicle with glowing lights in a competition",
     "a glowing robot vehicle in a competition"
   ],
   "thresholds": [
-    0.085,
-    0.085,
-    0.085,
-    0.085
+    0.06,
+    0.06,
+    0.06,
+    0.06,
+    0.06,
+    0.06,
+    0.06,
+    0.06
   ],
   "embed_file": "owl_text_armor.bin",
   "embed_dtype": "float32",
   "embed_layout": "row-major [Q,512]",
   "embed_dim": 512,
-  "num_prompts": 4,
-  "embed_md5": "393f97bc4eac9368abc13f165334fa35",
+  "num_prompts": 8,
+  "embed_md5": "fc6c5c2478855aef9c0dcd7348af323d",
   "nms_iou": 0.55,
   "max_area_frac": 0.62,
   "min_box_px": 16,
   "max_props": 4,
   "max_targets": 6,
   "subpixel": false,
-  "source": "TARGET_PROMPTS['armor'] in /home/robomaster/owlvit/owl_targets.py",
-  "created": "2026-12-29T22:09:46"
+  "source": "model.prompts in /home/robomaster/rm_vision/jetson/config/rm_config.yaml",
+  "created": "2026-12-30T22:17:25"
 }

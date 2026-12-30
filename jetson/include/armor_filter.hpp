@@ -284,6 +284,11 @@ struct TargetFilterRule {
   bool require_front_facing = true;
   float branch_depth_ratio = 3.0f;
   float max_reproj_px = 8.0f;
+  // true = 启用 2027 新装甲板 / 暗底 LED 方形点阵屏的快速通道：
+  //   OwlDetector 先用高亮蓝/红 LED 颜色找方形候选，再以候选为中心裁小 ROI 放大送 OWL
+  //   （5m 远距目标整图缩到 512 只有 ~13px，OWL 直接看不清），提案交 LED 方框精修。
+  //   旧式双灯条装甲板（armor）与旧全亮 LED 大屏（dot_matrix）的原有路径保持不变。
+  bool led_square = false;
 };
 
 // 默认值和 config/rm_config.yaml 的 target_filter 段保持一致
@@ -297,8 +302,10 @@ struct TargetFilterConfig {
   TargetFilterRule dot_matrix;
 
   TargetFilterConfig() {
-    armor.aspect_min = 0.05f;
-    armor.aspect_max = 12.0f;
+    // 2027：除旧双灯条板（正对 ≈2.44）外还要容下新的方形 LED 点阵装甲板（≈1）；
+    // 范围从 [0.05,12] 收窄到 [0.35,6]，仍覆盖旧板斜视与大倾角。
+    armor.aspect_min = 0.35f;
+    armor.aspect_max = 6.0f;
     armor.width_mm = 132.0f;
     armor.height_mm = 54.0f;
     armor.allow_swap_wh = false;
@@ -306,6 +313,7 @@ struct TargetFilterConfig {
     armor.strip_len_diff_tol = 0.40f;
     armor.strip_parallel_tol_deg = 30.0f;
     armor.require_front_facing = true;
+    armor.led_square = true;
 
     black_rect.aspect_min = 0.167f;   // 约 1/6（对应 Python 快速精修 max/min side <= 6）
     black_rect.aspect_max = 6.0f;
@@ -315,13 +323,19 @@ struct TargetFilterConfig {
     black_rect.strip_checks = false;
     black_rect.require_front_facing = false;   // 纸片不要求发光面朝向
 
-    dot_matrix.aspect_min = 0.222f;   // 约 1/4.5（对应 Python 面板精修 max/min side <= 4.5）
-    dot_matrix.aspect_max = 4.5f;
+    // 2027 新点阵屏/装甲板是方形 LED 框（投影宽/高 0.72~1.32 实测），收紧到 [0.50,2.0]，
+    // 旧横/竖屏（0.222~4.5 的原范围是给非方形屏留的）若需要可回调。
+    dot_matrix.aspect_min = 0.50f;
+    dot_matrix.aspect_max = 2.0f;
     dot_matrix.width_mm = 192.0f;     // 常见点阵模块占位尺寸；按实际屏幕改
     dot_matrix.height_mm = 192.0f;
     dot_matrix.allow_swap_wh = true;
     dot_matrix.strip_checks = false;
     dot_matrix.require_front_facing = true;
+    // 5m@15mm 官方素材里目标只有 ~35px，按 160mm 物点 + 本机 fx=2403 解出的距离约
+    // 9.5~14.3m（p50 12.0m），四角略收时到 16.0m；放宽到 18m（尺寸 160×160 不变）。
+    dot_matrix.max_depth_m = 18.0f;
+    dot_matrix.led_square = true;
   }
 };
 
