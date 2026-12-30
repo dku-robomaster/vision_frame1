@@ -556,13 +556,23 @@ int main(int argc, char** argv) {
       return;
     }
     uint64_t seq = 0;
+    int grab_fail = 0;
     while (g_running) {
       rm::Frame f;
       const double t0 = now_ms();
       if (!cam->grab(&f)) {
         ++st_sens.drop;
+        // 相机线松/掉电后会一直 0x80000007；连续 5 次失败（约 5 s）就退出，
+        // 交给 systemd Restart=always 重启，重新 open 相机并等 CAN 就绪。
+        if (++grab_fail >= 5) {
+          std::cerr << "[pipeline] 相机连续取帧失败 " << grab_fail
+                    << " 次，退出等待服务重启重连" << std::endl;
+          g_running = false;
+          break;
+        }
         continue;
       }
+      grab_fail = 0;
       cv::Mat view(f.height, f.width, CV_8UC3, const_cast<uint8_t*>(f.data),
                    static_cast<size_t>(f.step));
       rm::FrameMsg msg;
@@ -1098,6 +1108,16 @@ int main(int argc, char** argv) {
       tx_last_ms = t;
       ++tx_v2e_ok;
     };
+    // CAN 持续发不出去（总线掉线/驱动坏）时退出，让 systemd 重启并重新走 wait_can。
+    int can_fail_streak = 0;
+    auto note_can_send = [&](bool ok) {
+      if (ok) { can_fail_streak = 0; return; }
+      if (++can_fail_streak >= 50) {
+        std::cerr << "[io] CAN 连续发送失败 " << can_fail_streak
+                  << " 次，退出等待服务重启重连" << std::endl;
+        g_running = false;
+      }
+    };
     while (g_running) {
       // 1) 先收电控的回复（不阻塞）
       while (ec_ch && e2v) {
@@ -1152,7 +1172,9 @@ int main(int argc, char** argv) {
         if (cur_mode == 0 && ec_ch && v2e &&
             ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
           fill_safe_heartbeat(++seq);
-          if (ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v))) record_v2e_tx();
+          const bool ok = ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+          if (ok) record_v2e_tx();
+          note_can_send(ok);
         }
         continue;
       } catch (const rm::TargetCmd&) {
@@ -1193,7 +1215,9 @@ int main(int argc, char** argv) {
           v.seq = ++seq;
           v.ts_ms = static_cast<uint32_t>(cmd.ts);
         }
-        if (ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v))) record_v2e_tx();
+        const bool ok = ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
+        if (ok) record_v2e_tx();
+        note_can_send(ok);
       }
 
       // 4) 操作手提示帧（cmd 3）：给 C 板转发到图传链路，让操作手看到标记
@@ -1253,7 +1277,9 @@ int main(int argc, char** argv) {
                                         acfg.armor_half_w, acfg.armor_half_h);
           }
           a.will_hit = will_hit ? 1 : 0;
-          if (ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a))) ++tx_assist_ok;
+          const bool ok = ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a));
+          if (ok) ++tx_assist_ok;
+          note_can_send(ok);
         }
       }
       if (st_io.count - last_print >= 30) {

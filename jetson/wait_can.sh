@@ -4,7 +4,9 @@
 set -u
 DEV="${1:-can0}"
 
-for i in $(seq 1 120); do
+i=0
+while true; do
+  i=$((i + 1))
   state=$(ip -details link show "$DEV" 2>/dev/null | sed -n 's/.*can state \([A-Z-]*\).*/\1/p' | head -1)
   is_up=$(ip -br link show "$DEV" 2>/dev/null | grep -c ' UP ')
   if [ "$is_up" != "1" ] || [ "$state" != "ERROR-ACTIVE" ]; then
@@ -33,7 +35,8 @@ PY
     echo "[wait_can] $DEV 状态正常($state)，总线上已有帧，继续启动"
     exit 0
   fi
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "[wait_can] 等待 $DEV 总线上出现 C 板/电调帧（已等 ${i}s，当前状态 ${state:-unknown}）"
+  fi
   sleep 1
 done
-echo "[wait_can] 等待 $DEV 上出现 CAN 帧超时（120 s），仍继续启动" >&2
-exit 0
