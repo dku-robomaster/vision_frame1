@@ -28,12 +28,14 @@
 //   debug : 视觉 → PC（UART / UDP / 文件，只发数据不发图像）
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "config.hpp"
@@ -295,24 +297,61 @@ class CanReassembler {
 // SocketCAN 传输（Jetson ↔ C 板 CAN1）：
 //   write(): 把 A5 整帧分片写到 0x310（标准帧，DLC=8）
 //   read() : 收 0x311 分片并重组成 A5 字节流交给上层，拆帧/CRC 仍由 Channel 做
+//
+// 无 C 板/云台时的安全降级（2026-12-30）：
+//   独立监听线程用 RX-only socket 盯总线上**任意** CAN 帧（C 板/电调都会周期性广播）。
+//   · 只有最近 400 ms 内总线上出现过帧（说明有别的节点在、能 ACK）才允许写 0x310；
+//      否则进入降级态：write() 不碰内核发送队列，直接丢弃并返回成功（len），
+//      绝不触发无 ACK → mttcan echo_skb occupied / bus-off 循环，也不让上层 50 次失败退出。
+//   · 降级态下若总线持续无帧，监听线程每 3 s 自动 `ip link set can0 down/up` 复位一次
+//     控制器（带节流，避免 bus-off 循环，也修复 mttcan 接收被拖坏的情况）。
+//   · 一旦总线上重新出现帧（C 板/云台接回），下一个监听周期自动恢复发送，无需重启服务。
 class CanTransport : public Transport {
  public:
   explicit CanTransport(std::string iface);
   ~CanTransport() override;
   bool open() override;
   void close() override;
-  bool is_open() const override { return fd_ >= 0; }
+  // 逻辑打开：即使 can0 暂时不存在/没 up 也返回 true（接口由后台守护持续重试），
+  // 这样上层不会因为开不了 CAN 就丢掉整个链路对象、失去自动重连能力。
+  bool is_open() const override { return open_; }
   int write(const uint8_t* buf, size_t len) override;
   int read(uint8_t* buf, size_t len, int timeout_ms) override;
   const char* kind() const override { return "can"; }
   const std::string& device() const { return iface_; }
+  // 诊断/测试用
+  bool degraded() const { return degraded_.load(); }
+  uint64_t tx_dropped() const { return tx_dropped_.load(); }
+  uint64_t rx_any_frames() const { return rx_any_frames_.load(); }
+  uint64_t iface_resets() const { return reset_count_.load(); }
 
  private:
+  int make_tx_fd();
+  int make_mon_fd();
+  void ensure_tx_fd(long long now_ms);
+  void monitor_loop();
+  void reset_interface(long long now_ms);
+
   std::string iface_;
+  bool open_ = false;
   int fd_ = -1;
+  int mon_fd_ = -1;
+  std::atomic<unsigned> ifindex_{0};
   CanReassembler reassembler_;
   std::vector<uint8_t> rx_bytes_;
   size_t rx_off_ = 0;
+  // 跨线程共享（监听线程写、io 线程读）
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> degraded_{true};
+  std::atomic<long long> last_rx_ms_{0};     // 最近一次在总线上看到任意 CAN 帧的时刻
+  std::atomic<uint64_t> tx_dropped_{0};      // 降级期间丢弃的整帧数
+  std::atomic<uint64_t> rx_any_frames_{0};   // 监听 socket 收到的任意 CAN 帧数
+  std::atomic<uint64_t> reset_count_{0};     // 自动复位 can0 的次数
+  // 仅 io 线程访问
+  long long last_tx_open_ms_ = 0;
+  long long last_tx_error_ms_ = 0;
+  uint64_t tx_sent_ = 0;
+  std::thread mon_;
 };
 #endif
 

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -664,123 +665,365 @@ std::vector<uint8_t> CanReassembler::take_frame() {
 
 #if defined(__linux__)
 
+namespace {
+
+// 最近多久之内在总线上看到过帧，才认为"总线上有别的节点、发出去的帧有人 ACK"。
+constexpr long long kCanBusAliveWindowMs = 400;
+// 降级态下自动复位 can0 的最小间隔（总线持续无帧时）：既避免 bus-off 循环，又能在
+// mttcan 接收被拖坏/DOWN 时定期自愈；C 板接回后最迟一个周期内就能重新收到帧。
+constexpr long long kCanResetIntervalMs = 3000;
+// TX/RX socket 打开失败后的重试间隔。
+constexpr long long kCanReopenIntervalMs = 500;
+
+long long can_mono_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool can_iface_name_ok(const std::string& s) {
+  if (s.empty() || s.size() >= IFNAMSIZ) return false;
+  for (char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
 CanTransport::CanTransport(std::string iface) : iface_(std::move(iface)) {}
 CanTransport::~CanTransport() { close(); }
 
 bool CanTransport::open() {
   close();
-  fd_ = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
-  if (fd_ < 0) {
-    std::fprintf(stderr, "[can] 创建 SocketCAN 失败：%s\n", strerror(errno));
-    return false;
-  }
-  if (iface_.empty() || iface_.size() >= IFNAMSIZ) {
+  if (!can_iface_name_ok(iface_)) {
     std::fprintf(stderr, "[can] 接口名不合法：%s\n", iface_.c_str());
-    close();
     return false;
   }
-
-  struct ifreq ifr{};
-  std::strncpy(ifr.ifr_name, iface_.c_str(), IFNAMSIZ - 1);
-  if (ioctl(fd_, SIOCGIFINDEX, &ifr) < 0) {
-    std::fprintf(stderr, "[can] 找不到接口 %s：%s\n", iface_.c_str(), strerror(errno));
-    std::fprintf(stderr, "      先配置 CAN：ip link set %s up type can bitrate 1000000\n", iface_.c_str());
-    close();
-    return false;
+  ifindex_.store(if_nametoindex(iface_.c_str()));
+  open_ = true;
+  degraded_.store(true);   // 启动先只监听，等总线上出现帧（C 板/电调在）才允许发
+  last_rx_ms_.store(0);
+  tx_dropped_.store(0);
+  rx_any_frames_.store(0);
+  reset_count_.store(0);
+  last_tx_open_ms_ = 0;
+  last_tx_error_ms_ = 0;
+  tx_sent_ = 0;
+  stop_.store(false);
+  if (ifindex_.load() != 0) {
+    fd_ = make_tx_fd();
+    mon_fd_ = make_mon_fd();
+    if (fd_ >= 0) {
+      std::printf("[can] %s 已打开（A5 分片：0x310 发，0x311 收，1 Mbps）\n", iface_.c_str());
+    } else {
+      std::fprintf(stderr, "[can] %s 暂不可用（%s），后台每 %lld ms 重试；不影响相机/调试链路\n",
+                   iface_.c_str(), strerror(errno),
+                   static_cast<long long>(kCanReopenIntervalMs));
+    }
+  } else {
+    std::fprintf(stderr, "[can] 找不到接口 %s：先只监听/重试，不阻塞视觉启动（相机/UDP 照常）\n",
+                 iface_.c_str());
   }
+  std::printf("[can] 链路守护：仅当最近 %lld ms 内总线上有帧才发送；无帧时静默丢弃并每 %lld ms 自动复位等待\n",
+              static_cast<long long>(kCanBusAliveWindowMs),
+              static_cast<long long>(kCanResetIntervalMs));
+  mon_ = std::thread(&CanTransport::monitor_loop, this);
+  return true;
+}
 
-  struct ifreq flags_ifr{};
-  std::strncpy(flags_ifr.ifr_name, iface_.c_str(), IFNAMSIZ - 1);
-  if (ioctl(fd_, SIOCGIFFLAGS, &flags_ifr) == 0 && (flags_ifr.ifr_flags & IFF_UP) == 0) {
-    std::fprintf(stderr, "[can] %s 还没有 up：ip link set %s up type can bitrate 1000000\n",
-                 iface_.c_str(), iface_.c_str());
-    close();
-    return false;
+int CanTransport::make_tx_fd() {
+  int fd = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+  if (fd < 0) return -1;
+  unsigned idx = ifindex_.load();
+  if (idx == 0) {
+    idx = if_nametoindex(iface_.c_str());
+    if (idx != 0) ifindex_.store(idx);
   }
-
+  if (idx == 0) {
+    ::close(fd);
+    errno = ENODEV;
+    return -1;
+  }
   struct sockaddr_can addr{};
   addr.can_family = AF_CAN;
-  addr.can_ifindex = ifr.ifr_ifindex;
-  if (bind(fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-    std::fprintf(stderr, "[can] bind %s 失败：%s\n", iface_.c_str(), strerror(errno));
-    close();
-    return false;
+  addr.can_ifindex = static_cast<int>(idx);
+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+    const int e = errno;
+    ::close(fd);
+    errno = e;
+    return -1;
   }
-
   // 只收 C 板发来的 0x311 标准数据帧，总线上电机的反馈帧不占接收队列。
   struct can_filter filter{};
   filter.can_id = kCanIdEcToVision;
   filter.can_mask = CAN_SFF_MASK | CAN_EFF_FLAG | CAN_RTR_FLAG;
-  if (setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) < 0) {
-    std::fprintf(stderr, "[can] 设置接收滤波器失败：%s\n", strerror(errno));
-    close();
-    return false;
-  }
+  setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter));
   can_err_mask_t err_mask = 0;
-  setsockopt(fd_, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &err_mask, sizeof(err_mask));
+  setsockopt(fd, SOL_CAN_RAW, CAN_RAW_ERR_FILTER, &err_mask, sizeof(err_mask));
+  const int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  return fd;
+}
 
-  const int fl = fcntl(fd_, F_GETFL, 0);
-  if (fl >= 0) fcntl(fd_, F_SETFL, fl | O_NONBLOCK);
-  std::printf("[can] %s 已打开（A5 分片：0x310 发，0x311 收，1 Mbps）\n", iface_.c_str());
-  return true;
+int CanTransport::make_mon_fd() {
+  int fd = ::socket(PF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW);
+  if (fd < 0) return -1;
+  unsigned idx = ifindex_.load();
+  if (idx == 0) {
+    idx = if_nametoindex(iface_.c_str());
+    if (idx != 0) ifindex_.store(idx);
+  }
+  if (idx == 0) {
+    ::close(fd);
+    errno = ENODEV;
+    return -1;
+  }
+  struct sockaddr_can addr{};
+  addr.can_family = AF_CAN;
+  addr.can_ifindex = static_cast<int>(idx);
+  if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+    const int e = errno;
+    ::close(fd);
+    errno = e;
+    return -1;
+  }
+  // 不过滤：任意 CAN 帧（C 板 0x311、电调反馈 0x201..0x208 等）都算"总线上有节点"。
+  const int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  return fd;
+}
+
+void CanTransport::ensure_tx_fd(long long now_ms) {
+  if (fd_ >= 0 || !open_) return;
+  if (now_ms - last_tx_open_ms_ < kCanReopenIntervalMs) return;
+  last_tx_open_ms_ = now_ms;
+  if (ifindex_.load() == 0) {
+    const unsigned idx = if_nametoindex(iface_.c_str());
+    if (idx == 0) return;
+    ifindex_.store(idx);
+  }
+  fd_ = make_tx_fd();
+  if (fd_ >= 0) {
+    std::printf("[can] %s 收发 socket 已重新打开\n", iface_.c_str());
+  }
+}
+
+void CanTransport::reset_interface(long long now_ms) {
+  const uint64_t n = ++reset_count_;
+  char cmd[1024];
+  // 服务以 robomaster 用户跑（无 CAP_NET_ADMIN）：先直接试 ip，失败再走免密 sudo。
+  // 用 `( ... || ... )` 包住，两条路径都失败才返回非 0。
+  std::snprintf(
+      cmd, sizeof(cmd),
+      "(ip link set %s down 2>/dev/null || sudo -n ip link set %s down 2>/dev/null); "
+      "(ip link set %s up type can bitrate 1000000 restart-ms 200 2>/dev/null || "
+      "sudo -n ip link set %s up type can bitrate 1000000 restart-ms 200 2>/dev/null)",
+      iface_.c_str(), iface_.c_str(), iface_.c_str(), iface_.c_str());
+  const int rc = std::system(cmd);
+  static long long last_log_ms = 0;
+  if (now_ms - last_log_ms >= 30000) {
+    last_log_ms = now_ms;
+    if (rc != 0) {
+      std::fprintf(stderr,
+                   "[can] 复位 %s 失败（接口不存在/权限不足），继续只监听等待（已尝试 %llu 次）\n",
+                   iface_.c_str(), static_cast<unsigned long long>(n));
+    } else {
+      std::printf("[can] 总线静默：自动复位 %s（第 %llu 次），继续只监听等待总线帧\n",
+                  iface_.c_str(), static_cast<unsigned long long>(n));
+    }
+  }
+}
+
+void CanTransport::monitor_loop() {
+  long long last_mon_open_ms = 0;
+  long long last_reset_ms = can_mono_ms();   // 仅在监听线程访问
+  while (!stop_.load()) {
+    long long now = can_mono_ms();
+    if (ifindex_.load() == 0) {
+      const unsigned idx = if_nametoindex(iface_.c_str());
+      if (idx != 0) ifindex_.store(idx);
+    }
+    if (mon_fd_ < 0 && ifindex_.load() != 0 && now - last_mon_open_ms >= kCanReopenIntervalMs) {
+      last_mon_open_ms = now;
+      mon_fd_ = make_mon_fd();
+      if (mon_fd_ < 0) ifindex_.store(0);   // 让下一轮重新 if_nametoindex
+    }
+    if (mon_fd_ >= 0) {
+      struct pollfd pfd{mon_fd_, POLLIN, 0};
+      const int pr = poll(&pfd, 1, 100);
+      if (pr > 0) {
+        while (true) {
+          struct can_frame cf{};
+          const ssize_t n = ::read(mon_fd_, &cf, sizeof(cf));
+          if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            ::close(mon_fd_);
+            mon_fd_ = -1;
+            ifindex_.store(0);
+            break;
+          }
+          if (n == static_cast<ssize_t>(sizeof(cf))) {
+            // 只把**别的节点**发的帧当作总线活性证据。
+            // 本进程发出去的 0x310 会被 SocketCAN 本地回环到监听 socket，
+            // 如果把自己的帧也算进去，一旦开始发就永远“有帧”，C 板拔掉后也停不下来。
+            const bool own_tx = (cf.can_id == kCanIdVisionToEc);
+            const bool is_err_or_remote =
+                (cf.can_id & (CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0;
+            if (!own_tx && !is_err_or_remote) {
+              last_rx_ms_.store(can_mono_ms());
+              rx_any_frames_.fetch_add(1);
+            }
+          }
+        }
+      } else if (pr < 0 && errno != EINTR) {
+        ::close(mon_fd_);
+        mon_fd_ = -1;
+        ifindex_.store(0);
+      }
+    } else {
+      ::usleep(100 * 1000);
+    }
+    now = can_mono_ms();
+    const long long last_rx = last_rx_ms_.load();
+    const bool alive = (last_rx > 0) && (now - last_rx <= kCanBusAliveWindowMs);
+    if (alive) {
+      if (degraded_.exchange(false)) {
+        std::printf("[can] 总线出现帧（%lld ms 内）→ 恢复发送\n",
+                    static_cast<long long>(now - last_rx));
+      }
+    } else {
+      const bool was_degraded = degraded_.exchange(true);
+      if (!was_degraded) {
+        std::fprintf(stderr,
+                     "[can] 总线 %.1f s 无帧 → 暂停发送，仅监听（等待 C 板/电调重新上线）\n",
+                     static_cast<double>(kCanBusAliveWindowMs) / 1000.0);
+      }
+      const long long base = std::max(last_reset_ms, last_rx);
+      if (now - base >= kCanResetIntervalMs) {
+        last_reset_ms = now;
+        reset_interface(now);
+        // down/up 之后重新绑定监听 socket，避免个别驱动上旧 socket 收不到帧
+        if (mon_fd_ >= 0) {
+          ::close(mon_fd_);
+          mon_fd_ = -1;
+        }
+        ifindex_.store(0);
+        last_mon_open_ms = now;   // 下一轮（>=500ms 后）重开
+      }
+    }
+  }
+  if (mon_fd_ >= 0) {
+    ::close(mon_fd_);
+    mon_fd_ = -1;
+  }
 }
 
 void CanTransport::close() {
+  stop_.store(true);
+  if (mon_.joinable()) mon_.join();
   if (fd_ >= 0) {
     ::close(fd_);
     fd_ = -1;
   }
+  if (mon_fd_ >= 0) {
+    ::close(mon_fd_);
+    mon_fd_ = -1;
+  }
+  open_ = false;
+  ifindex_.store(0);
   rx_bytes_.clear();
   rx_off_ = 0;
   reassembler_ = CanReassembler();
 }
 
 int CanTransport::write(const uint8_t* buf, size_t len) {
-  if (fd_ < 0 || !buf || len == 0) return -1;
+  if (!buf || len == 0) return -1;
+  if (!open_) return -1;
+  const long long now = can_mono_ms();
+  ensure_tx_fd(now);
+  const long long last_rx = last_rx_ms_.load();
+  const bool bus_alive = (last_rx > 0) && (now - last_rx <= kCanBusAliveWindowMs);
+  if (degraded_.load() || fd_ < 0 || !bus_alive) {
+    // 安全降级：总线上没有别的节点（或没有 ACK 证据）时绝不写内核发送队列。
+    // 写入空总线会让 mttcan 反复重发 → echo_skb occupied / bus-off，甚至把接收也拖坏。
+    // 对上层返回 len（帧被丢弃但不算发送失败），避免 pipeline 的"CAN 连续 50 次失败退出"
+    // 把整个视觉进程（相机 + UDP 画面）拖死。
+    degraded_.store(true);
+    const uint64_t dropped = tx_dropped_.fetch_add(1) + 1;
+    static long long last_drop_log_ms = 0;
+    if (now - last_drop_log_ms >= 5000) {
+      last_drop_log_ms = now;
+      std::fprintf(stderr,
+                   "[can] 降级中：跳过发送（总线无帧/无 ACK，累计丢弃 %llu 帧；收到总线帧后自动恢复）\n",
+                   static_cast<unsigned long long>(dropped));
+    }
+    return static_cast<int>(len);
+  }
   const auto frags = can_fragment_frame(buf, len);
-  if (frags.empty()) return -1;
+  if (frags.empty()) return static_cast<int>(len);
   for (const auto& frag : frags) {
     struct can_frame cf{};
     cf.can_id = kCanIdVisionToEc;
     cf.can_dlc = static_cast<uint8_t>(kCanFrameBytes);
     std::memcpy(cf.data, frag.data(), kCanFrameBytes);
     bool sent = false;
-    for (int attempt = 0; attempt < 50 && !sent; ++attempt) {
+    for (int attempt = 0; attempt < 4 && !sent; ++attempt) {
       const ssize_t n = ::write(fd_, &cf, sizeof(cf));
       if (n == static_cast<ssize_t>(sizeof(cf))) {
         sent = true;
       } else if (n < 0 && errno == EINTR) {
         continue;
       } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        ::usleep(200);          // 发送队列满：最多等 50×200us = 10 ms
+        ::usleep(150);          // 发送队列满：最多等 4×150us = 0.6 ms，不阻塞相机/调试线程
       } else {
-        // 没接 C 板时 SocketCAN 会持续返回 ENOBUFS/ENETDOWN；限频 2 s 一条，
-        // 避免每帧 6 个分片把 journal 刷屏（反馈/日志不阻塞控制循环）。
-        static auto last_log = std::chrono::steady_clock::time_point{};
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_log >= std::chrono::seconds(2)) {
-          last_log = now;
-          std::fprintf(stderr, "[can] 发送失败：%s（C 板未接入/总线无应答时属正常，限频打印）\n",
-                       n < 0 ? strerror(errno) : "short write");
+        // 硬错误（ENOBUFS/ENETDOWN/EIO/短写等）：立即降级、关掉 tx socket 等重开，
+        // 不再重试同一帧，防止把 mttcan 拖进 bus-off。
+        const int e = (n < 0) ? errno : EIO;
+        degraded_.store(true);
+        if (fd_ >= 0) {
+          ::close(fd_);
+          fd_ = -1;
         }
-        return -1;
+        last_tx_open_ms_ = now;
+        static long long last_err_log_ms = 0;
+        if (now - last_err_log_ms >= 2000) {
+          last_err_log_ms = now;
+          std::fprintf(stderr,
+                       "[can] 发送异常（%s）→ 立即停止发送并进入只监听降级，等待总线恢复/自动复位\n",
+                       (n < 0) ? strerror(e) : "short write");
+        }
+        return static_cast<int>(len);
       }
     }
     if (!sent) {
-      static auto last_full_log = std::chrono::steady_clock::time_point{};
-      const auto now = std::chrono::steady_clock::now();
-      if (now - last_full_log >= std::chrono::seconds(2)) {
-        last_full_log = now;
-        std::fprintf(stderr, "[can] 发送队列持续满，分片未发出（限频打印）\n");
+      degraded_.store(true);
+      if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
       }
-      return -1;
+      last_tx_open_ms_ = now;
+      static long long last_full_log_ms = 0;
+      if (now - last_full_log_ms >= 2000) {
+        last_full_log_ms = now;
+        std::fprintf(stderr,
+                     "[can] 发送队列持续满 → 停止发送并进入只监听降级（已自动丢弃当前帧）\n");
+      }
+      return static_cast<int>(len);
     }
   }
+  ++tx_sent_;
   return static_cast<int>(len);
 }
 
 int CanTransport::read(uint8_t* buf, size_t len, int timeout_ms) {
-  if (fd_ < 0 || !buf || len == 0) return fd_ < 0 ? -1 : 0;
+  if (!buf || len == 0) return 0;
+  if (!open_) return 0;
+  ensure_tx_fd(can_mono_ms());
+  if (fd_ < 0) return 0;
 
   auto deliver = [&]() -> int {
     if (rx_off_ >= rx_bytes_.size()) {

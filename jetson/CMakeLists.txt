@@ -58,7 +58,7 @@ set(SRC_COMM src/comm/transport.cpp src/comm/messages.cpp)
 set(SRC_SYSTEM src/system/config.cpp src/system/runtime.cpp)
 set(COMMON_SOURCES ${SRC_DETECTION} ${SRC_CAPTURE} ${SRC_SYSTEM})
 
-set(TARGETS rm_infer rm_pipeline rm_owl_detector_test rm_predictor_test rm_selector_test rm_ballistics_test rm_assist_test rm_transport_test rm_config_check rm_armor_filter_test)
+set(TARGETS rm_infer rm_pipeline rm_owl_detector_test rm_predictor_test rm_selector_test rm_ballistics_test rm_assist_test rm_transport_test rm_can_link_test rm_config_check rm_armor_filter_test)
 
 if(MVS_INCLUDE_DIR AND MVS_LIB_DIR)
   message(STATUS "找到 MVS SDK：include=${MVS_INCLUDE_DIR}  lib=${MVS_LIB_DIR} → 打开相机支持")
@@ -90,6 +90,8 @@ add_executable(rm_assist_test src/tests/assist_test.cpp ${SRC_ASSIST}
                              src/algorithms/ballistics/ballistics.cpp)
 # P9 验收：配置解析 + 传输层（CRC、组帧拆帧、重同步）
 add_executable(rm_transport_test src/tests/transport_test.cpp ${SRC_COMM} src/system/config.cpp)
+# CAN 无总线降级自测（接口不存在时 open 成功、降级态不失败不阻塞、close 及时）
+add_executable(rm_can_link_test src/tests/can_link_test.cpp ${SRC_COMM} src/system/config.cpp)
 # 配置体检：缺键 / 多余键 / 逐键对账（不依赖 OpenCV、TensorRT，板子上也能单跑）
 add_executable(rm_config_check src/tools/config_check.cpp src/system/config.cpp)
 # 尺寸过滤器自测（**不依赖 OpenCV/TensorRT** → PC 上也能编能跑：

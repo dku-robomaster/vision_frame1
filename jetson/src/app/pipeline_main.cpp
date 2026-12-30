@@ -1065,14 +1065,17 @@ int main(int argc, char** argv) {
       tx_last_ms = t;
       ++tx_v2e_ok;
     };
-    // CAN 持续发不出去（总线掉线/驱动坏）时退出，让 systemd 重启并重新走 wait_can。
-    int can_fail_streak = 0;
+    // CAN 发送失败只计数/日志、不退出：无帧/降级时 CanTransport 直接丢弃并返回成功，
+    // 真遇到持续硬失败由链路守护自己降级、自动复位接口并重连，不拖垮相机/UDP。
+    uint64_t can_fail_streak = 0;
+    uint64_t can_send_fail_total = 0;
     auto note_can_send = [&](bool ok) {
       if (ok) { can_fail_streak = 0; return; }
-      if (++can_fail_streak >= 50) {
-        std::cerr << "[io] CAN 连续发送失败 " << can_fail_streak
-                  << " 次，退出等待服务重启重连" << std::endl;
-        g_running = false;
+      ++can_send_fail_total;
+      if (++can_fail_streak == 50) {
+        std::fprintf(stderr,
+                     "[io] CAN 连续发送失败 50 次（继续运行，交给链路守护自动恢复；累计失败 %llu）\n",
+                     (unsigned long long)can_send_fail_total);
       }
     };
     while (g_running) {

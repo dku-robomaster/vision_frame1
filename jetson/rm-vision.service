@@ -1,0 +1,25 @@
+[Unit]
+Description=RoboMaster vision pipeline (rm_pipeline, default test + black_rect)
+After=local-fs.target systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+StartLimitIntervalSec=0
+
+[Service]
+TimeoutStartSec=20
+ExecStartPre=+/bin/bash /home/robomaster/rm_vision/jetson/wait_can.sh
+ExecStartPre=/bin/sleep 1
+Type=simple
+User=robomaster
+Group=robomaster
+WorkingDirectory=/home/robomaster/rm_vision/jetson
+Environment=HOME=/home/robomaster
+ExecStart=/home/robomaster/rm_vision/jetson/run_camera.sh /home/robomaster/rm_vision/jetson/build/rm_pipeline --camera --mode test --target black_rect --seconds 0
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
