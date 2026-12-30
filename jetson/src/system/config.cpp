@@ -658,6 +658,7 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"transport.debug.image_fps", "画面帧率 Hz", true},
       {"transport.debug.image_max_width", "画面最长边 px", true},
       {"transport.debug.image_quality", "JPEG 质量 1-100", true},
+      {"transport.debug.image_max_bytes", "UDP 调试画面单帧字节上限", true},
       {"transport.debug.device", "serial 后端设备（不推荐）", false},
       {"transport.debug.baud", "serial 后端波特率", false},
       {"transport.debug.file_path", "file 后端落地路径", false},

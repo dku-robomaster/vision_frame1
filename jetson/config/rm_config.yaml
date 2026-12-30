@@ -71,10 +71,10 @@ camera:
                           # 这个值只是"打开相机时申请的上限"
 
   # ───────────────────────────── 曝光与增益（固定，禁止自动）
-  # 运动模糊要求短曝光：固定 2 ms、增益 8 dB。自动曝光/自动增益/自动白平衡/
+  # 当前测试固定 6 ms、增益 8 dB。自动曝光/自动增益/自动白平衡/
   # 启动自动调亮全部禁用（代码也会强制关闭，不允许通过配置打开）。
   exposure:
-    exposure_time_us: 2000   # 固定曝光 2 ms（2000 us）
+    exposure_time_us: 6000   # 固定曝光 6 ms（6000 us，测试用）
     gain_db: 8.0             # 固定增益 8 dB
     exposure_auto: false     # 必须 false，代码强制关闭
     gain_auto: false         # 必须 false，代码强制关闭
@@ -566,7 +566,7 @@ transport:
     enabled: true         # 要不要这条链路。比赛模式会强制关，不受这里影响
     mode: udp             # 必须 udp：720 宽的 JPEG 约 40 KB，10 fps = 400 KB/s，
                           # 串口（115200 = 11.5 KB/s）根本装不下
-    udp_host: 255.255.255.255   # PC 的 IP。不知道填什么就留广播地址 ——
+    udp_host: 10.203.1.81        # PC 的 IP（当前 WLAN 单播；广播 255.255.255.255 在这台 PC/路由器上收不到）——
                           # 只要是同一个网段，PC 那边就能收到。
                           # 有防火墙或跨网段时改填 PC 的实际 IP（ipconfig 查）
     udp_port: 5600        # 和 PC 端 `--udp 5600` 对齐
@@ -576,6 +576,7 @@ transport:
     image_fps: 10         # 画面帧率。网线稳可以到 15；无线丢包就降到 5
     image_max_width: 720  # 最长边缩到这个宽度再编码（1440→720 正好一半，最快）
     image_quality: 75     # JPEG 质量 1-100。要看清装甲板上的数字就调到 85
+    image_max_bytes: 30000 # 单帧（帧头+JPEG+CRC）上限；WiFi 上 >36KB 会丢，超限自动降质量/缩图
     device: /dev/ttyUSB0  # mode=serial 时的串口（不推荐：带宽不够，画面要降到 1 fps）
     baud: 460800          # mode=serial 时的波特率
     file_path: /tmp/rm_debug.bin   # mode=file 时写这里（离线复盘用）

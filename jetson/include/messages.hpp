@@ -177,6 +177,7 @@ struct LinkConfig {
   double image_fps = 5.0;      // 画面帧率
   int image_max_width = 720;   // 超过就等比缩小再编码
   int image_quality = 80;      // JPEG 质量 1-100
+  int image_max_bytes = 30000; // UDP 单帧（含帧头+CRC）字节上限；<=0 不限
 };
 
 LinkConfig load_link_config(const cfg::Config& c, const std::string& section);

@@ -1977,6 +1977,11 @@ struct OwlDetector::Impl {
 
     std::vector<RawCand> cands;
     cands.reserve(32);
+    // 诊断用：记录阈值过滤前的最高 3 个提案，便于现场判断“分数不够”还是“框被过滤”。
+    float top_s[3] = {-1.f, -1.f, -1.f};
+    int top_i[3] = {-1, -1, -1};
+    int top_q[3] = {-1, -1, -1};
+    float top_box[3][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
     for (int i = 0; i < num_boxes; ++i) {
       const float* row = ce_h + static_cast<size_t>(i) * embed_dim;
       double sum = 0.0;
@@ -1992,17 +1997,35 @@ struct OwlDetector::Impl {
         const float s = sigmoid_clip(z);
         if (s > best_s) { best_s = s; best_q = q; }
       }
-      if (best_q < 0 || !(best_s > thr[best_q])) continue;
+      if (best_q < 0) continue;
       const float* b = bx_h + static_cast<size_t>(i) * 4;
+      float box_img[4];
+      box_img[0] = std::max(0.f, std::min(static_cast<float>(img_w),
+                                          (b[0] * in_w - left) * (static_cast<float>(img_w) / nw)));
+      box_img[2] = std::max(0.f, std::min(static_cast<float>(img_w),
+                                          (b[2] * in_w - left) * (static_cast<float>(img_w) / nw)));
+      box_img[1] = std::max(0.f, std::min(static_cast<float>(img_h),
+                                          (b[1] * in_h - top) * (static_cast<float>(img_h) / nh)));
+      box_img[3] = std::max(0.f, std::min(static_cast<float>(img_h),
+                                          (b[3] * in_h - top) * (static_cast<float>(img_h) / nh)));
+      for (int t = 0; t < 3; ++t) {
+        if (best_s > top_s[t]) {
+          for (int k = 2; k > t; --k) {
+            top_s[k] = top_s[k - 1];
+            top_i[k] = top_i[k - 1];
+            top_q[k] = top_q[k - 1];
+            for (int j = 0; j < 4; ++j) top_box[k][j] = top_box[k - 1][j];
+          }
+          top_s[t] = best_s;
+          top_i[t] = i;
+          top_q[t] = best_q;
+          for (int j = 0; j < 4; ++j) top_box[t][j] = box_img[j];
+          break;
+        }
+      }
+      if (!(best_s > thr[best_q])) continue;
       RawCand c;
-      c.box[0] = std::max(0.f, std::min(static_cast<float>(img_w),
-                                       (b[0] * in_w - left) * (static_cast<float>(img_w) / nw)));
-      c.box[2] = std::max(0.f, std::min(static_cast<float>(img_w),
-                                       (b[2] * in_w - left) * (static_cast<float>(img_w) / nw)));
-      c.box[1] = std::max(0.f, std::min(static_cast<float>(img_h),
-                                       (b[1] * in_h - top) * (static_cast<float>(img_h) / nh)));
-      c.box[3] = std::max(0.f, std::min(static_cast<float>(img_h),
-                                       (b[3] * in_h - top) * (static_cast<float>(img_h) / nh)));
+      for (int k = 0; k < 4; ++k) c.box[k] = box_img[k];
       c.label = best_q;
       c.score = best_s;
       cands.push_back(c);
@@ -2027,6 +2050,22 @@ struct OwlDetector::Impl {
       p.score = c.score;
       props.push_back(p);
       if (static_cast<int>(props.size()) >= max_props) break;
+    }
+    if (std::getenv("RM_OWL_DEBUG") != nullptr) {
+      static int dbg_n = 0;
+      if ((dbg_n++ % 30) == 0) {
+        std::fprintf(stderr,
+                     "[owl][dbg] proposals pass_thr=%zu/%d thr0=%.3f min_box=%d max_area=%.2f top:",
+                     cands.size(), num_boxes, Q > 0 ? thr[0] : 0.f, min_box_px, max_area_frac);
+        for (int t = 0; t < 3; ++t) {
+          if (top_i[t] < 0) break;
+          std::fprintf(stderr, " [#%d q=%d s=%.3f box=%.0f,%.0f,%.0f,%.0f %.0fx%.0f]",
+                       top_i[t], top_q[t], top_s[t],
+                       top_box[t][0], top_box[t][1], top_box[t][2], top_box[t][3],
+                       top_box[t][2] - top_box[t][0], top_box[t][3] - top_box[t][1]);
+        }
+        std::fprintf(stderr, "\n");
+      }
     }
     return props;
   }

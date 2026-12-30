@@ -310,21 +310,22 @@ cd ~/rm_vision/jetson
    ```bash
    ./run_camera.sh ./build/rm_pipeline --camera --mode stream --pc-ip 192.168.1.23 --pc-port 5600
    ```
-   不给 `--pc-ip` 就用配置里的 `transport.debug.udp_host`（默认广播地址）。
+   不给 `--pc-ip` 就用配置里的 `transport.debug.udp_host`（当前为 PC 的实际 IP 单播地址；广播 `255.255.255.255` 在部分 PC/路由器上收不到，收不到时填 PC 的 `ipconfig` 地址）。
 2. **PC 侧**收：
    ```powershell
    python pc\monitor\viewer.py --udp 5600
+   python pc\monitor\viewer.py --udp 5600 --record      # 收到首帧后开始录像，退出时保存
+   python pc\monitor\viewer.py --udp 5600 --seconds 5   # 跑 5 秒自动退出/保存
    ```
    按键：空格暂停、`S` 存当前画面、`+/-` 缩放、`ESC` 退出。
 3. 启动横幅会明说这一轮到底发不发图，不用猜：
    ```
    [mode] stream（监看模式：C 板照常收帧 + 叠加画面推给 PC）
            往 C 板发帧：是    往 PC 发调试帧：是    发合成画面：是    存合成画面：否    开窗口显示：否
-   [dbg] 合成画面 → 255.255.255.255:5600，10.0 fps，最长边缩到 720 宽，JPEG 质量 75（约 400 KB/s）
+   [dbg] 合成画面 → 10.203.1.81:5600，10.0 fps，最长边缩到 720 宽，JPEG 质量 75，单帧≤30000 B（约 400 KB/s）
    ```
 
-**带宽**：720 宽 + 质量 75 的 JPEG 一帧约 40 KB，10 fps = 400 KB/s
-无线丢包就把 `transport.debug.image_fps` 降到 5；要看清装甲板上的数字把 `image_quality` 提到 85。
+**单帧大小**：720 宽 + 质量 75 的 JPEG 一帧约 24–60 KB（曝光越亮越大）。实测这条 WiFi/Windows 链路 36 KB 以上的 UDP 大包会整包丢，所以 `transport.debug.image_max_bytes: 30000` 限制单帧（帧头+JPEG+CRC）大小：超限时自动降 JPEG 质量（最低 35），仍超就缩图；0 表示不限。无线丢包就把 `image_fps` 降到 5；要看清装甲板上的数字把 `image_quality` 提到 85（同样受 `image_max_bytes` 约束）。
 **串口带不动**：460800 bps 只有 46 KB/s，最多 1 fps、还得缩到 480 宽。
 
 三种接法（都在 `transport.debug` 段里切）：

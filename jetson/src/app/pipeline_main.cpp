@@ -514,9 +514,10 @@ int main(int argc, char** argv) {
   if (send_images_now) {
     if (db_lc.mode == "udp") {
       std::printf("[dbg] 合成画面 → UDP %s:%d，%.1f fps，最长边缩到 %d 宽，"
-                  "JPEG 质量 %d（约 %.0f KB/s）\n",
+                  "JPEG 质量 %d，单帧≤%d B（约 %.0f KB/s）\n",
                   db_lc.udp_host.c_str(), db_lc.udp_port,
                   db_lc.image_fps, db_lc.image_max_width, db_lc.image_quality,
+                  db_lc.image_max_bytes,
                   db_lc.image_fps * 40.0);
     } else {
       std::printf("[dbg] 合成画面 → %s（不是 UDP）\n", db_lc.mode.c_str());
@@ -1369,7 +1370,6 @@ int main(int argc, char** argv) {
     const double period_ms = (db_lc.image_fps > 0.1) ? 1000.0 / db_lc.image_fps : 200.0;
     double last_ms = 0.0;
     uint16_t seq = 0;
-    std::vector<int> param = {cv::IMWRITE_JPEG_QUALITY, db_lc.image_quality};
     while (g_running) {
       rm::CanvasMsg cm;
       try {
@@ -1390,15 +1390,44 @@ int main(int argc, char** argv) {
         cv::resize(out, small, cv::Size(), s, s, cv::INTER_AREA);
         out = small;
       }
+      // UDP 单帧上限：WiFi/Windows 上 36 KB 以上的 IP 分片包会整包丢，
+      // 超限先降 JPEG 质量（最低 35），还大再每次缩 0.8；始终超限就跳过该帧。
+      const int max_bytes = db_lc.image_max_bytes;
+      int quality = db_lc.image_quality;
       std::vector<uchar> buf;
-      if (!cv::imencode(".jpg", out, buf, param)) continue;
-
       rm::tx::DebugImage di;
       di.seq = ++seq;
       di.ts_ms = static_cast<uint32_t>(cm.ts_ms);
-      di.width = static_cast<uint16_t>(out.cols);
-      di.height = static_cast<uint16_t>(out.rows);
-      di.jpeg = buf;
+      bool fits = false;
+      for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::vector<int> prm = {cv::IMWRITE_JPEG_QUALITY, quality};
+        if (!cv::imencode(".jpg", out, buf, prm)) break;
+        di.width = static_cast<uint16_t>(out.cols);
+        di.height = static_cast<uint16_t>(out.rows);
+        di.jpeg = buf;
+        const size_t frame_bytes = dbi->size() + buf.size() + 7;  // 5 头 + 2 CRC
+        if (max_bytes <= 0 || frame_bytes <= static_cast<size_t>(max_bytes)) {
+          fits = true;
+          break;
+        }
+        if (quality > 35) {
+          quality = std::max(35, quality - 10);
+        } else if (out.cols > 320) {
+          cv::Mat smaller;
+          cv::resize(out, smaller, cv::Size(), 0.8, 0.8, cv::INTER_AREA);
+          out = smaller;
+        } else {
+          break;
+        }
+      }
+      if (!fits) {
+        static int skipped = 0;
+        if (skipped++ % 30 == 0) {
+          std::fprintf(stderr, "[dbg] 合成画面压缩后仍超过 image_max_bytes=%d，跳过该帧\n",
+                       max_bytes);
+        }
+        continue;
+      }
       db_ch->send(dbi->cmd(), rm::tx::encode_image(*dbi, di));
     }
   });

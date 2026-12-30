@@ -1,6 +1,6 @@
 """viewer.py —— PC 端看图：接收 Jetson 发来的合成画面（带标记）+ 状态数据
 
-配合 Jetson 的 **`--mode stream`（监看模式）** 用：那个模式把叠加了检测框/车心/
+配合 Jetson 的 **`--mode test` / `--mode stream`（调试画面开启时）** 用：把叠加了检测框/车心/
 红十字/绿环的整幅画面编码成 JPEG 发过来（cmd 17），同时另有 cmd 16 的数值帧。
 这个程序把两者画在一起。**给 C 板发帧那条链路不受影响**，所以可以边打边看。
 
@@ -95,6 +95,8 @@ class VideoRecorder:
             self.vw = None
             print("[viewer] 录像已保存：%s（收到 %d 帧画面，写入 %d 帧，%.1f fps）"
                   % (self.path, self.frames_in, self.written, self.fps))
+        elif not self.failed:
+            print("[viewer] 未收到任何画面帧，录像文件未生成：%s" % self.path)
 
 
 class Viewer:
@@ -111,8 +113,11 @@ class Viewer:
         self.n_data = 0
         self.save_idx = 0
         self.t0 = time.time()
+        self.n_raw = 0
+        self.gui_ok = True
 
     def feed(self, data, *, replay=False):
+        self.n_raw += 1
         self.decoder.feed(data)
         need_draw = False
         while True:
@@ -152,6 +157,14 @@ class Viewer:
         if self.last_img is None:
             # 还没收到图：先画一块黑板写状态
             canvas = np.zeros((360, 640, 3), np.uint8)
+            cv2.putText(canvas, "waiting for debug stream ...", (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(canvas,
+                        "raw packets %d   img 0   data %d   %.1fs" %
+                        (self.n_raw, self.n_data, time.time() - self.t0),
+                        (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(canvas, "check Jetson transport.debug.udp_host = this PC IP",
+                        (10, 94), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1)
         else:
             canvas = self.last_img.copy()
         if self.paused and not replay:
@@ -178,9 +191,18 @@ class Viewer:
         if self.scale != 1.0:
             canvas = cv2.resize(canvas, None, fx=self.scale, fy=self.scale,
                                 interpolation=cv2.INTER_AREA)
-        cv2.imshow(self.win, canvas)
+        if not self.gui_ok:
+            return
+        try:
+            cv2.imshow(self.win, canvas)
+        except cv2.error as e:
+            self.gui_ok = False
+            print("[viewer] 打不开显示窗口（当前环境没有 GUI）：%s" % str(e).splitlines()[-1])
 
     def key(self, wait=1):
+        if not self.gui_ok:
+            time.sleep(0.02)
+            return True
         k = cv2.waitKey(wait) & 0xFF
         if k in (27, ord("q"), ord("Q")):
             return False
@@ -204,19 +226,33 @@ class Viewer:
             self.recorder.close()
 
 
-def run_udp(v, port, bind="0.0.0.0"):
+def run_udp(v, port, bind="0.0.0.0", seconds=0.0):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    except OSError:
+        pass
     s.bind((bind, port))
     s.settimeout(0.2)
     print("[viewer] 监听 UDP %s:%d（Ctrl+C 退出）" % (bind, port))
+    v.draw()
+    last_draw = time.time()
+    deadline = time.time() + seconds if seconds > 0 else None
     while True:
+        if deadline is not None and time.time() >= deadline:
+            break
         try:
             data, _ = s.recvfrom(65535)
         except socket.timeout:
             data = b""
         if data:
             v.feed(data)
+        else:
+            now = time.time()
+            if now - last_draw >= 0.25:
+                v.draw(replay=True)
+                last_draw = now
         if not v.key():
             break
 
@@ -258,6 +294,8 @@ def main(argv=None):
                     help="把收到的叠加画面录成视频；不写文件名时存到 pc\\out\\viewer\\video_时间.mp4")
     ap.add_argument("--record-fps", type=float, default=20.0,
                     help="录像文件的帧率，默认 20（按帧时间戳补帧保持真实时长）")
+    ap.add_argument("--seconds", type=float, default=0.0,
+                    help="运行多少秒后自动退出（0 = 一直运行；测试/定时录像用）")
     args = ap.parse_args(argv)
 
     prot = proto.load_protocol(args.protocol)
@@ -267,12 +305,12 @@ def main(argv=None):
         if record_path == "AUTO":
             os.makedirs(SAVE_DIR, exist_ok=True)
             record_path = os.path.join(SAVE_DIR, "video_%s.mp4" % time.strftime("%Y%m%d_%H%M%S"))
-        print("[viewer] 录像到 %s" % record_path)
+        print("[viewer] 录像输出：%s（收到首帧画面后创建）" % record_path)
     v = Viewer(prot, scale=args.scale, record_path=record_path, record_fps=args.record_fps)
     print("[viewer] 协议：%s" % prot.path)
     try:
         if args.udp:
-            run_udp(v, args.udp)
+            run_udp(v, args.udp, seconds=args.seconds)
         elif args.file:
             run_file(v, args.file)
         elif args.serial:

@@ -123,3 +123,17 @@ sudo systemctl start rm-vision
 ```
 
 改完代码/配置后要重新编译并 `sudo systemctl restart rm-vision` 才会生效。
+
+## 7. PC 看调试画面
+
+Jetson 往 `transport.debug.udp_host`（当前 `10.203.1.81`，PC 的 WLAN IP；DHCP 变了要改）发 UDP 画面，端口 `5600`。PC 上：
+
+```powershell
+python pc\monitor\viewer.py --udp 5600
+python pc\monitor\viewer.py --udp 5600 --record
+python pc\monitor\viewer.py --udp 5600 --seconds 5   # 跑 5 秒自动退出，方便测试
+```
+
+没收到帧也会显示等待窗口；录像在收到第一帧图像后才创建文件，一帧都没收到时退出会提示“未收到任何画面帧，录像文件未生成”。`transport.debug.image_max_bytes: 30000` 限制单帧（帧头+JPEG+CRC）大小，这条 WiFi 上 36 KB 以上的 UDP 包会丢，超限时自动降 JPEG 质量/缩图。
+
+当前测试配置：`camera.exposure.exposure_time_us: 6000`、`gain_db: 8.0`，其余相机自动项保持关闭；自启服务参数 `--mode test --target black_rect --seconds 0`。

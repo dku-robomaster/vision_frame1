@@ -324,6 +324,7 @@ LinkConfig load_link_config(const cfg::Config& c, const std::string& section) {
     lc.image_fps = c.get_double(p + ".image_fps", lc.image_fps);
     lc.image_max_width = c.get_int(p + ".image_max_width", lc.image_max_width);
     lc.image_quality = c.get_int(p + ".image_quality", lc.image_quality);
+    lc.image_max_bytes = c.get_int(p + ".image_max_bytes", lc.image_max_bytes);
   }
   return lc;
 }
