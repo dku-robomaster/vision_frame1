@@ -92,7 +92,7 @@ sudo ip link set can0 up type can bitrate 1000000
 
 ## 上电自启与监看
 
-免密登录与免密 sudo 已配好；systemd 服务 `rm-vision.service` 上电拉起 `can0` 并运行 `run_camera.sh ./build/rm_pipeline --camera --mode test --target dot_matrix --seconds 0`。启动前的 `wait_can.sh` 最多等 `WAIT_CAN_SECS`（默认 3 秒）就放行；无 CAN/总线无帧时 `CanTransport`（`src/comm/transport.cpp`）进入降级、不写发送队列，每 3 秒复位 `can0`，总线重新有帧自动恢复。相机连续 5 次取帧失败会主动退出，由 systemd 自动重启并重新打开相机。
+免密登录与免密 sudo 已配好；systemd 服务 `rm-vision.service` 上电拉起 `can0` 并运行 `run_camera.sh ./build/rm_pipeline --camera --mode test --target green_tape --seconds 0`（自启服务显式 `--target green_tape`，覆盖 yaml 的 `model.prompt_mode: dot_matrix`）。启动前的 `wait_can.sh` 最多等 `WAIT_CAN_SECS`（默认 3 秒）就放行；无 CAN/总线无帧时 `CanTransport`（`src/comm/transport.cpp`）进入降级、不写发送队列，每 3 秒复位 `can0`，总线重新有帧自动恢复。相机连续 5 次取帧失败会主动退出，由 systemd 自动重启并重新打开相机。
 
 ```bash
 sudo systemctl status rm-vision

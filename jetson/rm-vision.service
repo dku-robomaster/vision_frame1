@@ -1,5 +1,5 @@
 [Unit]
-Description=RoboMaster vision pipeline (rm_pipeline, default test + dot_matrix; green_tape test target supported)
+Description=RoboMaster vision pipeline (rm_pipeline, default test + green_tape)
 After=local-fs.target systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 StartLimitIntervalSec=0
@@ -13,7 +13,7 @@ User=robomaster
 Group=robomaster
 WorkingDirectory=/home/robomaster/rm_vision/jetson
 Environment=HOME=/home/robomaster
-ExecStart=/home/robomaster/rm_vision/jetson/run_camera.sh /home/robomaster/rm_vision/jetson/build/rm_pipeline --camera --mode test --target dot_matrix --seconds 0
+ExecStart=/home/robomaster/rm_vision/jetson/run_camera.sh /home/robomaster/rm_vision/jetson/build/rm_pipeline --camera --mode test --target green_tape --seconds 0
 Restart=always
 RestartSec=3
 KillSignal=SIGINT
