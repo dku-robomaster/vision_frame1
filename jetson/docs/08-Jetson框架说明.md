@@ -351,7 +351,7 @@ cd ~/rm_vision/jetson
 | `--prompt-index N` | 提示词索引（覆盖 yaml `model.prompt`，所选目标组内 0 起） |
 | `--pc-ip <IP>` / `--pc-port <端口>` | 监看通道的目标（PC 的地址）。给了它就等于这一轮开了监看，不用改配置 |
 | `--our-color red\|blue` | 我方阵营（覆盖配置） |
-| `--conf 0.04` | 置信度全局下限（覆盖 yaml `model.conf_thres` 0.04；实际阈值 = max(thresholds[target]=0.060/0.080, conf)） |
+| `--conf 0.04` | 置信度全局下限（覆盖 yaml `model.conf_thres` 0.04；实际阈值 = max(thresholds[target]=armor 0.060 / black_rect 0.080 / dot_matrix 0.050, conf)） |
 | `--seconds 5` | 跑几秒；`--seconds 0`（或负数）一直运行到 Ctrl+C |
 | `--display` / `--display-scale` | 开窗口 / 缩放 |
 | `--save-dir <目录>` / `--save-every N` | 存合成画面 |
@@ -369,13 +369,10 @@ cd ~/rm_vision/jetson
 | `rm_transport_test config/rm_config.yaml config/protocol.yaml` | 配置解析 + CRC + 组帧拆帧 + 重同步 |
 | `rm_config_check config/rm_config.yaml` | 配置体检：缺键 / 多余键 / 逐键对账 |
 
-## 2027-12 新方形 LED 点阵装甲板/点阵屏适配（最新实测）
-2027 官方新装甲板是方形黑色 LED 点阵屏：外圈 LED 点阵边框 + 中央点阵数字 1/3/4/7，蓝/红单色（旧板是双灯条+白数字；旧 `ref_dot_matrix` 是全亮密排点阵大屏）。5m@15mm 视频抽 1440×810 帧上目标仅 ~35×30px；整图送 512×512 OWL 只剩 ~13px，旧阈值下 0 检出；裁 160px 放大后新提示词 OWL 分数蓝 0.19~0.25 / 红 0.16~0.21，框中心误差 1~5px。
+## 2027 新方形 LED 点阵装甲板/点阵屏与 2026-12-31 prompt 定稿（最新）
+2027 官方新装甲板是方形黑色 LED 点阵屏：外圈 LED 点阵边框 + 中央点阵数字（蓝/红单色）。5m@15mm 视频抽 1440×810 帧上目标仅 ~35×30px，整图送 512 会缩到 ~13px、OWL 分数极低；必须走 LED 候选 → 4× 聚焦 ROI 路径。
 
-- 修改文件：`src/algorithms/detection/owl_detector.cpp`（LED 颜色候选/结构初筛/聚焦 ROI/`refine_led_square_in_box`/armor 新路径及主色分类/新词行启用切换）、`include/armor_filter.hpp` + `src/algorithms/pnp/aimer.cpp`（`TargetFilterRule.led_square`、armor/dot_matrix aspect 默认值、dot_matrix max_depth 18.0）、`src/system/config.cpp`（required_keys 增加两条 `led_square`）、`config/rm_config.yaml`（只改 `model` 与 `target_filter` 段，camera 段未动）、`tools/gen_owl_text_embed.py` + `tools/owl_prompt.py`（默认阈值/示例）、`models/owl_text_armor.{bin,json}`（8 行，md5 fc6c5c24…）、`models/owl_text_dot_matrix.{bin,json}`（7 行，md5 ee13533a…）。
-- 提示词：armor 0 中性 `a glowing neon square on a robot` / 1 蓝专用 `a glowing blue square on a robot` / 2 红专用 `a glowing red square on a robot` / 3 LED 方形补充 `a glowing LED square on a robot` / 4..7 旧双灯条板；dot_matrix 0 中性 / 1 蓝专用 / 2 红专用 / 3..6 旧全亮大屏。阈值 armor 0.085→0.060、dot_matrix 0.045→0.060、black_rect 0.080 不变。
-- 过滤：armor aspect [0.05,12]→[0.35,6.0]；dot_matrix aspect [0.222,4.5]→[0.50,2.0]，max_depth_m 12.0→18.0（5m@15mm 按 160mm+本机 fx=2403 解出 9.5~14.3m，四角略收至 16.0m）；物理尺寸 armor 132×54 / dot_matrix 160×160 / black_rect 260×200 不变。
-- 全链路实测（`rm_pipeline --mode test --our-color red`，源为 101 张 1440×810 抽帧目录循环；图像匹配去重统计）：dot_matrix（默认 prompt 0）6s：409 张叠加图，覆盖 101/101 唯一帧、命中 101/101=100%，detection 459 帧 77.7fps、检测线程处理 p50 21.4ms、OWL 提案分 0.159（0.060~0.304）、精修 conf 0.858（0.799~0.896）、Aimer 剔除 0 条、锁定 BS 12.01m；armor（prompt 0 中性）6s：435 张叠加图覆盖 101/101 全命中，76.5fps、p50 22.2ms、剔除 0、锁定 BS 4.58m；红方 3 号 99 帧 `--target armor --prompt-index 2 --our-color blue` 4s：282 张覆盖 99/99，命中 97/99=98.0%，锁定 RS 4.14m、剔除 0。`--target armor --prompt-index 1`（蓝专用）单帧检测 1 目标 BS conf 0.892。
-- 旧图回归（Jetson `rm_owl_detector_test`）：`ref_dot_matrix.jpg --target dot_matrix --prompt-index 3` → 1 目标 0.892；`100.jpg --target armor --prompt-index 4` → 1 目标 BS 0.922；`10.jpg --prompt-index 4` → 2 目标 0.966/0.722；`1.jpg --prompt-index 4` → 1 目标 RS 0.925；`ref_black_rect.jpg --target black_rect` → 1 目标 0.750；均与 2026 基线一致。新词行（0..3 / 0..2）在旧图上的整图分低（旧屏 0.013、旧板 0.055），故旧目标必须用旧词行命令。
-- 输出图片与统计：`E:\deepseek_harness_workspace\newarmor_out\result_images\overlays\`（27 张 1440×810 代表帧叠加图整图）、`...\crops\`（同帧 4× 放大特写 960×960）；全量叠加图 `...\final\{dot_matrix,armor,red_armor}\`（409/435/282 张）；匹配统计 `...\overlay_stats.json`；脚本 `...\scripts\`。
-
+- 检测代码（`src/algorithms/detection/owl_detector.cpp`）：`find_led_square_candidates` 严格路径 + 严格为空时 relaxed fallback（蓝 B−G>24 且 B−R>24 且 B>60；红 R−G>24 且 R−B>24 且 R>60；面积/结构门放宽）；`choose_led_focus` 选最大候选裁 4× ROI（≥112px）；`refine_led_square_in_box` 严格轮廓 + 过曝断环（fill 0.22~0.55）时用框内颜色像素外接方形兜底；`set_active_prompt_row` 按阵营切 dot_matrix 行。`include/armor_filter.hpp` + `src/algorithms/pnp/aimer.cpp`：`TargetFilterRule.led_square`、armor aspect [0.35,6.0]、dot_matrix aspect [0.50,2.0] + max_depth_m 18.0。`src/app/pipeline_main.cpp`：g_our_color 变化时切行。`src/tests/owl_detector_test.cpp`：`--our-color`、`--image-dir`。`tools/gen_owl_text_embed.py` + `owl_prompt.py`：固定行数校验/标准 embedding 生成。
+- 当前 prompt（每个目标固定条数）：armor 1 条 `a glowing robot vehicle in a competition`；black_rect 1 条 `Dark textured carbon paper taped onto a translucent sheet with green tape.`（复写纸以后不用、换目标）；dot_matrix 2 条：row0 Blue（我方红→敌方蓝）`a glowing LED panel showing a blue 3`、row1 Red（我方蓝→敌方红）`a glowing red LED armor panel showing the number 3 with red lights`（均 ≤16 token 标准 embedding，无截断）。阈值 armor 0.060 / black_rect 0.080 / dot_matrix 0.050。红蓝互换时 pipeline 自动切对应行；显式 `--prompt-index 0/1` 固定。
+- 2026-12-31 四个全新子代理并行在 PC（RTX 3060、HF `google/owlvit-base-patch32`、512 输入复现 LED 聚焦+精修）对官方 2027 216 帧（blue5/3m/2m 106 帧、red5/3m/2m 110 帧）评估，选出上述蓝/红各一条。`ledfix` 修复 `find_led_square_candidates` relaxed fallback（补回原无候选 7 帧：blue3m f_005/f_017/f_024、blue5 f_004/f_009/f_019、red5 f_006）与 `refine_led_square_in_box` 对 blue3m 7 帧（f_000/f_001/f_002/f_006/f_008/f_011/f_021）过曝断环的兜底。修复后 PC 复现 refined 命中：蓝 105/106=99.06%（仅漏 blue3m/f_004 运动模糊；额外蓝集 `newarmor_out/frames` 101/101，错配红帧 10/110）；红 108/110=98.18%（额外红集 `frames_red3` 99/99，错配蓝帧 51/106）。阈值 0.050 曲线：0.04 蓝 105/错配 18、红 110/错配 63；0.06 蓝 105/错配 5、红 107/错配 42。
+- 板端验证状态：2026-12-31 上午 Jetson 离线（SSH 超时），上述为 PC HF 复现结果；Jetson 恢复后需 scp `owl_detector.cpp`/`rm_config.yaml`/`models/owl_text_dot_matrix.{bin,json}` 等并 `./build.sh`，用 `rm_owl_detector_test --target dot_matrix --our-color red|blue --image-dir <官方帧目录>` 复核 TRT 真机命中率与全链路。

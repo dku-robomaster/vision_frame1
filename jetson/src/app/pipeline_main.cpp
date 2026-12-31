@@ -20,7 +20,7 @@
 //   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 1 --mode bench --target armor
 //   ./rm_pipeline --camera --seconds 0            # 一直运行，Ctrl+C 退出
 //   默认（YAML）：runtime.mode=test + model.prompt_mode=dot_matrix（点阵屏）；
-//   --target armor|black_rect|dot_matrix 临时切换检测目标，--prompt-index N 临时覆盖提示词索引；
+//   --target armor|black_rect|dot_matrix 临时切换检测目标，--prompt-index N 固定提示词行（覆盖自动切行）；
 //   black_rect（复写纸）只允许 --mode test，其他模式启动前报错并非零退出。
 //
 // 运行期阵营与配置：
@@ -28,6 +28,10 @@
 //   predict 线程每帧 aimer.set_ours(cur_ours)，并在送 Aimer 前只保留敌方检测
 //   （同色/未知颜色不进 PnP/EKF/云台）；overlay 也只画敌方框。
 //   --our-color 显式指定时固定阵营（测试/bench 用），不再被电控改写。
+//   dot_matrix 自动提示词：未显式给 --prompt-index / RM_OWL_PROMPT_INDEX 时，detection 线程
+//   在提交每帧前读取 g_our_color，我方红→敌方蓝→row 0 (Blue prompt)，我方蓝→敌方红→row 1
+//   (Red prompt)。换行前先收完在途帧（collect_async），同一帧不会用错文本 embedding；显式
+//   指定索引时固定该行，不随阵营变化。armor/black_rect 只有 row 0，无切换。
 //   当前 --config 路径经 RM_OWL_CONFIG 交给检测器（在 module->load 之前设置）。
 #include <opencv2/opencv.hpp>
 
@@ -283,7 +287,18 @@ int main(int argc, char** argv) {
               << std::endl;
     return 2;
   }
+  const size_t expected_group_size = (effective_target == "dot_matrix") ? 2u : 1u;
+  if (group_size != expected_group_size) {
+    std::cerr << "[error] model.prompts." << effective_target << " 有 " << group_size
+              << " 条，但 " << effective_target
+              << (effective_target == "dot_matrix"
+                      ? " 必须恰好 2 条（0=Blue LED，1=Red LED）"
+                      : " 必须恰好 1 条")
+              << "：" << config_path << std::endl;
+    return 2;
+  }
   const char* env_prompt_idx = std::getenv("RM_OWL_PROMPT_INDEX");
+  const bool prompt_explicit = cli_prompt_index || (env_prompt_idx && *env_prompt_idx);
   int effective_prompt = y_prompt_index;
   if (cli_prompt_index) {
     effective_prompt = prompt_index;
@@ -318,11 +333,24 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f  "
-              "实际阈值=max(%.3f, %.3f)=%.3f  运行模式=%s\n",
+              "实际阈值=max(%.3f, %.3f)=%.3f  运行模式=%s  提示词模式=%s\n",
               effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
               target_thr, target_thr, conf,
               std::max(target_thr, static_cast<double>(conf)),
-              rm::run_mode_name(rt.mode));
+              rm::run_mode_name(rt.mode),
+              prompt_explicit
+                  ? "fixed(--prompt-index/RM_OWL_PROMPT_INDEX)"
+                  : ((effective_target == "dot_matrix") ? "auto(按我方阵营切敌方颜色)"
+                                                         : "single-row"));
+  if (effective_target == "dot_matrix") {
+    if (prompt_explicit) {
+      std::printf("[owl][camp] 显式固定 prompt row=%d（%s），不随阵营切换\n", effective_prompt,
+                  effective_prompt == 0 ? "Blue" : "Red");
+    } else {
+      std::printf("[owl][camp] dot_matrix 自动切行：我方红→敌方蓝→row0(Blue)，"
+                  "我方蓝→敌方红→row1(Red)\n");
+    }
+  }
   if (cli_target) setenv("RM_OWL_TARGET", effective_target.c_str(), 1);
   if (cli_prompt_index) {
     const std::string idx_s = std::to_string(effective_prompt);
@@ -692,6 +720,32 @@ int main(int argc, char** argv) {
       lat_e2e.add(now_ms() - cur.t0_ms);
       pub_dets.push(dm);
     };
+    // dot_matrix 自动切 prompt：只看 g_our_color（io 线程写、detection 线程在提交前读）。
+    // 换行前把在途帧全部 collect 完，保证旧帧用旧行解码、新帧用新行，不会半帧错位。
+    // 显式 --prompt-index / RM_OWL_PROMPT_INDEX 时 auto_prompt_switch=false，固定所选行。
+    const bool auto_prompt_switch = (effective_target == "dot_matrix") && !prompt_explicit;
+    auto switch_prompt_for_camp = [&](bool force_log) -> bool {
+      if (!auto_prompt_switch) return true;
+      const rm::TeamColor ours = static_cast<rm::TeamColor>(g_our_color.load());
+      const int row = (ours == rm::TeamColor::kRed) ? 0 : 1;   // 红方→打蓝→Blue(0)；蓝方→打红→Red(1)
+      const int cur = owl->prompt_index();
+      if (row == cur && !force_log) return true;
+      while (!inflight.empty()) collect_and_publish();
+      if (row != cur && !owl->set_active_prompt_row(row)) {
+        std::cerr << "[owl][error] prompt 切行失败：row=" << row << " total=" << owl->prompt_count()
+                  << std::endl;
+        return false;
+      }
+      const auto active = owl->prompts();
+      const char* enemy = (ours == rm::TeamColor::kRed) ? "蓝方" : "红方";
+      std::printf("[owl][camp] 我方=%s → 敌方=%s → dot_matrix prompt row=%d (%s) \"%s\"\n",
+                  rm::team_color_name(ours), enemy, owl->prompt_index(),
+                  owl->prompt_index() == 0 ? "Blue" : "Red",
+                  active.empty() ? "" : active[0].c_str());
+      std::fflush(stdout);
+      return true;
+    };
+    switch_prompt_for_camp(true);   // 启动先对齐一次（--our-color blue 也能直接切到 Red 行）
     while (g_running) {
       // 流水线满（2 帧在途）：先按顺序收最早一帧并发布
       if (inflight.size() >= 2) {
@@ -732,6 +786,10 @@ int main(int argc, char** argv) {
       }
       if (got) {
         scale_intrinsics_once(fm);
+        if (auto_prompt_switch && !switch_prompt_for_camp(false)) {
+          // 理论不可达（row 由 0/1 固定且已在 load 校验）；失败时保留当前行继续跑并记日志
+          std::cerr << "[owl][warn] 本帧未切换提示词行，沿用 row=" << owl->prompt_index() << std::endl;
+        }
         const double t0 = now_ms();
         if (owl->submit_async(fm.img.data, fm.img.cols, fm.img.rows,
                               static_cast<int>(fm.img.step), opt)) {

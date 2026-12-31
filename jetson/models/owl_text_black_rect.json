@@ -3,25 +3,23 @@
   "mode": "black_rect",
   "model": "google/owlvit-base-patch32",
   "prompts": [
-    "a dark matte rectangular sheet of black construction paper",
-    "a rectangular sheet of black construction paper"
+    "Dark textured carbon paper taped onto a translucent sheet with green tape."
   ],
   "thresholds": [
-    0.08,
     0.08
   ],
   "embed_file": "owl_text_black_rect.bin",
   "embed_dtype": "float32",
   "embed_layout": "row-major [Q,512]",
   "embed_dim": 512,
-  "num_prompts": 2,
-  "embed_md5": "435965ec0abdf098e85155a6683886f0",
+  "num_prompts": 1,
+  "embed_md5": "c496df6f1699ff967a7b5f9e196e59fa",
   "nms_iou": 0.55,
   "max_area_frac": 0.6,
   "min_box_px": 16,
   "max_props": 4,
   "max_targets": 6,
   "subpixel": false,
-  "source": "model.prompts in /home/robomaster/rm_vision/jetson/config/rm_config.yaml",
-  "created": "2026-12-30T10:32:04"
+  "source": "model.prompts in E:\\robomaster\\视觉框架\\jetson\\config\\rm_config.yaml",
+  "created": "2026-12-31T10:02:54"
 }

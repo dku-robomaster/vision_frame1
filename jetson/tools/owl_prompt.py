@@ -8,8 +8,8 @@
   python3 tools/owl_prompt.py --show                                   # 看当前 mode/prompt/文本 + 三目标 json/bin 一致性
   python3 tools/owl_prompt.py --target armor --show                    # 额外显示指定目标的提示词组
   python3 tools/owl_prompt.py --target armor "p1" "p2" [--threshold 0.060]
-  python3 tools/owl_prompt.py --target dot_matrix --prompt "p1" --prompt "p2"
-  python3 tools/owl_prompt.py --target black_rect --file prompts.txt [--threshold 0.080]
+  python3 tools/owl_prompt.py --target dot_matrix --prompt "Blue ..." --prompt "Red ..."  # 恰好 2 条（0=Blue,1=Red）
+  python3 tools/owl_prompt.py --target black_rect --file prompts.txt [--threshold 0.080]   # 恰好 1 条
   python3 tools/owl_prompt.py --target armor --select 1                # 改 model.prompt（当前目标索引），不重生成 bin
   python3 tools/owl_prompt.py --target armor --threshold 0.09          # 只改 thresholds.armor + json thresholds，bin 不变
   python3 tools/owl_prompt.py --from-owl-targets                       # 旧流程：按 owl_targets.py（默认 armor）生成并写回 yaml
@@ -21,7 +21,9 @@ model.prompts.<target>（--config 可指定别的路径）。改 prompts 或阈�
 models/owl_text_<target>.{bin,json}（先原子替换 bin，再 json）并写回 YAML；只改 model.prompt 数字不重生成模型文件。
 检测器只在启动 load() 时读取 YAML 与模型文件，运行中不热加载，改完需重启 rm_pipeline / rm_infer
 （重新运行 rm_owl_detector_test --target <target> 即可验证所选提示词）。
-提示词每条含首尾特殊 token 不得超过 16（OWL-ViT 文本上下文 16 token）；阈值必须在 (0, 1) 之间。
+每个目标对应固定条数：armor / black_rect 恰好 1 条，dot_matrix 恰好 2 条（0=Blue 我方红时用，
+1=Red 我方蓝时用）。提示词含首尾特殊 token 超过 16（如指定的点阵屏句为 17 token）时，
+YAML/JSON 保留原文，生成 embedding 时按官方 tokenizer 标准截断到前 16 token；阈值必须在 (0, 1)。
 """
 import argparse
 import ast
@@ -473,6 +475,9 @@ def cmd_show(config_path, out_dir, target_opt=None):
     print("[show] prompts %s (%d):" % (mode, len(prompts)))
     for i, p in enumerate(prompts):
         print("  [%d]%s %s" % (i, "*" if i == idx else " ", p))
+    if mode == "dot_matrix":
+        print("[show] dot_matrix 行约定：row 0 = Blue（我方红→敌方蓝），row 1 = Red（我方蓝→敌方红）；"
+              "rm_pipeline 未显式 --prompt-index 时按阵营自动切行，model.prompt 为启动初始行")
 
     if target_opt and target_opt != mode:
         tp = prompts_by_target.get(target_opt, [])
@@ -618,6 +623,13 @@ def main():
     if len(prompts) > 64:
         print("[error] 提示词太多（%d 条），上限 64 条" % len(prompts), file=sys.stderr)
         sys.exit(2)
+    want_count = gen.EXPECTED_PROMPT_COUNTS[target]
+    if len(prompts) != want_count:
+        print("[error] %s 组必须恰好 %d 条%s，当前给 %d 条" % (
+            target, want_count,
+            "（row 0=Blue，row 1=Red）" if target == "dot_matrix" else "",
+            len(prompts)), file=sys.stderr)
+        sys.exit(2)
 
     do_sync = args.sync_owl_targets and not args.no_sync_owl_targets
     if do_sync:
@@ -726,7 +738,7 @@ def main():
 
     try:
         proc = gen.load_processor()
-        lens = gen.validate_prompt_tokens(proc, prompts)
+        lens = gen.validate_prompt_tokens(proc, prompts, allow_truncation=True)
     except ValueError as e:
         print("[error] " + str(e), file=sys.stderr)
         sys.exit(2)
@@ -738,6 +750,9 @@ def main():
         flush=True)
     for p, n in zip(prompts, lens):
         print("  [token %2d] %s" % (n, p), flush=True)
+        if n > gen.MAX_PROMPT_TOKENS:
+            print("  [warn] 超过 OWL-ViT 16-token 上下文，embedding 按 tokenizer 标准截断到前 %d token"
+                  "（YAML/JSON 保留原文）" % gen.MAX_PROMPT_TOKENS, flush=True)
 
     try:
         model = gen.load_detection_model()

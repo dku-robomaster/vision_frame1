@@ -13,7 +13,7 @@ User=robomaster
 Group=robomaster
 WorkingDirectory=/home/robomaster/rm_vision/jetson
 Environment=HOME=/home/robomaster
-ExecStart=/home/robomaster/rm_vision/jetson/run_camera.sh /home/robomaster/rm_vision/jetson/build/rm_pipeline --camera --mode test --target black_rect --seconds 0
+ExecStart=/home/robomaster/rm_vision/jetson/run_camera.sh /home/robomaster/rm_vision/jetson/build/rm_pipeline --camera --mode test --target dot_matrix --seconds 0
 Restart=always
 RestartSec=3
 KillSignal=SIGINT

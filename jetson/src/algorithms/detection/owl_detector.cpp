@@ -7,7 +7,9 @@
 //   · dot_matrix ：彩色高饱和面板轮廓（hint=dot_matrix 只走 _find_panel_scaled）；
 //   · black_rect ：暗矩形 Otsu 轮廓 + 内外对比度（hint=black_rect 只走 _find_dark_scaled）；
 //   非 armor 目标不做颜色分类，统一输出 6=BS（蓝方小装甲），conf=clamp(refine score)。
-// 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin，只挂载所选目标的一条提示词。
+// 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin；每帧只把当前生效的一行送 OWL。
+// 组大小：armor / black_rect 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
+// rm_pipeline 自动模式下由 detection 线程在提交新帧前同步切行；显式 --prompt-index 固定不切。
 //
 // 不依赖 contrib 模块，只用 OpenCV core/imgproc/imgcodecs/calib3d 的标准 API。
 #include "owl_detector.hpp"
@@ -1008,6 +1010,7 @@ std::vector<DarkCand> find_dark_scaled(const cv::Mat& roi_bgr, int max_cands = 3
 struct LedSquareCand {
   float box[4] = {0.f, 0.f, 0.f, 0.f};   // 原图 bbox
   float area = 0.f;                      // 颜色连通域面积
+  float rank = 0.f;                      // 排序分：严格路径=area；兜底路径=area×亮度标准差
   int color = 0;                         // 1=蓝 2=红
 };
 
@@ -1016,7 +1019,15 @@ struct FocusRoi {
   int x = 0, y = 0, w = 0, h = 0;
 };
 
-std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) {
+// relaxed=false：原严格路径（与本函数历史实现逐参数一致；原算法有候选时只走这里）。
+// relaxed=true ：仅当严格路径返回空时才跑的兜底：放宽颜色/尺寸/结构初筛，找偏暗/过曝/偏色的
+//   LED 面板。官方 216 帧里严格路径为空的是 7 帧：blue3m/f_005,f_017（外圈过曝，严格蓝像素只有
+//   22~28 个 <30）、blue5/f_004,f_009,f_019（暗蓝屏，半分辨率最近邻后 B 峰值 ~150，B>194 不成立）、
+//   red5/f_006（红屏过曝断环，严格连通域只有 3×3 碎点）。兜底的颜色像素仍要求 LED 特征：
+//   过曝点占比≥1%，或“偏暗(mean<120)+高亮度方差(vstd≥52)+内圈低饱和(sat_inner<0.30)”——
+//   实心蓝箱/红桶（mean~150、vstd<50）和背景亮色杂物被挡掉。
+//   兜底候选排序用 area×vstd（同为候选的暗屏面板，略小但更清晰的那个排前面，blue5/f_019）。
+std::vector<LedSquareCand> find_led_square_candidates_impl(const cv::Mat& frame_bgr, bool relaxed) {
   std::vector<LedSquareCand> out;
   const int W = frame_bgr.cols, H = frame_bgr.rows;
   if (W < 32 || H < 32) return out;
@@ -1041,23 +1052,37 @@ std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) 
   cv::subtract(b16, r16, br);
   cv::subtract(r16, g16, rg);
   cv::subtract(r16, b16, rb);
-  cv::threshold(bg, mb16, 64.0, 255.0, cv::THRESH_BINARY);
-  cv::threshold(br, tmp16, 104.0, 255.0, cv::THRESH_BINARY);
+  // 严格：blue B-G>64 && B-R>104 && B>194；red R-G>64 && R-B>89 && R>194。
+  // 兜底：blue B-G>24 && B-R>24 && B>60；red R-G>24 && R-B>24 && R>60。
+  const double bg_t = relaxed ? 24.0 : 64.0;
+  const double br_t = relaxed ? 24.0 : 104.0;
+  const double b_t = relaxed ? 60.0 : 194.0;
+  const double rg_t = relaxed ? 24.0 : 64.0;
+  const double rb_t = relaxed ? 24.0 : 89.0;
+  const double r_t = relaxed ? 60.0 : 194.0;
+  cv::threshold(bg, mb16, bg_t, 255.0, cv::THRESH_BINARY);
+  cv::threshold(br, tmp16, br_t, 255.0, cv::THRESH_BINARY);
   cv::bitwise_and(mb16, tmp16, mb16);
-  cv::threshold(b16, tmp16, 194.0, 255.0, cv::THRESH_BINARY);
+  cv::threshold(b16, tmp16, b_t, 255.0, cv::THRESH_BINARY);
   cv::bitwise_and(mb16, tmp16, mb16);
-  cv::threshold(rg, mr16, 64.0, 255.0, cv::THRESH_BINARY);
-  cv::threshold(rb, tmp16, 89.0, 255.0, cv::THRESH_BINARY);
+  cv::threshold(rg, mr16, rg_t, 255.0, cv::THRESH_BINARY);
+  cv::threshold(rb, tmp16, rb_t, 255.0, cv::THRESH_BINARY);
   cv::bitwise_and(mr16, tmp16, mr16);
-  cv::threshold(r16, tmp16, 194.0, 255.0, cv::THRESH_BINARY);
+  cv::threshold(r16, tmp16, r_t, 255.0, cv::THRESH_BINARY);
   cv::bitwise_and(mr16, tmp16, mr16);
   cv::Mat bm, rm;
   mb16.convertTo(bm, CV_8U);
   mr16.convertTo(rm, CV_8U);
+  const int min_raw = relaxed ? 20 : 30;
+  const int min_wh = relaxed ? 5 : 6;
+  const int max_wh = 350;
+  const int min_area = relaxed ? 20 : 30;
+  const float ar_lo = relaxed ? 0.50f : 0.55f;
+  const float ar_hi = relaxed ? 2.00f : 1.85f;
   const cv::Mat kernel3 = cv::Mat::ones(3, 3, CV_8U);
   for (int ci = 0; ci < 2; ++ci) {
     cv::Mat m = (ci == 0) ? bm : rm;
-    if (cv::countNonZero(m) < 30) continue;
+    if (cv::countNonZero(m) < min_raw) continue;
     cv::morphologyEx(m, m, cv::MORPH_CLOSE, kernel3);
     cv::dilate(m, m, kernel3);
     cv::Mat labels, stats, cent;
@@ -1068,9 +1093,9 @@ std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) 
       const int w = stats.at<int>(k, cv::CC_STAT_WIDTH);
       const int h = stats.at<int>(k, cv::CC_STAT_HEIGHT);
       const int area = stats.at<int>(k, cv::CC_STAT_AREA);
-      if (w < 6 || h < 6 || w > 350 || h > 350 || area < 30) continue;
+      if (w < min_wh || h < min_wh || w > max_wh || h > max_wh || area < min_area) continue;
       const float ar = static_cast<float>(w) / static_cast<float>(h);
-      if (ar < 0.55f || ar > 1.85f) continue;
+      if (ar < ar_lo || ar > ar_hi) continue;
       const int bx0 = std::max(0, std::min(W - 1, static_cast<int>(std::floor(x * sx))));
       const int by0 = std::max(0, std::min(H - 1, static_cast<int>(std::floor(y * sy))));
       const int bx1 = std::max(bx0 + 1, std::min(W, static_cast<int>(std::ceil((x + w) * sx))));
@@ -1103,20 +1128,34 @@ std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) 
       const double frac255 = static_cast<double>(n255) / ntot;
       const double mean = sv / ntot;
       const double vstd = std::sqrt(std::max(0.0, sv2 / ntot - mean * mean));
-      if (frac255 < 0.010 && vstd < 45.0) continue;          // 无过曝 LED 点的实心红/蓝塑料
-      if (sat_inner > 0.75 && frac255 < 0.010 && vstd < 52.0) continue;  // 蓝箱内部几乎全饱和
+      if (relaxed) {
+        // 兜底结构门：真过曝 LED 点（≥1%），或“偏暗+高对比+内圈低饱和”的暗屏面板
+        const bool has_led_dots = frac255 >= 0.010;
+        const bool dim_led = (mean < 120.0) && (vstd >= 52.0) && (sat_inner < 0.30);
+        if (!(has_led_dots || dim_led)) continue;
+      } else {
+        if (frac255 < 0.010 && vstd < 45.0) continue;          // 无过曝 LED 点的实心红/蓝塑料
+        if (sat_inner > 0.75 && frac255 < 0.010 && vstd < 52.0) continue;  // 蓝箱内部几乎全饱和
+      }
       LedSquareCand c;
       c.box[0] = static_cast<float>(bx0); c.box[1] = static_cast<float>(by0);
       c.box[2] = static_cast<float>(bx1); c.box[3] = static_cast<float>(by1);
       c.area = static_cast<float>(area) * sx * sy;
+      c.rank = relaxed ? c.area * static_cast<float>(vstd) : c.area;
       c.color = ci == 0 ? 1 : 2;
       out.push_back(c);
     }
   }
   std::stable_sort(out.begin(), out.end(),
-                   [](const LedSquareCand& a, const LedSquareCand& b) { return a.area > b.area; });
+                   [](const LedSquareCand& a, const LedSquareCand& b) { return a.rank > b.rank; });
   if (out.size() > 4) out.resize(4);
   return out;
+}
+
+std::vector<LedSquareCand> find_led_square_candidates(const cv::Mat& frame_bgr) {
+  std::vector<LedSquareCand> out = find_led_square_candidates_impl(frame_bgr, false);
+  if (!out.empty()) return out;   // 原算法有候选：结果与历史完全一致，不进入兜底
+  return find_led_square_candidates_impl(frame_bgr, true);
 }
 
 // 选面积最大的 LED 候选作为聚焦中心：ROI 边长 = 4×候选长边（下限 112px，封顶整帧），
@@ -1214,6 +1253,19 @@ bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
                      return a.first > b.first;
                    });
   const double roi_area = static_cast<double>(rw) * rh;
+  // 检测框（patch 坐标）与中心：断环兜底只在 quad 中心落在框附近时触发
+  const int bx0p = static_cast<int>(std::floor(static_cast<double>(std::max(0.f, x1)))) - ox;
+  const int by0p = static_cast<int>(std::floor(static_cast<double>(std::max(0.f, y1)))) - oy;
+  const int bx1p = static_cast<int>(std::ceil(static_cast<double>(std::min(static_cast<float>(W), x2)))) - ox;
+  const int by1p = static_cast<int>(std::ceil(static_cast<double>(std::min(static_cast<float>(H), y2)))) - oy;
+  const float bb_cx = 0.5f * (x1 + x2) - static_cast<float>(ox);
+  const float bb_cy = 0.5f * (y1 + y2) - static_cast<float>(oy);
+  // 严格轮廓路径不变：fill∈[0.55,1.35] 直接返回（评分公式也不变）。
+  // fill∈[0.22,0.55) 记为“断环”候选：外圈亮芯过曝把环打断后，外轮廓面积只剩亮带的一部分
+  // （官方 blue3m f_000/f_001/f_002/f_006/f_008/f_011/f_021 实测 fill 0.27~0.53）。
+  const double kBrokenFillMin = 0.22;
+  bool have_broken = false;
+  double broken_fill = 0.0;
   for (const auto& oi : order) {
     const double a = oi.first;
     if (a < std::max(24.0, 0.03 * roi_area)) break;
@@ -1234,7 +1286,7 @@ bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
     const double qa = quad_area(quad);
     if (qa <= 1.0) continue;
     const double fill = a / qa;
-    if (fill < 0.55 || fill > 1.35) continue;
+    if (fill < kBrokenFillMin || fill > 1.35) continue;
     cv::Mat qm = cv::Mat::zeros(rh, rw, CV_8U);
     std::vector<cv::Point> qpts;
     qpts.reserve(4);
@@ -1253,17 +1305,108 @@ bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
     }
     const double sat_frac = static_cast<double>(bright_n) / static_cast<double>(std::max(1LL, inside_n));
     if (sat_frac < 0.06) continue;
-    const float score = static_cast<float>(0.55 + 0.25 * std::min(1.0, sat_frac * 2.5) +
-                                           0.10 * std::min(1.0, fill));
-    for (int i = 0; i < 4; ++i) {
-      quad[i].x += static_cast<float>(ox);
-      quad[i].y += static_cast<float>(oy);
+    if (fill >= 0.55) {
+      // ---- 原有严格路径：逻辑与阈值完全不变 ----
+      const float score = static_cast<float>(0.55 + 0.25 * std::min(1.0, sat_frac * 2.5) +
+                                             0.10 * std::min(1.0, fill));
+      for (int i = 0; i < 4; ++i) {
+        quad[i].x += static_cast<float>(ox);
+        quad[i].y += static_cast<float>(oy);
+      }
+      if (quad_out) *quad_out = quad;
+      if (score_out) *score_out = score;
+      if (sat_frac_out) *sat_frac_out = static_cast<float>(sat_frac);
+      if (color_out) *color_out = blue ? 1 : 2;
+      return true;
     }
-    if (quad_out) *quad_out = quad;
-    if (score_out) *score_out = score;
-    if (sat_frac_out) *sat_frac_out = static_cast<float>(sat_frac);
-    if (color_out) *color_out = blue ? 1 : 2;
-    return true;
+    // 断环候选：凸 quad 合格、面积达标、中心在检测框附近（0.60×框尺寸内）
+    float qcx = 0.f, qcy = 0.f;
+    for (int i = 0; i < 4; ++i) { qcx += quad[i].x; qcy += quad[i].y; }
+    qcx *= 0.25f; qcy *= 0.25f;
+    if (std::fabs(qcx - bb_cx) > 0.60f * static_cast<float>(std::max(1, bx1p - bx0p)) ||
+        std::fabs(qcy - bb_cy) > 0.60f * static_cast<float>(std::max(1, by1p - by0p))) {
+      continue;
+    }
+    if (!have_broken) { have_broken = true; broken_fill = fill; }
+  }
+  // ---- 兜底：严格轮廓路径无结果时，用“检测框内颜色像素外接方形”生成 LED 方框 ----
+  // 覆盖两类失败：(a) 断环 fill 0.22~0.55（have_broken）；(b) 过曝把环打碎成多个小连通域、
+  // 单个轮廓面积低于面积门槛（blue3m/f_005：碎块 207~258px < 3% patch 面积）。颜色像素取
+  // 饱和度放宽到 0.45 的晕边/暗屏像素，主色通道占优；要求框内颜色像素数 ≥ max(30, 4%×框面积)，
+  // 且在其外接框内占比 ≥ 15%（排除散点反光），外接框取方形并加 2px 余量对齐外圈。
+  const int fbx0 = std::max(0, std::min(rw - 1, bx0p));
+  const int fby0 = std::max(0, std::min(rh - 1, by0p));
+  const int fbx1 = std::max(fbx0 + 1, std::min(rw, bx1p));
+  const int fby1 = std::max(fby0 + 1, std::min(rh, by1p));
+  const double fbox_area = static_cast<double>(fbx1 - fbx0) * (fby1 - fby0);
+  int n_col = 0, cx0 = rw, cx1 = -1, cy0 = rh, cy1 = -1;
+  for (int y = fby0; y < fby1; ++y) {
+    const uchar* bp = bgr[0].ptr<uchar>(y);
+    const uchar* gp = bgr[1].ptr<uchar>(y);
+    const uchar* rp = bgr[2].ptr<uchar>(y);
+    const uchar* vp = V8.ptr<uchar>(y);
+    const uchar* mp = mn8.ptr<uchar>(y);
+    for (int x = fbx0; x < fbx1; ++x) {
+      const float v = static_cast<float>(vp[x]);
+      const float satp = (v - static_cast<float>(mp[x])) / std::max(1.0f, v);
+      if (v < vmin || satp < 0.45f) continue;
+      const bool dom = blue ? (bp[x] >= gp[x] && bp[x] >= rp[x]) : (rp[x] >= gp[x] && rp[x] >= bp[x]);
+      if (!dom) continue;
+      ++n_col;
+      if (x < cx0) cx0 = x;
+      if (x > cx1) cx1 = x;
+      if (y < cy0) cy0 = y;
+      if (y > cy1) cy1 = y;
+    }
+  }
+  if (n_col >= std::max(30.0, 0.04 * fbox_area) && cx1 >= cx0 && cy1 >= cy0) {
+    const int cw = cx1 - cx0 + 1, ch = cy1 - cy0 + 1;
+    if (static_cast<double>(n_col) >= 0.15 * static_cast<double>(cw) * ch) {
+      const float side = static_cast<float>(std::max(cw, ch)) + 2.0f;
+      const float ccx = 0.5f * static_cast<float>(cx0 + cx1 + 1);
+      const float ccy = 0.5f * static_cast<float>(cy0 + cy1 + 1);
+      float qx0 = ccx - side * 0.5f, qy0 = ccy - side * 0.5f;
+      float qx1 = ccx + side * 0.5f, qy1 = ccy + side * 0.5f;
+      const float qx0c = std::max(0.f, qx0), qy0c = std::max(0.f, qy0);
+      const float qx1c = std::min(static_cast<float>(rw), qx1);
+      const float qy1c = std::min(static_cast<float>(rh), qy1);
+      const float side_eff = std::min(qx1c - qx0c, qy1c - qy0c);
+      if (side_eff >= 8.0f) {
+        const float ccx2 = 0.5f * (qx0c + qx1c), ccy2 = 0.5f * (qy0c + qy1c);
+        qx0 = std::max(0.f, ccx2 - side_eff * 0.5f);
+        qy0 = std::max(0.f, ccy2 - side_eff * 0.5f);
+        qx1 = std::min(static_cast<float>(rw), ccx2 + side_eff * 0.5f);
+        qy1 = std::min(static_cast<float>(rh), ccy2 + side_eff * 0.5f);
+        // TL, BL, BR, TR（与 order_quad_rm 输出顺序一致）
+        std::array<cv::Point2f, 4> quad = {cv::Point2f(qx0, qy0), cv::Point2f(qx0, qy1),
+                                           cv::Point2f(qx1, qy1), cv::Point2f(qx1, qy0)};
+        const int ix0 = std::max(0, static_cast<int>(std::lround(static_cast<double>(qx0))));
+        const int iy0 = std::max(0, static_cast<int>(std::lround(static_cast<double>(qy0))));
+        const int ix1 = std::min(rw, static_cast<int>(std::lround(static_cast<double>(qx1))));
+        const int iy1 = std::min(rh, static_cast<int>(std::lround(static_cast<double>(qy1))));
+        long long inside_n = 0, bright_n = 0;
+        for (int y = iy0; y < iy1; ++y) {
+          const uchar* rr2 = raw.ptr<uchar>(y);
+          for (int x = ix0; x < ix1; ++x) {
+            ++inside_n;
+            if (rr2[x]) ++bright_n;
+          }
+        }
+        const double sat_frac = static_cast<double>(bright_n) / static_cast<double>(std::max(1LL, inside_n));
+        const double fill_b = have_broken ? broken_fill : 0.30;
+        const float score = static_cast<float>(0.55 + 0.25 * std::min(1.0, sat_frac * 2.5) +
+                                               0.10 * std::min(1.0, fill_b + 0.25));
+        for (int i = 0; i < 4; ++i) {
+          quad[i].x += static_cast<float>(ox);
+          quad[i].y += static_cast<float>(oy);
+        }
+        if (quad_out) *quad_out = quad;
+        if (score_out) *score_out = score;
+        if (sat_frac_out) *sat_frac_out = static_cast<float>(sat_frac);
+        if (color_out) *color_out = blue ? 1 : 2;
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -1770,6 +1913,8 @@ struct OwlDetector::Impl {
   std::vector<float> thresholds;
   std::vector<float> text_embeds;   // 仅生效行 [D] raw
   std::vector<float> te_norm;       // 仅生效行 [D] L2 归一化
+  std::vector<std::string> all_prompts;   // 完整组（与 bin 行一一对应）
+  std::vector<float> all_embeds;          // 完整 [Q,D] raw（运行时切行用）
   float nms_iou = kDefaultNmsIou;
   float max_area_frac = kDefaultMaxAreaFrac;
   int min_box_px = kDefaultMinBoxPx;
@@ -1786,6 +1931,8 @@ struct OwlDetector::Impl {
     std::vector<float> thresholds;
     std::vector<float> text_embeds;
     std::vector<float> te_norm;
+    std::vector<std::string> all_prompts;
+    std::vector<float> all_embeds;
     std::string prompt_mode;
     int active_prompt = -1;
     int prompt_total = 0;
@@ -1839,6 +1986,8 @@ struct OwlDetector::Impl {
     thresholds = std::move(st.thresholds);
     text_embeds = std::move(st.text_embeds);
     te_norm = std::move(st.te_norm);
+    all_prompts = std::move(st.all_prompts);
+    all_embeds = std::move(st.all_embeds);
     prompt_mode = std::move(st.prompt_mode);
     active_prompt = st.active_prompt;
     prompt_total = st.prompt_total;
@@ -1850,6 +1999,41 @@ struct OwlDetector::Impl {
     max_targets = st.max_targets;
     subpixel = st.subpixel;
     active_md5 = std::move(st.embed_md5);
+  }
+
+  // 运行时切行：只改生效行（prompts/thresholds 各 1 条、text_embeds/te_norm 512 float）。
+  // 必须在 detection 线程调用（与 detect/submit/collect 串行），调用前清空在途帧。
+  bool switch_prompt_row(int row) {
+    std::string text;
+    int total = 0;
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      if (!ok) return false;
+      total = prompt_total;
+      if (row < 0 || row >= prompt_total) return false;
+      const size_t dim = static_cast<size_t>(embed_dim);
+      if (all_prompts.size() != static_cast<size_t>(prompt_total) ||
+          all_embeds.size() != static_cast<size_t>(prompt_total) * dim) {
+        return false;
+      }
+      if (row != active_prompt) {
+        std::vector<float> raw(dim), norm(dim);
+        std::memcpy(raw.data(), all_embeds.data() + static_cast<size_t>(row) * dim,
+                    dim * sizeof(float));
+        double sum = 0.0;
+        for (size_t k = 0; k < dim; ++k) sum += static_cast<double>(raw[k]) * raw[k];
+        const float inv = 1.0f / (static_cast<float>(std::sqrt(sum)) + 1e-6f);
+        for (size_t k = 0; k < dim; ++k) norm[k] = raw[k] * inv;
+        text_embeds.swap(raw);
+        te_norm.swap(norm);
+        prompts = {all_prompts[static_cast<size_t>(row)]};
+        active_prompt = row;
+      }
+      text = prompts.empty() ? std::string() : prompts[0];
+    }
+    std::cout << "  [owl] prompt_switch active_row=" << row << "/" << total
+              << " prompt=\"" << text << "\"" << std::endl;
+    return true;
   }
 
   bool read_and_validate_text(const std::string& js, const std::vector<std::string>& yaml_prompts,
@@ -1913,6 +2097,7 @@ struct OwlDetector::Impl {
     st.prompt_threshold = prompt_threshold;
     st.prompts = {yaml_prompts[static_cast<size_t>(prompt_index)]};
     st.thresholds = {prompt_threshold};
+    st.all_prompts = yaml_prompts;
     if (json_get_number(js, "nms_iou", &dv)) {
       if (!(dv > 0.0 && dv < 1.0)) return bad("nms_iou 非法");
       st.nms_iou = static_cast<float>(dv);
@@ -1963,10 +2148,13 @@ struct OwlDetector::Impl {
       return bad("embed_md5 不匹配：json=" + expected_md5 + " bin=" + actual_md5);
     }
     st.embed_md5 = actual_md5;
-    // 只保留 YAML 选中的那一行 embedding 及其 L2 归一化结果。
+    // 保存完整 [Q,D] raw 供运行时切行，同时算出生效行的 L2 归一化结果。
+    const size_t total = q * dim;
+    st.all_embeds.resize(total);
+    std::memcpy(st.all_embeds.data(), raw.data(), total * sizeof(float));
     st.text_embeds.resize(dim);
     std::memcpy(st.text_embeds.data(),
-                raw.data() + static_cast<size_t>(prompt_index) * dim * sizeof(float),
+                st.all_embeds.data() + static_cast<size_t>(prompt_index) * dim,
                 dim * sizeof(float));
     st.te_norm.resize(dim);
     double sum = 0.0;
@@ -2142,6 +2330,16 @@ struct OwlDetector::Impl {
     }
     const std::vector<std::string> all_prompts = rcfg.get_strings(pkey);
     if (all_prompts.empty()) return fail(pkey + " 为空：" + yaml_path);
+    // 每个目标只对应固定条数：armor/black_rect 各 1 条，dot_matrix 2 条（0=Blue / 1=Red）。
+    const size_t expected_rows = (target == "dot_matrix") ? 2u : 1u;
+    if (all_prompts.size() != expected_rows) {
+      std::ostringstream os;
+      os << pkey << " 有 " << all_prompts.size() << " 条，但 " << target
+         << (target == "dot_matrix" ? " 必须恰好 2 条（0=Blue LED，1=Red LED）"
+                                    : " 必须恰好 1 条")
+         << "：" << yaml_path;
+      return fail(os.str());
+    }
     for (size_t i = 0; i < all_prompts.size(); ++i) {
       bool blank = true;
       for (unsigned char c : all_prompts[i]) {
@@ -2191,11 +2389,9 @@ struct OwlDetector::Impl {
                                 &st, &err)) {
       return fail("OWL 文本配置无效：" + err);
     }
-    // 2027 聚焦 LED 通道只配新提示词行：armor 0..3 / dot_matrix 0..2（见 rm_config.yaml model 段注释）。
-    // 切到旧词行（旧双灯条装甲板 / 旧全亮 LED 大屏）时自动按旧整图流程走，避免旧图里的蓝/红灯条
-    // 或大屏 LED 点被误当候选聚焦到错误 ROI。
-    const int new_prompt_last = (target == "armor") ? 3 : ((target == "dot_matrix") ? 2 : -1);
-    led_square = led_sq_cfg && new_prompt_last >= 0 && prompt_index <= new_prompt_last;
+    // 2027 LED 方屏通道由 target_filter.targets.<armor|dot_matrix>.led_square 直接控制：
+    // 旧多词行已删除（armor/black_rect 各 1 条，dot_matrix 2 条颜色专用），不再按索引/文本门控。
+    led_square = led_sq_cfg && (target == "armor" || target == "dot_matrix");
     apply_state(std::move(st));
     std::cout << "  [owl] prompt_config=" << yaml_path << " target=" << prompt_mode
               << " mode=" << prompt_mode << " prompt_index=" << active_prompt
@@ -2213,6 +2409,9 @@ struct OwlDetector::Impl {
     for (size_t i = 0; i < all_prompts.size(); ++i) {
       std::cout << " [" << i << (static_cast<int>(i) == active_prompt ? "*" : "") << "]=\""
                 << all_prompts[i] << "\"";
+    }
+    if (target == "dot_matrix") {
+      std::cout << "  (row 0=Blue/我方红时敌方蓝，row 1=Red/我方蓝时敌方红)";
     }
     std::cout << std::endl;
     return true;
@@ -2353,9 +2552,13 @@ struct OwlDetector::Impl {
       props.push_back(p);
       if (static_cast<int>(props.size()) >= max_props) break;
     }
-    if (std::getenv("RM_OWL_DEBUG") != nullptr) {
+    if (const char* dbg_env = std::getenv("RM_OWL_DEBUG")) {
       static int dbg_n = 0;
-      if ((dbg_n++ % 30) == 0) {
+      const std::string dbg_mode(dbg_env);
+      const bool every_frame = (dbg_mode == "all" || dbg_mode == "2");
+      const bool log_now = every_frame || (dbg_n % 30) == 0;
+      ++dbg_n;
+      if (log_now) {
         std::fprintf(stderr,
                      "[owl][dbg] proposals pass_thr=%zu/%d thr0=%.3f min_box=%d max_area=%.2f top:",
                      cands.size(), num_boxes, Q > 0 ? thr[0] : 0.f, min_box_px, max_area_frac);
@@ -2767,12 +2970,21 @@ std::vector<Detection> OwlDetector::collect_async(DetectTiming* timing) {
   return impl_->collect_async(timing);
 }
 
+bool OwlDetector::set_active_prompt_row(int row) {
+  if (!impl_) return false;
+  return impl_->switch_prompt_row(row);
+}
+
 const std::string& OwlDetector::engine_path() const { return impl_->engine_path; }
 const std::string& OwlDetector::text_meta_path() const { return impl_->meta_path; }
 const std::string& OwlDetector::text_embed_path() const { return impl_->embed_path; }
 const std::string& OwlDetector::config_path() const { return impl_->yaml_path; }
 const std::string& OwlDetector::prompt_mode() const { return impl_->prompt_mode; }
-int OwlDetector::prompt_index() const { return impl_->active_prompt; }
+int OwlDetector::prompt_index() const {
+  if (!impl_) return -1;
+  std::lock_guard<std::mutex> lk(impl_->state_mu);
+  return impl_->active_prompt;
+}
 int OwlDetector::prompt_count() const { return impl_->prompt_total; }
 float OwlDetector::prompt_threshold() const { return impl_->yaml_threshold; }
 std::vector<std::string> OwlDetector::prompts() const {

@@ -76,19 +76,19 @@ sudo ip link set can0 up type can bitrate 1000000
 
 - 高亮蓝/红 LED 颜色 mask（蓝 B≥195 且 B−G≥65 且 B−R≥105；红 R≥195 且 R−G≥65 且 R−B≥90），0.5× 最近邻缩略图上做闭运算 3×3 + 膨胀 + 连通域（≥6px、方形 0.55~1.85、面积≥30）；候选回原图做结构初筛（过曝 V≥253 比例 <1% 且 V 标准差 <45 的实心塑料拒掉；蓝箱内部饱和 >75% 且 V 标准差 <52 拒掉）。
 - 选面积最大的候选：ROI 边长 = max(112, 4×候选长边)，封顶整帧；只在 ROI 上跑一次 OWL（仍是 Q=1），输出框映回原图 → `refine_led_square_in_box`（V≥max(60, 0.30×p99V) 且 S≥0.60，主色通道占优，闭运算后 max-area 轮廓 `minAreaRect` 四角；aspect 0.50~2.0、fill 0.55~1.35、亮像素占比 ≥0.06；score=0.55+0.25·min(1,2.5·sat_frac)+0.10·min(1,fill)）。
-- 适用范围：`armor` 旧灯条配对返回空时走新 LED 方框路径，并按主色输出 BS/RS；`dot_matrix` 旧全亮面板 `find_panel_scaled` 返回空时走新 LED 方框路径（输出仍统一 BS）；旧路径（旧双灯条板 / 旧全亮 LED 大屏）保持原样。聚焦通道只对 2027 新提示词行生效（armor 0..3 / dot_matrix 0..2）；切到旧词行（armor 4..7 / dot_matrix 3..6）自动按旧整图流程走，避免旧图中的灯条/大屏 LED 点被误当候选。
-- 提示词与阈值（`model` 段）：`armor` 8 条 / `dot_matrix` 7 条；0 = 颜色中立 `"a glowing neon square on a robot"`（蓝/红都能用），1 = 蓝方专用 `"a glowing blue square on a robot"`，2 = 红方专用 `"a glowing red square on a robot"`；armor 3 = `"a glowing LED square on a robot"`；其后保留旧词（armor 4..7 为旧双灯条板 4 条，dot_matrix 3..6 为旧全亮屏 4 条）。阈值 `thresholds.armor` 0.085→**0.060**、`thresholds.dot_matrix` 0.045→**0.060**，`black_rect` 0.080 不变；`conf_thres` 仍 0.04。
-- `target_filter`：armor aspect [0.05,12]→**[0.35,6.0]**（兼容旧板正对 2.44 与新方板 ≈1.0）；dot_matrix aspect [0.222,4.5]→**[0.50,2.0]**（新方屏实测投影 0.72~1.32）；dot_matrix `max_depth_m` 12.0→**18.0**（5m@15mm 小屏按 160mm + 本机 fx=2403 解出 9.5~14.3m，四角略收时 16.0m；原 12m 会刷掉一半）。物理尺寸不变：armor 132×54、dot_matrix 160×160、black_rect 260×200。
-- 用法：蓝方 2027 新板 — `--target dot_matrix`（默认 prompt 0 中性词即可，`--prompt-index 1` 分数更高）或 `--target armor`（同样可用 `--prompt-index 1`），测试用 `--our-color red` 把蓝方当敌方才会画框；红方 — `--target armor --prompt-index 2 --our-color blue` 输出 RS。旧目标 — 旧双灯条板加 `--prompt-index 4`（armor）、旧全亮 LED 大屏加 `--prompt-index 3`（dot_matrix），此时自动关闭 LED 聚焦通道，结果与 2026 版一致。
-- 实测（Jetson，1440×810 抽帧 101 张 2fps，rm_pipeline --mode test）：dot_matrix 409 张叠加图覆盖 101/101 唯一帧并全部命中（100%），检测 459 帧/6s=77.7fps、检测线程处理 p50 21.4ms、OWL 提案分 0.159（0.060~0.304）、精修 conf 0.858（0.799~0.896）、Aimer 剔除 0；armor 435 张覆盖 101/101 全命中，76.5fps、p50 22.2ms、剔除 0；红方 3 号 99 帧用 armor+prompt-index 2 命中 97/99（98.0%），锁定 RS。离线裁剪分数：中性词蓝 0.190(min 0.120)/红 0.156(min 0.064)；蓝专用 0.252(min 0.187)；红专用 0.214(min 0.085)。
+- 2027 新 LED 路径（`target_filter.targets.<armor|dot_matrix>.led_square: true`）：高亮蓝/红 LED 颜色候选 → 选最大候选裁 4× ROI（≥112px）聚焦 → OWL → `refine_led_square_in_box` LED 方框精修；严格候选为空时走 relaxed fallback（蓝 B−G>24 且 B−R>24 且 B>60；红 R−G>24 且 R−B>24 且 R>60；面积/结构门放宽）补齐暗/小屏；精修轮廓 fill 不足（过曝断环 fill 0.22~0.55）时用框内颜色像素外接方形兜底。`led_square` 由 `target_filter` 直接开关（不再按 prompt 行号门控）。
+- 提示词与阈值（`model` 段，每目标固定条数、加载时严格校验）：`armor` 1 条 `"a glowing robot vehicle in a competition"`（0.060）；`black_rect` 1 条 `"Dark textured carbon paper taped onto a translucent sheet with green tape."`（0.080，复写纸以后换目标）；`dot_matrix` 2 条（0.050）：row 0 = Blue `"a glowing LED panel showing a blue 3"`（我方红→敌方蓝），row 1 = Red `"a glowing red LED armor panel showing the number 3 with red lights"`（我方蓝→敌方红）。`conf_thres` 0.04。运行中由 `g_our_color`（电控 self_color / --our-color）自动切换 dot_matrix 行；`--prompt-index 0/1` 显式固定。
+- 过滤：armor aspect [0.35,6.0]；dot_matrix aspect [0.50,2.0]、max_depth_m 18.0；物理尺寸不变（armor 132×54、dot_matrix 160×160、black_rect 260×200）。
+- 2026-12-31 多子代理搜索（PC RTX 3060 + HF OWL-ViT 512 复现聚焦/精修，修复 7 帧候选与断环精修后）：官方 2027 216 帧（蓝 106 / 红 110）蓝 prompt 精修命中 105/106=99.06%（额外蓝集 101/101，错配红帧 10/110）；红 prompt 108/110=98.18%（额外红集 99/99，错配蓝帧 51/106）。Jetson 真机 TensorRT 复核以板端结果为准。
+- 用法：2027 蓝方 — `./build/rm_owl_detector_test --target dot_matrix --our-color red --image <蓝方抽帧.jpg> --iters 5`（自动 row0）；红方 — `--our-color blue`（row1）；也可 `--prompt-index 0/1` 显式固定。`black_rect` 用 `--target black_rect`；`armor` 用 `--target armor`。旧全亮大屏/旧双灯条的多条旧词行已删除，2026 版旧图回归不再适用。
 ## 4. 提示词配置
 
 主循环的检测目标、提示词和阈值都在 `config/rm_config.yaml` 的 `model` 段：
 
 - `prompt_mode`：默认检测目标（当前 `dot_matrix`）；可用 `--target` 覆盖
 - `prompt`：当前目标挂载该组第几条提示词（0 开始，改完重启）
-- `thresholds.<target>`：各目标阈值（armor 0.060 / black_rect 0.080 / dot_matrix 0.060；2027-12 实测调整）
-- `prompts.<target>`：各目标提示词列表，顺序与 `models/owl_text_<target>.bin/.json` 行对应。当前 armor 8 条（0 中性 / 1 蓝专用 / 2 红专用 / 3 LED 方形补充 / 4..7 旧双灯条板），dot_matrix 7 条（0 中性 / 1 蓝专用 / 2 红专用 / 3..6 旧全亮大屏）
+- `thresholds.<target>`：各目标阈值（armor 0.060 / black_rect 0.080 / dot_matrix 0.050；2026-12-31 按实测定稿）
+- `prompts.<target>`：各目标提示词列表，顺序与 `models/owl_text_<target>.bin/.json` 行对应。当前 armor 1 条、black_rect 1 条、dot_matrix 2 条（row 0 = Blue / row 1 = Red，自动按我方阵营切行；显式 `--prompt-index` 固定）
 
 误检过滤在 `target_filter` 段：`min_side_px` / `min_area_px` / `max_area_frac` 是三个目标通用检查；`targets.<target>` 下每个目标各自配置 `aspect_min` / `aspect_max`、位姿门限，以及 PnP 物点 `width_mm` / `height_mm`（armor 132×54，black_rect 260×200，dot_matrix 160×160；`allow_swap_wh: true` 自动识别纸张/屏幕横竖方向）。`armor` 额外保留灯条等长/平行检查，另外两个目标不走灯条规则。2027 新方屏还引入 `led_square: true`（armor / dot_matrix 各自开关）和收紧后的边界：armor aspect [0.35,6.0]、dot_matrix aspect [0.50,2.0]、dot_matrix max_depth_m 18.0（原 12.0）。
 
@@ -103,13 +103,11 @@ sudo ip link set can0 up type can bitrate 1000000
 
 ```bash
 # 单独跑检测器（默认 dot_matrix；可加 --target armor|black_rect|dot_matrix）
-# 旧全亮 LED 大屏/旧双灯条板必须切到旧词行（3 / 4 起），自动关闭 2027 LED 聚焦通道
-./build/rm_owl_detector_test --target dot_matrix --prompt-index 3 --image ~/owlvit/ref_dot_matrix.jpg --iters 10
+# 2027 新方形 LED 屏：蓝方 --our-color red 自动用 row0 Blue，红方 --our-color blue 自动用 row1 Red；--prompt-index 0/1 可固定
+./build/rm_owl_detector_test --target dot_matrix --our-color red --image <2027蓝方抽帧.jpg> --iters 5
+./build/rm_owl_detector_test --target dot_matrix --our-color blue --image <2027红方抽帧.jpg> --iters 5
 ./build/rm_owl_detector_test --target black_rect --image ~/owlvit/ref_black_rect.jpg --iters 10
-./build/rm_owl_detector_test --target armor --prompt-index 4 --image ~/owlvit/100.jpg --iters 10
-# 2027 新方形 LED 屏（蓝方 --prompt-index 1 分数最高，默认 0 中性词也可；红方用 armor --prompt-index 2）
-./build/rm_owl_detector_test --target dot_matrix --prompt-index 1 --image <2027蓝方抽帧.jpg> --iters 5
-./build/rm_infer --source ~/owlvit/ref_dot_matrix.jpg --target dot_matrix --prompt-index 3 --frames 1
+./build/rm_owl_detector_test --target armor --image ~/owlvit/100.jpg --iters 10
 
 # 配置、协议、各模块自测
 ./build/rm_config_check config/rm_config.yaml config/protocol.yaml
@@ -156,7 +154,7 @@ python pc\monitor\viewer.py --udp 5600 --seconds 5   # 跑 5 秒自动退出，�
 
 没收到帧也会显示等待窗口；录像在收到第一帧图像后才创建文件，一帧都没收到时退出会提示“未收到任何画面帧，录像文件未生成”。`transport.debug.image_max_bytes: 30000` 限制单帧（帧头+JPEG+CRC）大小，这条 WiFi 上 36 KB 以上的 UDP 包会丢，超限时自动降 JPEG 质量/缩图。
 
-当前测试配置：`camera.exposure.exposure_time_us: 2800`（硬约束 <3000）、`gain_db: 14.6`、`gamma_enable: true`、`gamma: 0.60`、手动白平衡 `white_balance_manual: true`（`wb_red: 1153` / `wb_green: 1024` / `wb_blue: 2751`，实测白桌 R/G≈1.00、B/G≈1.00）；其余相机自动项保持关闭。MV-CS016-10UC 没有 `GainSelector`/`GainMode`/`HCG`、Sharpness、NoiseReduction 节点；2800 µs 无补光时用 14.6 dB 增益补亮（nf10 2.56 比 6000 µs/8 dB 的 1.83 高），加补光/开大光圈可降低增益。自启服务参数 `--mode test --target black_rect --seconds 0`；2027 新装甲板/点阵屏默认新 prompt（armor prompt 0–3、dot_matrix prompt 0–3，旧词用 `--prompt-index 3`（dot）/`4`（armor））。
+当前测试配置：`camera.exposure.exposure_time_us: 2800`（硬约束 <3000）、`gain_db: 14.6`、`gamma_enable: true`、`gamma: 0.60`、手动白平衡 `white_balance_manual: true`（`wb_red: 1153` / `wb_green: 1024` / `wb_blue: 2751`，实测白桌 R/G≈1.00、B/G≈1.00）；其余相机自动项保持关闭。MV-CS016-10UC 没有 `GainSelector`/`GainMode`/`HCG`、Sharpness、NoiseReduction 节点；2800 µs 无补光时用 14.6 dB 增益补亮（nf10 2.56 比 6000 µs/8 dB 的 1.83 高），加补光/开大光圈可降低增益。自启服务参数 `--mode test --target black_rect --seconds 0`；armor 1 条、black_rect 1 条、dot_matrix 2 条（row 0 Blue / row 1 Red，按我方阵营自动切，阈值 0.050；旧多条词行已删除）。
 
 目标解算结果由预测线程直接推给 io 线程发 `vision_to_ec`，已删除 MPC（不再做 MPC 平滑/限幅）。`yaw_deg/pitch_deg` 始终按位置控制填解算目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 同时填相邻帧目标角差分低通得到的角速度参考；`transport.ec.output_mode` 保留只为配置兼容。
 

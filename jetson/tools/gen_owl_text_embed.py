@@ -8,10 +8,13 @@
   owl_text_<target>.bin   [Q,512] float32 raw（行主序，小端；与 owl_rt.load_text_embeds 的 embeds 相同）
   owl_text_<target>.json  元数据：mode=target / prompts / thresholds / embed_file / embed_md5 / NMS 参数
 
-三个检测目标：
+三个检测目标（每个目标只对应固定条数，yaml 与生成的 json/bin 必须一致）：
   armor      —— owl_text_armor.{bin,json}       max_area_frac=0.62
   black_rect —— owl_text_black_rect.{bin,json}  max_area_frac=0.60（仅 --mode test 允许运行）
   dot_matrix —— owl_text_dot_matrix.{bin,json}  max_area_frac=0.90
+  条数：armor / black_rect 各 1 条（row 0）；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
+  OWL-ViT 文本上下文 16 token：若某条（如 2026-12-30 指定的点阵屏句，含首尾共 17 token）
+  超长，YAML/JSON 保留逐字原文，embedding 计算按官方 tokenizer 标准截断到前 16 token。
 
 prompts 与阈值读取规则：
   默认读 --config（脚本相对 ../config/rm_config.yaml）的 model.prompts[target] 与
@@ -44,6 +47,7 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 MODEL_NAME = "google/owlvit-base-patch32"
 TARGETS = ("armor", "black_rect", "dot_matrix")
+EXPECTED_PROMPT_COUNTS = {"armor": 1, "black_rect": 1, "dot_matrix": 2}
 # 2027-12：armor / dot_matrix 换新方形 LED 点阵屏提示词，聚焦裁剪实测 0.156~0.252，阈值统一 0.060
 DEFAULT_THRESH = {"armor": 0.060, "black_rect": 0.080, "dot_matrix": 0.060}
 DEFAULT_THRESH_ARMOR = DEFAULT_THRESH["armor"]   # 兼容旧引用
@@ -173,6 +177,11 @@ def read_config_all(config_path):
         thresholds["armor"] = DEFAULT_THRESH["armor"]
 
     for t in groups:
+        want = EXPECTED_PROMPT_COUNTS[t]
+        if len(groups[t]) != want:
+            extra = ("（0=Blue LED，1=Red LED）" if t == "dot_matrix" else "")
+            raise ValueError("model.prompts.%s 有 %d 条，但必须恰好 %d 条%s：%s" % (
+                t, len(groups[t]), want, extra, config_path))
         if t not in thresholds:
             raise ValueError("model.thresholds.%s 缺失（每个目标一条阈值，必须在 (0,1) 内）：%s" % (
                 t, config_path))
@@ -245,10 +254,10 @@ def token_lengths(proc, prompts):
     return [len(ids) for ids in tok["input_ids"]]
 
 
-def validate_prompt_tokens(proc, prompts, max_tokens=MAX_PROMPT_TOKENS):
+def validate_prompt_tokens(proc, prompts, max_tokens=MAX_PROMPT_TOKENS, allow_truncation=False):
     lens = token_lengths(proc, prompts)
     bad = [(p, n) for p, n in zip(prompts, lens) if n > max_tokens]
-    if bad:
+    if bad and not allow_truncation:
         detail = "；".join("「%s」 %d token > %d" % (p, n, max_tokens) for p, n in bad)
         raise ValueError("提示词超长：%s（OWL-ViT 文本上下文上限 %d token，含首尾特殊 token）" % (
             detail, max_tokens))
@@ -256,16 +265,23 @@ def validate_prompt_tokens(proc, prompts, max_tokens=MAX_PROMPT_TOKENS):
 
 
 def compute_embeddings(model, proc, prompts, verbose=True):
-    """按 owl_rt.load_text_embeds 的同一路径算 [Q,512] float32：text_model → text_projection(out[1])。"""
+    """按 owl_rt.load_text_embeds 的同一路径算 [Q,512] float32：text_model → text_projection(out[1])。
+
+    超过 OWL-ViT 16-token 上下文的提示词按官方 tokenizer 默认行为截断到前 16 token
+    （padding=max_length / truncation=True）；YAML 与 json 中保存的 prompts 仍是逐字原文。
+    """
     import numpy as np
     import torch
-    lens = validate_prompt_tokens(proc, prompts)
+    lens = validate_prompt_tokens(proc, prompts, allow_truncation=True)
     if verbose:
         for p, n in zip(prompts, lens):
             print("[token] %2d  %s" % (n, p), flush=True)
-    # 显式与 ~/owlvit/owl_rt.py 一致：padding 到 16 token、不截断（超长已在上面报错）
+            if n > MAX_PROMPT_TOKENS:
+                print("[warn] token %d > OWL-ViT 上下文 %d，按 tokenizer 标准截断到前 %d token "
+                      "（YAML/JSON 保留原文）" % (n, MAX_PROMPT_TOKENS, MAX_PROMPT_TOKENS), flush=True)
+    # 官方 OwlViTProcessor 默认：padding=max_length、truncation=True、max_length=16
     inp = proc(text=list(prompts), return_tensors="pt", padding="max_length",
-               truncation=False, max_length=MAX_PROMPT_TOKENS)
+               truncation=True, max_length=MAX_PROMPT_TOKENS)
     with torch.no_grad(), torch.inference_mode():
         out = model.owlvit.text_model(inp["input_ids"], inp["attention_mask"])
         emb = model.owlvit.text_projection(out[1]).cpu().numpy().astype(np.float32)
@@ -580,7 +596,7 @@ def main():
             if proc is None:
                 proc = load_processor()
                 model = load_detection_model()
-            validate_prompt_tokens(proc, prompts)
+            validate_prompt_tokens(proc, prompts, allow_truncation=True)
             emb = compute_embeddings(model, proc, prompts, verbose=True)
         except ValueError as e:
             raise SystemExit("[error] " + str(e))

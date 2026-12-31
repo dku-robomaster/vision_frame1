@@ -27,6 +27,7 @@
 #include "camera.hpp"
 #include "config.hpp"
 #include "detector.hpp"
+#include "owl_detector.hpp"
 #include "types.h"
 
 namespace {
@@ -120,6 +121,25 @@ int main(int argc, char** argv) {
   std::cout << "[1/3] 加载 engine: " << engine << std::endl;
   auto module = rm::make_default_detector();
   if (!module || !module->load(engine)) return 1;
+  // 单线程入口没有运行期 g_our_color：未显式固定 prompt 时，按 --our-color 直接选 dot_matrix
+  // 敌方颜色行（我方红→敌方蓝→row0 Blue；我方蓝→敌方红→row1 Red）。
+  {
+    auto* owl = dynamic_cast<rm::OwlDetector*>(module.get());
+    const char* env_idx = std::getenv("RM_OWL_PROMPT_INDEX");
+    const bool prompt_explicit = cli_prompt_index || (env_idx && *env_idx);
+    if (owl && !prompt_explicit && owl->prompt_mode() == "dot_matrix") {
+      const int row = (ours == rm::TeamColor::kRed) ? 0 : 1;
+      if (!owl->set_active_prompt_row(row)) {
+        std::cerr << "[error] 按 --our-color 切 dot_matrix prompt row=" << row << " 失败"
+                  << std::endl;
+        return 1;
+      }
+      std::printf("dot_matrix 自动 prompt：我方=%s → 敌方=%s → row %d (%s)\n",
+                  rm::team_color_name(ours),
+                  ours == rm::TeamColor::kRed ? "蓝方" : "红方", row,
+                  row == 0 ? "Blue" : "Red");
+    }
+  }
   std::cout << "      检测器: " << module->name() << std::endl;
 
   std::cout << "[2/3] 打开输入源" << std::endl;

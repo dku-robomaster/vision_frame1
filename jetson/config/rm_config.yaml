@@ -192,8 +192,8 @@ armor:
 #    · led_square: true = 启用 2027 新方形 LED 点阵屏快速通道（armor / dot_matrix 各自可关）：
 #      OwlDetector 先用高亮蓝/红 LED 颜色找方形候选 → 以候选为中心裁 4×候选大小的聚焦 ROI
 #      放大送 OWL（5m 远距小屏整图缩到 512 只有 ~13px，文本分数 0.02~0.03 检不到；裁 160px
-#      放大后同一提示词 0.15~0.35）→ LED 方框精修（minAreaRect 四角）。
-#      旧式双灯条装甲板（armor）与旧全亮 LED 大屏（dot_matrix）仍走原有精修路径。
+#      放大后 0.15~0.35）→ LED 方框精修（minAreaRect 四角），旧精修路径仍保留兜底。
+#      旧多词行已删除：armor / black_rect 各 1 条、dot_matrix 2 条；此开关直接按目标生效。
 #
 #  ⚠ armor 灯条容差不是拍脑袋写的，来自训练集 pc/data/XJTLU_2023_Detection_ALL
 #    全部 13506 个标注框实测：
@@ -370,50 +370,36 @@ model:
                             # 0.04 低于三个目标阈值，让 thresholds 按目标生效；调高会同时抬高所有目标
   nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_<target>.json（默认 0.55）
   num_classes: 14           # 类别编号仍按 types.h：0..13；OWL 只输出 6=BS（蓝）/ 13=RS（红，仅 armor 颜色分类）
-  # ── OWL 检测目标与提示词（只挂载所选目标 prompts[target][prompt] 这一条；改完 YAML 需重启程序生效，不热加载）──
-  # 三个检测目标：
-  #   armor      装甲板（灯条配对 + B−R 颜色分类：蓝 6=BS / 红 13=RS）
-  #   black_rect 复写纸/深色矩形（不做颜色分类，输出 6=BS；⚠ 只允许 --mode test，其他运行模式启动前报错退出）
-  #   dot_matrix 点阵屏/LED 面板（不做颜色分类，输出 6=BS）
-  # 命令行 --target 覆盖 prompt_mode；--prompt-index N 覆盖 prompt；环境变量 RM_OWL_TARGET / RM_OWL_PROMPT_INDEX 同效。
-  # 2027 新提示词（按官方 5m@15mm 视频实测，阈值 0.060）：
-  #   armor 组：0 颜色中立（蓝/红都可用）、1 蓝方专用、2 红方专用、3 LED 方形补充、
-  #             4..7 旧双灯条装甲板（原 0..3 条，切换 --prompt-index 4 起）
-  #   dot_matrix 组：0 颜色中立、1 蓝方专用、2 红方专用、
-  #                  3..6 旧全亮 LED 大屏（原 0..3 条，切换 --prompt-index 3 起）
-  #   实测（160px 裁剪、Blue3/Red3 代表帧）：中性词 "a glowing neon square on a robot"
-  #     蓝 0.190(min 0.120) / 红 0.156(min 0.064)
-  #     蓝专用 "a glowing blue square on a robot" 0.252(min 0.187)
-  #     红专用 "a glowing red square on a robot" 0.214(min 0.085)
-  #   旧 "a glowing blue LED dot matrix display" 在新屏裁剪上仅 0.021，旧板词 "a glowing robot
-  #   vehicle in a competition" 在新屏上 0.055；故 2027 用新词，旧词保留在该组末尾。
+  # ── OWL 检测目标与提示词（每帧只挂载当前生效的一行；改完 YAML 需重启程序生效，不热加载）──
+  # 三个检测目标（每个目标只对应固定条数的 prompt，加载时严格校验行数）：
+  #   armor      装甲板（灯条配对 / LED 方框兜底 + B−R 颜色分类：蓝 6=BS / 红 13=RS）：1 条，row 0
+  #   black_rect 复写纸/深色矩形（不做颜色分类，输出 6=BS；⚠ 只允许 --mode test）：1 条，row 0
+  #   dot_matrix 点阵屏/LED 面板（不做颜色分类，输出 6=BS）：恰好 2 条
+  #              row 0 = 蓝方屏 Blue LED  prompt（我方红方时检测敌方蓝方用）
+  #              row 1 = 红方屏 Red  LED  prompt（我方蓝方时检测敌方红方用）
+  # 命令行 --target 覆盖 prompt_mode；--prompt-index N / RM_OWL_PROMPT_INDEX 显式固定行（dot_matrix
+  # 有效 0..1，armor/black_rect 只有 0），固定后不随阵营切；未显式指定时 rm_pipeline 自动按
+  # g_our_color（电控 ec_to_vision.self_color 或 --our-color）切 dot_matrix 行，换行前先收完在途帧。
+  # model.prompt 是启动初始行（默认 0=Blue）；自动模式下首帧前/阵营变化时由 detection 线程覆盖。
+  # 2026-12-31 四个并行子代理在 2027 官方 216 帧（蓝 106 / 红 110）上实测筛选的最终两句，
+  # 均为 ≤16 token 标准 embedding（无截断）；改文本后必须用 ./set_prompt.sh 或
+  # tools/gen_owl_text_embed.py 重新生成对应 owl_text_<target>.{bin,json}。
   prompt_mode: dot_matrix   # 默认检测目标：armor / black_rect / dot_matrix（默认 test 模式 + 点阵屏）
-  prompt: 0                 # 当前目标挂载该组第几条提示词（0 起）；只改这里 + 重启即可切换，无需重生成
+  prompt: 0                 # 启动初始行 / 显式固定时的索引（0 起）：armor、black_rect 只能 0；dot_matrix 0=Blue / 1=Red
   thresholds:               # 各目标默认置信度阈值，必须在 (0,1)；实际阈值 = max(thresholds[target], conf_thres)
-    armor: 0.060            # 装甲板（2027 新词聚焦裁剪实测 0.156~0.252；旧词 0.6+ 仍过）
-    black_rect: 0.080       # 复写纸/深色矩形（仅 test 模式）
-    dot_matrix: 0.060       # 点阵屏（2027 新词聚焦裁剪实测 0.156~0.252；旧全亮屏 0.094 仍过）
+    armor: 0.060            # 装甲板（2026-12-30 保留词旧参考图实测 0.121~0.714，阈值 0.060）
+    black_rect: 0.080       # 复写纸/深色矩形（仅 test 模式；新句实测见文档）
+    dot_matrix: 0.050       # 点阵屏 2027（蓝/红各 1 条实测词；官方 216 帧 PC 复现 refined 命中 105/106、108/110）
   prompts:                  # 每个目标一组；组内顺序与 models/owl_text_<target>.bin 的行一一对应
-    armor:                  # 8 条；改文本后必须重新生成 owl_text_armor.bin/json
-      - "a glowing neon square on a robot"
-      - "a glowing blue square on a robot"
-      - "a glowing red square on a robot"
-      - "a glowing LED square on a robot"
-      - "a robot vehicle with a white number and glowing LED lights"
-      - "a robot vehicle with glowing lights on both sides of a white number"
-      - "a robot vehicle with glowing lights in a competition"
+    armor:                  # 1 条（从旧 8 条中按实测最通用保留；row 0）
       - "a glowing robot vehicle in a competition"
-    black_rect:             # 2 条；改文本后必须重新生成 owl_text_black_rect.bin/json
-      - "a dark matte rectangular sheet of black construction paper"
-      - "a rectangular sheet of black construction paper"
-    dot_matrix:             # 7 条；改文本后必须重新生成 owl_text_dot_matrix.bin/json
-      - "a glowing neon square on a robot"
-      - "a glowing blue square on a robot"
-      - "a glowing red square on a robot"
-      - "a glowing blue LED dot matrix display"
-      - "a bright red LED dot matrix display"
-      - "a bright glowing LED dot matrix display"
-      - "a large LED dot matrix display"
+    black_rect:             # 1 条（row 0）；改文本后必须重新生成 owl_text_black_rect.bin/json
+      - "Dark textured carbon paper taped onto a translucent sheet with green tape."
+    dot_matrix:             # 2 条；row 0 = Blue（我方红→敌方蓝），row 1 = Red（我方蓝→敌方红）
+      # 2026-12-31 多子代理在 2027 官方 216 帧（蓝 106 / 红 110）上的 best prompt；阈值 0.050。
+      # 蓝 PC 复现 refined 105/106=99.06%、额外蓝集 101/101、错配红帧 10/110；红 108/110=98.18%、额外红集 99/99、错配蓝帧 51/106。
+      - "a glowing LED panel showing a blue 3"
+      - "a glowing red LED armor panel showing the number 3 with red lights"
 
 
 # ═══════════════════════════════════════════════════════════════════════════

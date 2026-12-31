@@ -4,21 +4,26 @@
 //   ./rm_owl_detector_test --engine models/encoder_512_fp16.engine --image ~/owlvit/100.jpg
 //                          [--iters 30] [--conf 0.085] [--config config/rm_config.yaml]
 //                          [--target armor|black_rect|dot_matrix] [--prompt-index N]
+//                          [--our-color red|blue]
 //                          [--subpixel] [--draw /tmp/owl_draw.jpg]
+//   ./rm_owl_detector_test --image-dir <帧目录> [...]   # 批量逐帧一次推理，每帧输出一行 JSON
 //
 // 输出每条检测的 class_id / 名称 / conf / 四角点 / bbox，以及平均 pre/infer/post 耗时与 FPS。
 // 不带敌方颜色过滤，方便核对蓝/红两块板；下游 aimer 才会按 aimer.ours 过滤。
 // 检测目标/提示词/索引/阈值来自 --config（默认 config/rm_config.yaml，也认 RM_OWL_CONFIG；
 // --config 会覆盖环境变量）：--target 覆盖 model.prompt_mode，--prompt-index 覆盖 model.prompt；
+// --our-color 且未显式固定 prompt 时，dot_matrix 自动选敌方颜色行（红方→row0 Blue，蓝方→row1 Red）；
 // 不传 --conf 时全局最低分下限取 YAML model.conf_thres（实际阈值 = max(thresholds[target], conf_thres)）。
 // 改 YAML 后重新运行本程序即可看到所选目标/提示词的效果。
 #include <opencv2/opencv.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -38,6 +43,7 @@ double now_ms() {
 int main(int argc, char** argv) {
   std::string engine = "models/encoder_512_fp16.engine";
   std::string image_path;
+  std::string image_dir;
   std::string draw_path;
   int iters = 30;
   float conf = 0.085f;
@@ -45,6 +51,7 @@ int main(int argc, char** argv) {
   bool subpixel = false;
   std::string config_path;
   std::string target_override;
+  std::string our_color;
   int prompt_index = 0;
   bool cli_prompt_index = false;
   for (int i = 1; i < argc; ++i) {
@@ -55,6 +62,7 @@ int main(int argc, char** argv) {
     };
     if (a == "--engine") engine = next("--engine");
     else if (a == "--image") image_path = next("--image");
+    else if (a == "--image-dir") image_dir = next("--image-dir");
     else if (a == "--iters") iters = std::stoi(next("--iters"));
     else if (a == "--conf") { conf = std::stof(next("--conf")); cli_conf = true; }
     else if (a == "--draw") draw_path = next("--draw");
@@ -69,11 +77,12 @@ int main(int argc, char** argv) {
       }
       cli_prompt_index = true;
     }
+    else if (a == "--our-color") our_color = next("--our-color");
     else if (a == "--subpixel") subpixel = true;
     else if (a == "--help" || a == "-h") {
       std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
                    " [--conf 0.085] [--config config/rm_config.yaml]"
-                   " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
+                   " [--target armor|black_rect|dot_matrix] [--prompt-index N] [--our-color red|blue]"
                    " [--subpixel] [--draw out.jpg]"
                 << std::endl;
       return 0;
@@ -82,11 +91,12 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (image_path.empty()) {
+  if (image_path.empty() && image_dir.empty()) {
     std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
                  " [--conf 0.085] [--config config/rm_config.yaml]"
-                 " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
+                 " [--target armor|black_rect|dot_matrix] [--prompt-index N] [--our-color red|blue]"
                  " [--subpixel] [--draw out.jpg]"
+                 "\n      或 --image-dir <目录> 批量逐帧推理"
               << std::endl;
     return 2;
   }
@@ -115,12 +125,6 @@ int main(int argc, char** argv) {
     }
   }
 
-  cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
-  if (img.empty()) {
-    std::cerr << "[error] 读不到图片：" << image_path << std::endl;
-    return 1;
-  }
-
   auto detector = rm::make_default_detector();
   if (!detector) {
     std::cerr << "[error] make_default_detector() 返回空" << std::endl;
@@ -131,8 +135,22 @@ int main(int argc, char** argv) {
     std::cerr << "[error] 检测器 load 失败" << std::endl;
     return 1;
   }
-  const auto* owl = dynamic_cast<const rm::OwlDetector*>(detector.get());
+  auto* owl = dynamic_cast<rm::OwlDetector*>(detector.get());
   if (owl) {
+    const char* env_idx_now = std::getenv("RM_OWL_PROMPT_INDEX");
+    const bool prompt_explicit = cli_prompt_index || (env_idx_now && *env_idx_now);
+    if (!our_color.empty() && !prompt_explicit && owl->prompt_mode() == "dot_matrix") {
+      const rm::TeamColor ours = rm::parse_team_color(our_color);
+      const int row = (ours == rm::TeamColor::kRed) ? 0 : 1;
+      if (!owl->set_active_prompt_row(row)) {
+        std::cerr << "[error] --our-color=" << our_color << " 切 prompt row=" << row << " 失败"
+                  << std::endl;
+        return 1;
+      }
+      std::printf("[test] --our-color=%s → 敌方=%s → dot_matrix prompt row=%d (%s)\n",
+                  our_color.c_str(), ours == rm::TeamColor::kRed ? "蓝方" : "红方", row,
+                  row == 0 ? "Blue" : "Red");
+    }
     const auto active = owl->prompts();
     std::cout << "[test] config=" << owl->config_path() << " target=" << owl->prompt_mode()
               << " prompt_mode=" << owl->prompt_mode()
@@ -145,6 +163,50 @@ int main(int argc, char** argv) {
 
   rm::DetectOptions opt;
   opt.conf_thres = conf;
+
+  if (!image_dir.empty()) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(image_dir, ec)) {
+      if (!e.is_regular_file()) continue;
+      const auto ext = e.path().extension().string();
+      if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp") {
+        files.push_back(e.path().string());
+      }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+      std::cerr << "[error] 目录里没有图片：" << image_dir << std::endl;
+      return 1;
+    }
+    int hit_frames = 0;
+    for (const auto& path : files) {
+      cv::Mat img = cv::imread(path, cv::IMREAD_COLOR);
+      if (img.empty()) continue;
+      rm::DetectTiming tm;
+      std::vector<rm::Detection> dets =
+          detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
+      if (!dets.empty()) ++hit_frames;
+      const std::string base = fs::path(path).filename().string();
+      std::printf("BATCH %s dets=%zu", base.c_str(), dets.size());
+      for (size_t i = 0; i < dets.size() && i < 2; ++i) {
+        const auto& d = dets[i];
+        std::printf(" det%zu=class%d/conf%.3f/bbox[%.1f,%.1f,%.1f,%.1f]", i, d.class_id, d.conf,
+                    d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]);
+      }
+      std::printf("\n");
+      std::fflush(stdout);
+    }
+    std::printf("BATCH_SUMMARY total=%zu hit=%d\n", files.size(), hit_frames);
+    return 0;
+  }
+
+  cv::Mat img = cv::imread(image_path, cv::IMREAD_COLOR);
+  if (img.empty()) {
+    std::cerr << "[error] 读不到图片：" << image_path << std::endl;
+    return 1;
+  }
   rm::DetectTiming tm;
   std::vector<rm::Detection> dets;
   for (int i = 0; i < 3; ++i) {
