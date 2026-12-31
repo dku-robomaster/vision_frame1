@@ -13,7 +13,7 @@
 //
 // 二、三目标通用的 target_filter（TargetFilterConfig / TargetFilterRule /
 //   target_filter_quad / target_filter_pose）：
-//   装甲板、复写纸（black_rect）、点阵屏（dot_matrix）都过同一套通用几何检查
+//   装甲板（armor）、绿色电工胶带目标（green_tape）、点阵屏（dot_matrix）都过同一套通用几何检查
 //   （凸性、最短边、面积、面积占整图比例、长宽比），灯条等长/平行只作为 armor
 //   的额外规则（rule.strip_checks）。每个目标有自己的 aspect_min/aspect_max 和
 //   位姿限制（深度范围、是否要求正面朝向、重投影、IPPE 两支深度比）。
@@ -264,18 +264,18 @@ inline bool armor_filter_pose(const ArmorPoseMetrics& pm, const ArmorFilterConfi
 }
 
 // ===========================================================================
-//  三目标误检过滤（armor / black_rect / dot_matrix）
+//  三目标误检过滤（armor / green_tape / dot_matrix）
 // ===========================================================================
 // 每个目标一条规则：长宽比范围、是否跑 armor 灯条特殊检查（等长/平行）及其容差、
 // 位姿限制（深度、正面朝向、重投影、IPPE 两支深度比）。
 struct TargetFilterRule {
   float aspect_min = 0.05f;             // 宽/高 下限
   float aspect_max = 12.0f;             // 宽/高 上限
-  // PnP 物点物理尺寸（毫米）。armor 用真实 132×54；black_rect/dot_matrix 各自独立，
-  // 按实际纸张/屏幕尺寸填（默认 A4 210×297、点阵屏 192×192 占位）。
+  // PnP 物点物理尺寸（毫米）。armor / green_tape 用真实 132×54（green_tape 贴在旧装甲板上，
+  // 按 132×54 处理）；dot_matrix 独立配置（默认 192×192 占位，YAML 里 160×160）。
   float width_mm = 132.0f;
   float height_mm = 54.0f;
-  bool allow_swap_wh = false;           // 横竖屏/横放纸张：按观测宽高比自动交换 PnP 宽高
+  bool allow_swap_wh = false;           // 横竖屏/绿色胶带板：按观测宽高比自动交换 PnP 宽高
   bool strip_checks = false;            // true = 启用灯条特殊规则（仅 armor）
   float strip_len_diff_tol = 0.40f;     // 两灯条长度差/较长者上限（armor 专用）
   float strip_parallel_tol_deg = 30.0f; // 两灯条夹角上限，度（armor 专用）
@@ -298,7 +298,7 @@ struct TargetFilterConfig {
   float min_area_px = 80.0f;   // 四边形面积下限（像素²）
   float max_area_frac = 0.95f; // 四边形面积 / 整图面积 上限
   TargetFilterRule armor;
-  TargetFilterRule black_rect;
+  TargetFilterRule green_tape;
   TargetFilterRule dot_matrix;
 
   TargetFilterConfig() {
@@ -315,13 +315,21 @@ struct TargetFilterConfig {
     armor.require_front_facing = true;
     armor.led_square = true;
 
-    black_rect.aspect_min = 0.167f;   // 约 1/6（对应 Python 快速精修 max/min side <= 6）
-    black_rect.aspect_max = 6.0f;
-    black_rect.width_mm = 210.0f;     // A4 竖向占位；横放时 allow_swap_wh 自动交换
-    black_rect.height_mm = 297.0f;
-    black_rect.allow_swap_wh = true;
-    black_rect.strip_checks = false;
-    black_rect.require_front_facing = false;   // 纸片不要求发光面朝向
+    // 绿色电工胶带目标（贴在旧装甲板上，132×54 mm；仅 --mode test，不做颜色分类 → 6=BS）。
+    // 150 张实测（1440×1080）：投影四边形 aspect 0.551~1.626；IPPE 位姿 depth 0.201~2.528 m、
+    // 两支深度比 1.000~1.049、重投影 RMS 0.14~97.2 px（近距大目标畸变+近方形投影导致，上限放到 120）；
+    // allow_swap_wh=true 让 aspect<1 的帧走 54×132 分支（重投影最大 97.2 px，不 swap 为 165.9 px）。
+    green_tape.aspect_min = 0.45f;    // 实测最小 0.551（留余量）；aspect 上限 2.60 覆盖 132/54=2.44
+    green_tape.aspect_max = 2.60f;
+    green_tape.width_mm = 132.0f;
+    green_tape.height_mm = 54.0f;
+    green_tape.allow_swap_wh = true;
+    green_tape.strip_checks = false;
+    green_tape.min_depth_m = 0.15f;   // 实测 0.201~2.528 m（内部面积门槛下最远可检出约 4.5 m）
+    green_tape.max_depth_m = 6.0f;
+    green_tape.require_front_facing = false;   // 胶带两面无发光面；photo_153 单帧实测 dot=-0.44
+    green_tape.branch_depth_ratio = 3.0f;      // 实测最大 1.049
+    green_tape.max_reproj_px = 120.0f;         // 实测最大 97.2 px（photo_153 单帧），p99 66.0 px
 
     // 2027 新点阵屏/装甲板是方形 LED 框（投影宽/高 0.72~1.32 实测），收紧到 [0.50,2.0]，
     // 旧横/竖屏（0.222~4.5 的原范围是给非方形屏留的）若需要可回调。
@@ -340,13 +348,13 @@ struct TargetFilterConfig {
 };
 
 inline bool is_valid_target_name(const std::string& target) {
-  return target == "armor" || target == "black_rect" || target == "dot_matrix";
+  return target == "armor" || target == "green_tape" || target == "dot_matrix";
 }
 
 // 未知目标回退到 armor 规则（Aimer::set_target 会先拒绝非法目标名）
 inline const TargetFilterRule& target_filter_rule_for(const TargetFilterConfig& cfg,
                                                       const std::string& target) {
-  if (target == "black_rect") return cfg.black_rect;
+  if (target == "green_tape") return cfg.green_tape;
   if (target == "dot_matrix") return cfg.dot_matrix;
   return cfg.armor;
 }

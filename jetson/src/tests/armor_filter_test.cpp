@@ -170,65 +170,93 @@ int main() {
     rm::TargetFilterConfig tc;
     const float image_area = 1440.f * 1080.f;
     const rm::TargetFilterRule& ra = tc.armor;
-    const rm::TargetFilterRule& rb = tc.black_rect;
+    const rm::TargetFilterRule& rg = tc.green_tape;
     const rm::TargetFilterRule& rd = tc.dot_matrix;
+    check(rm::is_valid_target_name("armor") && rm::is_valid_target_name("green_tape") &&
+              rm::is_valid_target_name("dot_matrix") && !rm::is_valid_target_name("carbon_paper"),
+          "target_filter：合法目标名单应为 armor/green_tape/dot_matrix");
+    check(&rm::target_filter_rule_for(tc, "green_tape") == &rg,
+          "target_filter：green_tape 应取 green_tape 规则");
+    check(std::fabs(rg.aspect_min - 0.45f) < 1e-6f && std::fabs(rg.aspect_max - 2.60f) < 1e-6f &&
+              std::fabs(rg.width_mm - 132.f) < 1e-6f && std::fabs(rg.height_mm - 54.f) < 1e-6f &&
+              rg.allow_swap_wh && !rg.strip_checks && !rg.require_front_facing &&
+              std::fabs(rg.min_depth_m - 0.15f) < 1e-6f && std::fabs(rg.max_depth_m - 6.0f) < 1e-6f &&
+              std::fabs(rg.branch_depth_ratio - 3.0f) < 1e-6f &&
+              std::fabs(rg.max_reproj_px - 120.0f) < 1e-6f && !rg.led_square,
+          "target_filter：green_tape 默认规则与 rm_config.yaml 不一致");
 
-    // (a) 同一四边形 350×60（aspect≈5.833）：armor/black_rect 放行，dot_matrix 按自己上限 4.5 拒绝
-    float wide[8] = {100, 100, 100, 160, 450, 160, 450, 100};
+    // (a) 300×80（aspect=3.75）：armor [0.35,6.0] 放行；green_tape [0.45,2.60] 与 dot_matrix [0.50,2.0] 按上限拒绝
+    float wide[8] = {100, 100, 100, 180, 400, 180, 400, 100};
     rm::ArmorQuadMetrics m;
     rm::TargetQuadReject why;
     check(rm::target_filter_quad(wide, ra, tc, &m, &why, image_area),
-          "target_filter：350×60 对 armor 应放行");
-    check(std::fabs(m.aspect - 350.f / 60.f) < 1e-3f,
+          "target_filter：300×80 对 armor 应放行");
+    check(std::fabs(m.aspect - 300.f / 80.f) < 1e-3f,
           "target_filter：宽=上下边均值、高=左右边均值 的长宽比公式不对");
-    check(rm::target_filter_quad(wide, rb, tc, &m, &why, image_area),
-          "target_filter：350×60（aspect≈5.83）对 black_rect 应放行");
+    check(!rm::target_filter_quad(wide, rg, tc, &m, &why, image_area),
+          "target_filter：300×80（aspect=3.75）对 green_tape 应拒绝");
+    check(why == rm::TargetQuadReject::kAspect, "target_filter：green_tape 上限拒绝理由应为 kAspect");
     check(!rm::target_filter_quad(wide, rd, tc, &m, &why, image_area),
-          "target_filter：350×60 对 dot_matrix（aspect_max=4.5）应拒绝");
+          "target_filter：300×80（aspect=3.75）对 dot_matrix 应拒绝");
     check(why == rm::TargetQuadReject::kAspect, "target_filter：dot_matrix 拒绝理由应为 kAspect");
-    check(std::fabs(m.aspect - 350.f / 60.f) < 1e-3f,
+    check(std::fabs(m.aspect - 300.f / 80.f) < 1e-3f,
           "target_filter：拒绝后 metrics 仍应填好 aspect/宽高");
 
-    // (b) 窄四边形 20×100（aspect=0.2）：armor/black_rect 放行，dot_matrix 按下限 0.222 拒绝
-    float narrow[8] = {100, 100, 100, 200, 120, 200, 120, 100};
+    // (b) 窄四边形 32×80（aspect=0.40）：armor 放行；green_tape 下限 0.45 与 dot_matrix 下限 0.50 拒绝
+    float narrow[8] = {100, 100, 100, 180, 132, 180, 132, 100};
     check(rm::target_filter_quad(narrow, ra, tc, &m, &why, image_area),
-          "target_filter：20×100（aspect=0.2）对 armor 应放行");
-    check(rm::target_filter_quad(narrow, rb, tc, &m, &why, image_area),
-          "target_filter：20×100（aspect=0.2）对 black_rect 应放行");
+          "target_filter：32×80（aspect=0.40）对 armor 应放行");
+    check(!rm::target_filter_quad(narrow, rg, tc, &m, &why, image_area),
+          "target_filter：32×80（aspect=0.40 < 0.45）对 green_tape 应拒绝");
+    check(why == rm::TargetQuadReject::kAspect, "target_filter：窄四边形 green_tape 拒绝理由不对");
     check(!rm::target_filter_quad(narrow, rd, tc, &m, &why, image_area),
-          "target_filter：20×100（aspect=0.2 < 0.222）对 dot_matrix 应拒绝");
+          "target_filter：32×80（aspect=0.40 < 0.50）对 dot_matrix 应拒绝");
     check(why == rm::TargetQuadReject::kAspect, "target_filter：窄四边形 dot_matrix 拒绝理由不对");
+
+    // (b2) 38×80（aspect=0.475）：green_tape 放行；dot_matrix（下限 0.50）拒绝
+    float narrow47[8] = {100, 100, 100, 180, 138, 180, 138, 100};
+    check(rm::target_filter_quad(narrow47, rg, tc, &m, &why, image_area),
+          "target_filter：38×80（aspect=0.475）对 green_tape 应放行");
+    check(!rm::target_filter_quad(narrow47, rd, tc, &m, &why, image_area),
+          "target_filter：38×80（aspect=0.475 < 0.50）对 dot_matrix 应拒绝");
+
+    // (b3) 220×100（aspect=2.2）：green_tape 放行；dot_matrix（上限 2.0）拒绝
+    float wide22[8] = {100, 100, 100, 200, 320, 200, 320, 100};
+    check(rm::target_filter_quad(wide22, rg, tc, &m, &why, image_area),
+          "target_filter：220×100（aspect=2.2）对 green_tape 应放行");
+    check(!rm::target_filter_quad(wide22, rd, tc, &m, &why, image_area),
+          "target_filter：220×100（aspect=2.2 > 2.0）对 dot_matrix 应拒绝");
 
     // (c) 正方形 100×100（aspect=1）：三个目标都放行
     float square[8] = {100, 100, 100, 200, 200, 200, 200, 100};
     check(rm::target_filter_quad(square, ra, tc, &m, &why, image_area),
           "target_filter：正方形对 armor 应放行");
-    check(rm::target_filter_quad(square, rb, tc, &m, &why, image_area),
-          "target_filter：正方形对 black_rect 应放行");
+    check(rm::target_filter_quad(square, rg, tc, &m, &why, image_area),
+          "target_filter：正方形对 green_tape 应放行");
     check(rm::target_filter_quad(square, rd, tc, &m, &why, image_area),
           "target_filter：正方形对 dot_matrix 应放行");
 
-    // (d) armor 灯条特殊规则：左灯条 60px、右灯条 25px（len_diff=0.583 > 0.40），
-    //     aspect≈3.58 在 dot_matrix 的 [0.222, 4.5] 内 → armor 拒，dot_matrix/black_rect 放行
-    float trap[8] = {100, 100, 100, 160, 250, 160, 250, 135};
+    // (d) armor 灯条特殊规则：左灯条 60px、右灯条 30px（len_diff=0.5 > 0.40），aspect≈1.838 在
+    //     green_tape [0.45,2.60] / dot_matrix [0.50,2.0] 内 → armor 拒（kLenDiff），green_tape/dot_matrix 放行
+    float trap[8] = {100, 100, 100, 160, 180, 160, 180, 130};
     check(!rm::target_filter_quad(trap, ra, tc, &m, &why, image_area),
           "target_filter：灯条长度差大对 armor 应拒绝");
     check(why == rm::TargetQuadReject::kLenDiff, "target_filter：armor 灯条长度差理由不对");
-    check(std::fabs(m.aspect - 3.58f) < 0.05f, "target_filter：梯形 aspect 计算不对");
+    check(std::fabs(m.aspect - 1.838f) < 0.02f, "target_filter：梯形 aspect 计算不对");
     check(rm::target_filter_quad(trap, rd, tc, &m, &why, image_area),
           "target_filter：灯条不等长的梯形对 dot_matrix 不应被 armor 灯条规则误杀");
-    check(rm::target_filter_quad(trap, rb, tc, &m, &why, image_area),
-          "target_filter：灯条不等长的梯形对 black_rect 不应被 armor 灯条规则误杀");
+    check(rm::target_filter_quad(trap, rg, tc, &m, &why, image_area),
+          "target_filter：灯条不等长的梯形对 green_tape 不应被 armor 灯条规则误杀");
 
-    // (e) armor 灯条不平行：右灯条斜 49°（len_diff≈0.349 仍在容差内），dot_matrix/black_rect 放行
-    float skew[8] = {100, 100, 100, 160, 250, 160, 320, 100};
+    // (e) armor 灯条不平行：右灯条斜 60.3°，aspect≈1.362 在 green_tape/dot_matrix 范围内 → armor 拒，另两个放行
+    float skew[8] = {100, 100, 100, 160, 160, 160, 230, 120};
     check(!rm::target_filter_quad(skew, ra, tc, &m, &why, image_area),
           "target_filter：灯条夹角大对 armor 应拒绝");
     check(why == rm::TargetQuadReject::kNotParallel, "target_filter：armor 灯条夹角理由不对");
     check(rm::target_filter_quad(skew, rd, tc, &m, &why, image_area),
           "target_filter：斜灯条四边形对 dot_matrix 应放行");
-    check(rm::target_filter_quad(skew, rb, tc, &m, &why, image_area),
-          "target_filter：斜灯条四边形对 black_rect 应放行");
+    check(rm::target_filter_quad(skew, rg, tc, &m, &why, image_area),
+          "target_filter：斜灯条四边形对 green_tape 应放行");
 
     // (f) 通用最短边：10×3 → 最短边 3 < 4
     float thin[8] = {100, 100, 100, 103, 110, 103, 110, 100};
@@ -242,36 +270,58 @@ int main() {
           "target_filter：面积 64px² 应被通用检查拒绝");
     check(why == rm::TargetQuadReject::kAreaTooSmall, "target_filter：最小面积拒绝理由不对");
 
-    // (h) 通用面积占比：350×60=21000；image_area=20000 → 0.95×20000=19000 超限；
+    // (h) 通用面积占比：300×80=24000；image_area=20000 → 0.95×20000=19000 超限；
     //     帧尺寸未知（image_area<=0）时跳过占比检查
     check(!rm::target_filter_quad(wide, ra, tc, &m, &why, 20000.f),
-          "target_filter：面积占整图 105% 应被拒绝");
+          "target_filter：面积占整图 120% 应被拒绝");
     check(why == rm::TargetQuadReject::kAreaTooLarge, "target_filter：面积占比拒绝理由不对");
     check(rm::target_filter_quad(wide, ra, tc, &m, &why, 100000.f),
-          "target_filter：面积占整图 21% 应放行");
+          "target_filter：面积占整图 24% 应放行");
     check(rm::target_filter_quad(wide, ra, tc, &m, &why, 0.f),
           "target_filter：帧尺寸未知时应跳过面积占比检查");
 
-    // (i) 位姿限制每目标独立：只收紧 dot_matrix.max_depth_m=5，6 m 处仅 dot_matrix 拒绝
+    // (i) 位姿限制每目标独立：depth=6.5m 仅 green_tape 拒绝（上限 6.0m）；armor（≤12）/dot_matrix（≤18）放行
     rm::ArmorPoseMetrics pm;
-    pm.depth = 6.f; pm.face_dot = 0.8f; pm.reproj_px = 1.f; pm.branch_ratio = 1.2f;
+    pm.depth = 6.5f; pm.face_dot = 0.8f; pm.reproj_px = 1.f; pm.branch_ratio = 1.2f;
     rm::ArmorPoseReject pwhy;
-    rm::TargetFilterConfig tight = tc;
-    tight.dot_matrix.max_depth_m = 5.0f;
-    check(rm::target_filter_pose(pm, tight.armor, tight, &pwhy), "target_filter：6m 对 armor 应放行");
-    check(rm::target_filter_pose(pm, tight.black_rect, tight, &pwhy),
-          "target_filter：6m 对 black_rect 应放行");
-    check(!rm::target_filter_pose(pm, tight.dot_matrix, tight, &pwhy),
-          "target_filter：6m 对 dot_matrix（上限 5m）应拒绝");
-    check(pwhy == rm::ArmorPoseReject::kDepth, "target_filter：dot_matrix 深度拒绝理由不对");
+    check(rm::target_filter_pose(pm, tc.armor, tc, &pwhy), "target_filter：6.5m 对 armor 应放行");
+    check(!rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy),
+          "target_filter：6.5m 对 green_tape（上限 6.0m）应拒绝");
+    check(pwhy == rm::ArmorPoseReject::kDepth, "target_filter：green_tape 深度拒绝理由不对");
+    check(rm::target_filter_pose(pm, tc.dot_matrix, tc, &pwhy), "target_filter：6.5m 对 dot_matrix 应放行");
 
-    // (j) 正面朝向每目标独立：背面解 black_rect 放行（require_front_facing=false），
+    // depth=0.18m：green_tape（≥0.15）放行；armor（<0.30）与 dot_matrix（<0.20）拒绝
+    pm.depth = 0.18f;
+    check(!rm::target_filter_pose(pm, tc.armor, tc, &pwhy), "target_filter：0.18m 对 armor 应拒绝");
+    check(rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy), "target_filter：0.18m 对 green_tape 应放行");
+    check(!rm::target_filter_pose(pm, tc.dot_matrix, tc, &pwhy), "target_filter：0.18m 对 dot_matrix 应拒绝");
+    pm.depth = 3.f;
+
+    // 重投影上限：50px 时仅 green_tape（≤120px）放行；armor（≤8）/dot_matrix（≤20）拒绝；130px 时 green_tape 也拒绝
+    pm.reproj_px = 50.f;
+    check(!rm::target_filter_pose(pm, tc.armor, tc, &pwhy), "target_filter：reproj 50px 对 armor 应拒绝");
+    check(rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy), "target_filter：reproj 50px 对 green_tape 应放行");
+    check(!rm::target_filter_pose(pm, tc.dot_matrix, tc, &pwhy), "target_filter：reproj 50px 对 dot_matrix 应拒绝");
+    pm.reproj_px = 130.f;
+    check(!rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy),
+          "target_filter：reproj 130px 对 green_tape（上限 120px）应拒绝");
+    check(pwhy == rm::ArmorPoseReject::kReproj, "target_filter：green_tape 重投影拒绝理由不对");
+    pm.reproj_px = 1.f;
+
+    // 两支深度比：9 倍对三个目标都拒绝（branch_depth_ratio=3.0）
+    pm.branch_ratio = 9.f;
+    check(!rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy),
+          "target_filter：branch 9 对 green_tape 应拒绝");
+    check(pwhy == rm::ArmorPoseReject::kBranch, "target_filter：green_tape 分支深度比拒绝理由不对");
+    pm.branch_ratio = 1.2f;
+
+    // (j) 正面朝向每目标独立：背面解 green_tape 放行（require_front_facing=false），
     //     armor/dot_matrix 要求发光面朝向相机，拒绝
     pm.face_dot = -0.9f;
     check(!rm::target_filter_pose(pm, tc.armor, tc, &pwhy), "target_filter：背面解对 armor 应拒绝");
     check(pwhy == rm::ArmorPoseReject::kBackFacing, "target_filter：armor 背面理由不对");
-    check(rm::target_filter_pose(pm, tc.black_rect, tc, &pwhy),
-          "target_filter：背面解对 black_rect 应放行");
+    check(rm::target_filter_pose(pm, tc.green_tape, tc, &pwhy),
+          "target_filter：背面解对 green_tape 应放行");
     check(!rm::target_filter_pose(pm, tc.dot_matrix, tc, &pwhy),
           "target_filter：背面解对 dot_matrix 应拒绝");
     pm.face_dot = 0.8f;

@@ -20,8 +20,8 @@
 //   ./rm_pipeline --source ~/owlvit/100.jpg --seconds 1 --mode bench --target armor
 //   ./rm_pipeline --camera --seconds 0            # 一直运行，Ctrl+C 退出
 //   默认（YAML）：runtime.mode=test + model.prompt_mode=dot_matrix（点阵屏）；
-//   --target armor|black_rect|dot_matrix 临时切换检测目标，--prompt-index N 固定提示词行（覆盖自动切行）；
-//   black_rect（复写纸）只允许 --mode test，其他模式启动前报错并非零退出。
+//   --target armor|green_tape|dot_matrix 临时切换检测目标，--prompt-index N 固定提示词行（覆盖自动切行）；
+//   green_tape（绿色电工胶带目标）只允许 --mode test，其他模式启动前报错并非零退出。
 //
 // 运行期阵营与配置：
 //   电控 ec_to_vision.self_color（0=红 1=蓝）由 io 线程写入原子变量 g_our_color；
@@ -31,7 +31,7 @@
 //   dot_matrix 自动提示词：未显式给 --prompt-index / RM_OWL_PROMPT_INDEX 时，detection 线程
 //   在提交每帧前读取 g_our_color，我方红→敌方蓝→row 0 (Blue prompt)，我方蓝→敌方红→row 1
 //   (Red prompt)。换行前先收完在途帧（collect_async），同一帧不会用错文本 embedding；显式
-//   指定索引时固定该行，不随阵营变化。armor/black_rect 只有 row 0，无切换。
+//   指定索引时固定该行，不随阵营变化。armor/green_tape 只有 row 0，无切换。
 //   当前 --config 路径经 RM_OWL_CONFIG 交给检测器（在 module->load 之前设置）。
 #include <opencv2/opencv.hpp>
 
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
   std::string config_path = "config/rm_config.yaml";   // 参数总源
   std::string protocol_path = "config/protocol.yaml";   // 帧格式定义
   std::string mode_override;  // 运行模式：test / stream / competition / bench（空 = 用配置里的）
-  std::string target_override;  // 检测目标：armor / black_rect / dot_matrix（空 = 用环境变量或配置里的）
+  std::string target_override;  // 检测目标：armor / green_tape / dot_matrix（空 = 用环境变量或配置里的）
   int prompt_index = 0;         // --prompt-index N：覆盖 YAML model.prompt（未给 = 用配置）
   // 监看通道（transport.debug）的临时覆盖：PC 的 IP 会变，命令行给一次就行
   std::string dbg_host, dbg_port;
@@ -208,10 +208,10 @@ int main(int argc, char** argv) {
                  " [--display] [--our-color red|blue]"
                  " [--config config/rm_config.yaml] [--protocol config/protocol.yaml]"
                  " [--mode test|stream|competition|bench]"
-                 " [--target armor|black_rect|dot_matrix] [--prompt-index N]"
+                 " [--target armor|green_tape|dot_matrix] [--prompt-index N]"
                  " [--pc-ip <PC 的 IP>] [--pc-port 5600]"
               << " [--seconds 0 表示一直运行到 Ctrl+C；>0 跑对应秒数]"
-              << "\n        默认：检测目标 dot_matrix + 运行模式 test；black_rect（复写纸）只允许 --mode test"
+              << "\n        默认：检测目标 dot_matrix + 运行模式 test；green_tape（绿色电工胶带目标）只允许 --mode test"
               << std::endl;
     return 2;
   }
@@ -253,18 +253,18 @@ int main(int argc, char** argv) {
   }
 
   // ---- 检测目标（--target > RM_OWL_TARGET > YAML model.prompt_mode）----
-  // 在打开相机 / 加载 engine / 打开数据链路之前完成全部校验，尤其是复写纸只允许 test 模式的规则。
+  // 在打开相机 / 加载 engine / 打开数据链路之前完成全部校验，尤其是 green_tape 只允许 test 模式的规则。
   // 这里把三个目标的提示词和阈值都读一遍，既做校验也保证启动诊断不把未选目标的键误报成冗余。
   const std::string y_prompt_mode = rcfg.get_string("model.prompt_mode", "dot_matrix");
   const int y_prompt_index = rcfg.get_int("model.prompt", 0);
   const double y_thr_armor = rcfg.get_double("model.thresholds.armor", 0.085);
-  const double y_thr_black = rcfg.get_double("model.thresholds.black_rect", 0.080);
+  const double y_thr_green = rcfg.get_double("model.thresholds.green_tape", 0.020);
   const double y_thr_dot = rcfg.get_double("model.thresholds.dot_matrix", 0.045);
   const std::vector<std::string> y_prompts_armor = rcfg.get_strings("model.prompts.armor");
-  const std::vector<std::string> y_prompts_black = rcfg.get_strings("model.prompts.black_rect");
+  const std::vector<std::string> y_prompts_green = rcfg.get_strings("model.prompts.green_tape");
   const std::vector<std::string> y_prompts_dot = rcfg.get_strings("model.prompts.dot_matrix");
   auto is_valid_target = [](const std::string& t) {
-    return t == "armor" || t == "black_rect" || t == "dot_matrix";
+    return t == "armor" || t == "green_tape" || t == "dot_matrix";
   };
   const char* env_target = std::getenv("RM_OWL_TARGET");
   const std::string effective_target =
@@ -272,16 +272,16 @@ int main(int argc, char** argv) {
                  : ((env_target && *env_target) ? std::string(env_target) : y_prompt_mode);
   if (!is_valid_target(effective_target)) {
     std::cerr << "[error] 未知检测目标 target=" << effective_target
-              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
+              << "（有效值：armor / green_tape / dot_matrix）" << std::endl;
     return 2;
   }
   const size_t group_size = effective_target == "armor"
                                 ? y_prompts_armor.size()
-                                : (effective_target == "black_rect" ? y_prompts_black.size()
+                                : (effective_target == "green_tape" ? y_prompts_green.size()
                                                                     : y_prompts_dot.size());
   const double target_thr = effective_target == "armor"
                                 ? y_thr_armor
-                                : (effective_target == "black_rect" ? y_thr_black : y_thr_dot);
+                                : (effective_target == "green_tape" ? y_thr_green : y_thr_dot);
   if (group_size == 0) {
     std::cerr << "[error] model.prompts." << effective_target << " 为空或缺失：" << config_path
               << std::endl;
@@ -323,25 +323,32 @@ int main(int argc, char** argv) {
               << " 非法（必须在 (0,1) 内）" << std::endl;
     return 2;
   }
-  // 规则：复写纸（black_rect）只允许 test 运行模式；其他模式禁止运行并立即报错退出。
-  if (effective_target == "black_rect" && rt.mode != rm::RunMode::kTest) {
-    std::cerr << "[error] 非法运行组合：检测目标 target=black_rect（复写纸）只允许 --mode test，"
+  // 规则：绿色电工胶带目标（green_tape）只允许 test 运行模式；其他模式禁止运行并立即报错退出。
+  if (effective_target == "green_tape" && rt.mode != rm::RunMode::kTest) {
+    std::cerr << "[error] 非法运行组合：检测目标 target=green_tape（绿色电工胶带目标）只允许 --mode test，"
               << "当前 --mode " << rm::run_mode_name(rt.mode) << "（运行模式 "
               << rm::run_mode_name(rt.mode)
-              << "）禁止检测复写纸；请改用 --mode test，或换成 --target armor / dot_matrix"
+              << "）禁止检测绿色电工胶带目标；请改用 --mode test，或换成 --target armor / dot_matrix"
               << std::endl;
     return 2;
   }
-  std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f  "
-              "实际阈值=max(%.3f, %.3f)=%.3f  运行模式=%s  提示词模式=%s\n",
-              effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
-              target_thr, target_thr, conf,
-              std::max(target_thr, static_cast<double>(conf)),
-              rm::run_mode_name(rt.mode),
-              prompt_explicit
-                  ? "fixed(--prompt-index/RM_OWL_PROMPT_INDEX)"
-                  : ((effective_target == "dot_matrix") ? "auto(按我方阵营切敌方颜色)"
-                                                         : "single-row"));
+  const char* prompt_mode_note =
+      prompt_explicit ? "fixed(--prompt-index/RM_OWL_PROMPT_INDEX)"
+                      : ((effective_target == "dot_matrix") ? "auto(按我方阵营切敌方颜色)"
+                                                             : "single-row");
+  if (effective_target == "green_tape") {
+    // green_tape 走颜色几何路径，阈值不参与判定；这里只如实打印配置值，不套 max(阈值, conf)。
+    std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f"
+                "（绿色几何路径不使用阈值，仅配置校验）  运行模式=%s  提示词模式=%s\n",
+                effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
+                target_thr, rm::run_mode_name(rt.mode), prompt_mode_note);
+  } else {
+    std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f  "
+                "实际阈值=max(%.3f, %.3f)=%.3f  运行模式=%s  提示词模式=%s\n",
+                effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
+                target_thr, target_thr, conf, std::max(target_thr, static_cast<double>(conf)),
+                rm::run_mode_name(rt.mode), prompt_mode_note);
+  }
   if (effective_target == "dot_matrix") {
     if (prompt_explicit) {
       std::printf("[owl][camp] 显式固定 prompt row=%d（%s），不随阵营切换\n", effective_prompt,
@@ -419,7 +426,7 @@ int main(int argc, char** argv) {
               our_color_forced ? "--our-color 固定，忽略电控 self_color"
                                : "初值来自配置，运行时跟随电控 self_color");
   rm::Aimer aimer(acfg);
-  // 误检过滤规则跟着当前检测目标走（armor/black_rect/dot_matrix）；Aimer 默认 target=armor
+  // 误检过滤规则跟着当前检测目标走（armor/green_tape/dot_matrix）；Aimer 默认 target=armor
   // 只是给旧单测用的默认值，主循环必须与已校验过的 effective_target 对齐。
   aimer.set_target(effective_target);
 

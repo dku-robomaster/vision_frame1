@@ -81,16 +81,16 @@ AimerConfig load_aimer_config(const cfg::Config& c) {
     r->branch_depth_ratio =
         static_cast<float>(c.get_double(p + "branch_depth_ratio", r->branch_depth_ratio));
     r->max_reproj_px = static_cast<float>(c.get_double(p + "max_reproj_px", r->max_reproj_px));
-    // black_rect（复写纸）不启用 2027 LED 方屏通道，也不要求 YAML 里有 black_rect.led_square
-    if (std::string(name) != "black_rect") {
+    // green_tape（绿色电工胶带）不启用 2027 LED 方屏通道，也不要求 YAML 里有 green_tape.led_square
+    if (std::string(name) != "green_tape") {
       r->led_square = c.get_bool(p + "led_square", r->led_square);
     }
   };
   tf.armor.strip_checks = true;       // 只有 armor 跑灯条等长/平行特殊规则
-  tf.black_rect.strip_checks = false;
+  tf.green_tape.strip_checks = false;
   tf.dot_matrix.strip_checks = false;
   read_rule("armor", &tf.armor, true);
-  read_rule("black_rect", &tf.black_rect, false);
+  read_rule("green_tape", &tf.green_tape, false);
   read_rule("dot_matrix", &tf.dot_matrix, false);
   // 选板（aimer 段）
   cfg.ours = parse_team_color(c.get_string("aimer.ours", "red"));
@@ -152,7 +152,7 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
   }
 
   // PnP 物点：armor 沿用 armor.half_w/half_h；其它目标用各自 target_filter 里的物理宽高。
-  // 点阵屏/纸张有横竖方向，allow_swap_wh 时按观测到的投影宽高比自动交换 width/height。
+  // 点阵屏/绿色胶带板有横竖方向，allow_swap_wh 时按观测到的投影宽高比自动交换 width/height。
   double w = cfg.armor_half_w;
   double h = cfg.armor_half_h;
   if (cfg.target != "armor" && rule.width_mm > 0.0f && rule.height_mm > 0.0f) {
@@ -282,7 +282,7 @@ bool solve_armor_pnp(const Detection& det, const AimerConfig& cfg, MeasArmor* ou
   dot = std::max(-1.0, std::min(1.0, dot));
 
   // ---- 误检过滤（PnP 之后）：按当前目标规则检查深度/正面朝向/重投影/两支深度比 ----
-  // armor/dot_matrix 要求正面朝向相机（只看得见发光面）；black_rect 纸片不要求。
+  // armor/dot_matrix 要求正面朝向相机（只看得见发光面）；green_tape 胶带板不要求。
   {
     ArmorPoseMetrics pm;
     pm.depth = static_cast<float>(dist);
@@ -348,7 +348,7 @@ void Aimer::set_ours(TeamColor c) {
 void Aimer::set_target(const std::string& target) {
   if (!is_valid_target_name(target)) {
     std::fprintf(stderr,
-                 "[aimer] 非法检测目标 \"%s\"，忽略（有效值：armor / black_rect / dot_matrix），"
+                 "[aimer] 非法检测目标 \"%s\"，忽略（有效值：armor / green_tape / dot_matrix），"
                  "保持 %s\n",
                  target.c_str(), cfg_.target.c_str());
     return;

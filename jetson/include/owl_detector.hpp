@@ -7,14 +7,16 @@
 //   3) 每个候选框内按当前目标精修（移植 owl/target_refiner.py）：
 //        armor      — 灯条配对 + 灯条颜色分类：蓝 → 6（BS），红 → 13（RS），未知丢弃；
 //        dot_matrix — 彩色高饱和面板（_find_panel_scaled），不做颜色分类 → 6（BS）；
-//        black_rect — 暗矩形 Otsu 轮廓 + 对比度（_find_dark_scaled），不做颜色分类 → 6（BS）；
+//        green_tape — 绿色电工胶带目标：不走框内精修，也不依赖 OWL 分数；postprocess 直接调用
+//                     green_tape_detector.hpp 的全图绿色 mask → 连通域 → 凸包 4 点近似，取绿色
+//                     面积最大的 1 个候选，不做颜色分类 → 6（BS），conf=clamp(几何 score 0.80~1.0)；
 //   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine score)。
 //
-// 检测目标 target ∈ {armor, black_rect, dot_matrix}：
+// 检测目标 target ∈ {armor, green_tape, dot_matrix}：
 //   默认读 rm_config.yaml 的 model.prompt_mode，RM_OWL_TARGET（pipeline/rm_infer/test 的 --target）覆盖；
 //   提示词组取 model.prompts.<target>，阈值取 model.thresholds.<target>，索引取 model.prompt
 //   （RM_OWL_PROMPT_INDEX 覆盖）。每帧只把当前生效的一行送 OWL（Q=1）。
-//   组大小固定：armor / black_rect 必须恰好 1 条（只有索引 0）；dot_matrix 必须恰好 2 条，
+//   组大小固定：armor / green_tape 必须恰好 1 条（只有索引 0）；dot_matrix 必须恰好 2 条，
 //   约定 0 = Blue LED（我方红方时检测敌方蓝方），1 = Red LED（我方蓝方时检测敌方红方）。
 //   rm_pipeline 在自动模式下由 detection 线程按 g_our_color 同步调用 set_active_prompt_row() 切行；
 //   显式 --prompt-index / RM_OWL_PROMPT_INDEX 时固定该行，不随阵营切换。
@@ -22,7 +24,7 @@
 //   json 提供 mode/embed_file/embed_dim/md5/nms/面积/框数等参数，其 mode 与 prompts 必须与所选目标/YAML 一致。
 // YAML 路径可用 RM_OWL_CONFIG 覆盖（默认 config/rm_config.yaml，相对启动 cwd）。改 YAML 后需重启程序生效，
 // 运行中不热加载 prompts/阈值（json/bin 变化也要重启后生效）。
-// 注意：black_rect（复写纸）只允许在 test 运行模式下启用——这条规则由 rm_pipeline 在打开相机/引擎前校验。
+// 注意：green_tape（绿色电工胶带测试目标）只允许在 test 运行模式下启用——这条规则由 rm_pipeline 在打开相机/引擎前校验。
 #pragma once
 
 #include <memory>
@@ -75,7 +77,7 @@ class OwlDetector : public Detector {
   // 日志 / 测试用：实际加载的路径、YAML 选择与当前生效的单条提示词/阈值。
   // active_prompt 可在运行中由 set_active_prompt_row() 切换；getter 返回当前值。
   const std::string& config_path() const;
-  const std::string& prompt_mode() const;   // 当前检测目标：armor / black_rect / dot_matrix
+  const std::string& prompt_mode() const;   // 当前检测目标：armor / green_tape / dot_matrix
   int prompt_index() const;
   int prompt_count() const;
   float prompt_threshold() const;

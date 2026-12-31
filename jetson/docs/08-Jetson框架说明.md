@@ -16,8 +16,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### algorithms/ · 算法
 | 子目录 | 文件 | 干什么 |
 | --- | --- | --- |
-| `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：OWL-ViT TensorRT 提案 + OpenCV 三目标框内精修（armor 灯条+颜色分类 BS/RS；dot_matrix 彩色面板；black_rect 暗矩形；后两者输出 BS）；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
-| `pnp/` | `aimer.cpp` | PnP 解算、三目标独立误检过滤（target_filter）、最近目标选择与切板策略 |
+| `detection/` | `owl_detector.cpp`、`trt_module.cpp` | `owl_detector.cpp` 是当前默认检测器：`armor` / `dot_matrix` 走 OWL-ViT TensorRT 提案 + OpenCV 框内精修（armor 灯条配对+颜色分类 BS/RS，灯条为空时走 LED 方框；dot_matrix 2027 年方形 LED 点阵屏走 LED 候选→聚焦→精修，输出 BS）；`green_tape` 在 `postprocess` 中直接调用 `include/green_tape_detector.hpp` 的 `rm::green_tape::detect()`，纯颜色几何全图检出、取绿色面积最大的 1 个候选，输出 BS；`trt_module.cpp` 是旧 YOLO26-pose + TensorRT，保留供对照/显式回退；两者都实现 `include/detector.hpp` 的 `Detector` |
+| `pnp/` | `aimer.cpp` | PnP 解算（`solve_armor_pnp` 在 PnP 前/后按当前目标做 `target_filter` 过滤）、最近目标选择与切板策略 |
 | `prediction/` | `predictor.cpp` | 位置预测：自旋目标 EKF（位置、速度、角速度、板角位置） |
 | `ballistics/` | `ballistics.cpp`、`angle_solver.cpp` | 弹道解算：RK4 积分和俯仰逆解；目标点→云台 yaw/pitch（含外参、延迟、自运动补偿） |
 | `assist/` | `assist.cpp` | 辅助瞄准标记（红十字、绿环）计算和投影；`will_hit_now()` 判“当前开火会不会命中” |
@@ -35,7 +35,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### system/ · 配置与模式
 | 文件 | 干什么 |
 | --- | --- |
-| `config.cpp` | `rm_config.yaml` 的 YAML 子集解析和缺键/多余键诊断 |
+| `config.cpp` | `rm_config.yaml` 的 YAML 子集解析、缺键/多余键诊断和 `target_filter` / `model` 键表校验 |
 | `runtime.cpp` | 运行模式 `test`、`stream`、`competition`、`bench` 的开关解析和启动横幅 |
 ### tools/ · 工具
 | 文件 | 干什么 |
@@ -46,7 +46,7 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 ### tests/ · 测试程序
 | 文件 | 干什么 |
 | --- | --- |
-| `armor_filter_test.cpp` | 误检过滤器自测：旧装甲板判据 + 三目标通用几何/独立长宽比/位姿规则（不需要 OpenCV） |
+| `armor_filter_test.cpp` | 误检过滤器自测：旧装甲板判据 + armor/green_tape/dot_matrix 通用几何/独立长宽比/位姿规则（不需要 OpenCV） |
 | `assist_test.cpp` | 辅助瞄准标记验收 |
 | `ballistics_test.cpp` | 弹道解算和延迟补偿验收 |
 | `predictor_test.cpp` | EKF 合成目标序列收敛验收 |
@@ -60,8 +60,8 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | # | 线程 | 干什么 | 主要文件 |
 |---|---|---|---|
 | ① | `sensors` 采集 | 从相机 grab 一帧，clone 一份，发到总线 | `camera.cpp`、`mvs_camera.cpp` |
-| ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 阈值/NMS + 按当前目标的 OpenCV 框内精修；armor 做灯条颜色分类，dot_matrix/black_rect 输出 BS），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
-| ③ | `predict` 预测 | 按当前目标规则过滤误检 → PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`armor_filter.hpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
+| ② | `detection` 检测 | 通过 `Detector` 接口调用默认检测器（OWL-ViT letterbox 预处理 + TRT 提案 + 阈值/NMS + 按当前目标的 OpenCV 精修；armor 做灯条颜色分类，dot_matrix 输出 BS，green_tape 由 `green_tape_detector.hpp` 纯颜色几何检出并输出 BS），输出 `Detection` 列表 | `detector.hpp`；默认实现 `owl_detector.cpp`（旧 `trt_module.cpp` 保留） |
+| ③ | `predict` 预测 | 按当前目标的 `target_filter` 规则过滤误检（`solve_armor_pnp` 在 PnP 前/后检查） → PnP 解算位置 → EKF 估计运动 → 选板 → 弹道解算 → 算辅助瞄准标记 | `aimer.cpp`、`armor_filter.hpp`、`predictor.cpp`、`angle_solver.cpp`、`ballistics.cpp`、`assist.cpp` |
 | ⑤ | `io` 通信 | 组 `vision_to_ec`（cmd 1，云台指令）和 `assist_to_ec`（cmd 3，操作手提示 + `will_hit`）发给 C 板；收 `ec_to_vision`（含 `gun_yaw/gun_pitch`、`cam_vx/vy/vz`） | `transport.cpp`、`messages.cpp` |
 | ⑥ | `overlay` 叠加 | 画框、画车心、画预测点、画红十字绿环；显示或存 PNG | `pipeline_main.cpp` |
 | ⑦ | `debug` 调试 | 组 `debug_frame` 发给 PC（只发数值不发图） | `transport.cpp`、`messages.cpp` |
@@ -112,10 +112,10 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 | 层 | 文件 | 职责 |
 |---|---|---|
 | 应用层 | `pipeline_main.cpp` | 八线程的创建与编排、发布订阅、运行模式 |
-| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `assist.cpp` | 选板 / EKF / 弹道 / MPC / 辅助瞄准 / `will_hit` 判定 |
+| 算法层 | `aimer.cpp` `predictor.cpp` `ballistics.cpp` `angle_solver.cpp` `assist.cpp` | 选板 / EKF / 弹道 / 辅助瞄准 / `will_hit` 判定 |
 | 传输层 | `transport.cpp` `messages.cpp` | 帧编解码、CRC16、重同步、CAN 7 字节分片/重组、通道（SocketCAN/串口/UDP/文件）、应用层消息 |
 | 采集层 | `camera.cpp` `mvs_camera.cpp` `file_camera.cpp` | `Camera` 抽象（open/grab/close）、海康 MVS、离线图片目录 |
-| 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、按目标文本 embedding 相似度、proposal NMS、OpenCV 三目标精修（armor 灯条+B/R 颜色分类；dot_matrix 彩色面板；black_rect 暗矩形） |
+| 检测层 | `detector.hpp`（接口与输出契约）；默认 `owl_detector.cpp`（旧 `trt_module.cpp`） | `Detector` 抽象接口 + `Detection` 输出；OWL encoder 加载、按目标文本 embedding 相似度、proposal NMS、OpenCV 三目标精修（armor 灯条+B/R 颜色分类并带 LED 方框兜底；dot_matrix 2027 年方形 LED 点阵屏 LED 候选→聚焦→精修；green_tape 由 `green_tape_detector.hpp` 纯颜色几何检出，输出 BS） |
 | 基础层 | `config.cpp` `types.h` `pipeline_msgs.hpp` | YAML 子集解析器、共享数据结构、UMT 消息结构 |
 
 ### 3.1 三个数据流，互相独立
@@ -130,13 +130,15 @@ Jetson 上跑的是一个**八线程管线**：相机出一帧图像，沿着
 
 ### 3.2 换检测器（`include/detector.hpp`）
 
-检测线程只通过 `rm::Detector` 接口调用检测器，输出契约是 `rm::Detection`（`types.h`）：`pts[4]` 四个灯条角点（左上 → 左下 → 右下 → 右上，原图像素）、`class_id`（装甲板类别编号 0..13）、`conf`、`bbox`（调试/叠加用）。后面的 PnP/选板/EKF/弹道/MPC/传输/叠加只认 `Detection`，不依赖具体检测算法。
+检测线程只通过 `rm::Detector` 接口调用检测器，输出契约是 `rm::Detection`（`types.h`）：`pts[4]` 四个角点（左上 → 左下 → 右下 → 右上，原图像素）、`class_id`（装甲板类别编号 0..13）、`conf`、`bbox`（调试/叠加用）。后面的 PnP/选板/EKF/弹道/传输/叠加只认 `Detection`，不依赖具体检测算法。
 
-当前默认检测器是 OWL-ViT + OpenCV：`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，支持三个检测目标 `armor`（装甲板）/ `black_rect`（复写纸）/ `dot_matrix`（点阵屏）。默认目标取 `rm_config.yaml` 的 `model.prompt_mode`（当前 `dot_matrix`，命令行 `--target armor|black_rect|dot_matrix` 或 `RM_OWL_TARGET` 可覆盖）；提示词组取 `model.prompts.<target>`，阈值取 `model.thresholds.<target>`（armor 0.060 / black_rect 0.080 / dot_matrix 0.060；2027-12 起），索引取 `model.prompt`（`--prompt-index N` 或 `RM_OWL_PROMPT_INDEX` 可覆盖）；`RM_OWL_CONFIG` 可覆盖 yaml 路径（默认 `config/rm_config.yaml`）。只挂载所选目标的一条提示词（Q=1）和 `models/owl_text_<target>.bin` 对应行，实际阈值 = max(thresholds[target], model.conf_thres)，`conf_thres` 默认 0.04；改 prompt 索引或阈值后重启主循环生效，不再热加载。`owl_text_<target>.json` 提供 `mode/prompts/thresholds/embed_file/embed_dim/embed_md5/nms_iou/max_area_frac/min_box_px/max_props/max_targets/subpixel` 并校验 mode、prompt 列表与 yaml 对应组一致、行数/md5/阈值范围；改 prompt 文本后用 `tools/gen_owl_text_embed.py --target <target>` 或 `./set_prompt.sh --target <target>` 重新生成该目标 bin/json（2027-12 重新生成：armor `embed_md5=fc6c5c2478855aef9c0dcd7348af323d` 8 行、dot_matrix `embed_md5=ee13533ad7bbe552a95a08ea1fe95ca4` 7 行）。
+当前默认检测器 `OwlDetector`：`armor` / `dot_matrix` 走 OWL-ViT + OpenCV 精修，`green_tape` 不走 OWL 评分、由 `include/green_tape_detector.hpp` 纯颜色几何检出（见下）。`OwlDetector::load()` 加载 `models/encoder_512_fp16.engine`，支持三个检测目标 `armor`（装甲板）/ `green_tape`（绿色电工胶带目标，132×54 mm）/ `dot_matrix`（LED 点阵屏）。默认目标取 `rm_config.yaml` 的 `model.prompt_mode`（当前 `dot_matrix`，命令行 `--target armor|green_tape|dot_matrix` 或 `RM_OWL_TARGET` 可覆盖）；提示词组取 `model.prompts.<target>`，阈值取 `model.thresholds.<target>`（armor 0.060 / green_tape 0.020，仅配置/元数据校验、不参与判定 / dot_matrix 0.050），索引取 `model.prompt`（`--prompt-index N` 或 `RM_OWL_PROMPT_INDEX` 可覆盖）；`RM_OWL_CONFIG` 可覆盖 yaml 路径（默认 `config/rm_config.yaml`）。每目标固定条数：armor 1 条 `a glowing robot vehicle in a competition`；green_tape 1 条 `a green tape board`；dot_matrix 2 条，row0 Blue（我方红→敌方蓝）`center badge colored led armor panel showing emitting a blue 3`、row1 Red（我方蓝→敌方红）`a glowing bright red armor box with the number 3 in red lights`。每帧只挂载对应的一行（Q=1）；`armor` / `dot_matrix` 实际阈值 = max(thresholds[target], model.conf_thres)，`conf_thres` 默认 0.04；`green_tape` 的 prompt 与阈值只保留合法 OWL 配置和元数据校验，不参与判定；dot_matrix 由 `g_our_color`（电控 self_color / `--our-color`）自动切行（`set_active_prompt_row`），`--prompt-index 0/1` 显式固定。改 prompt 索引或阈值后重启主循环生效，不热加载。`owl_text_<target>.json` 提供 `mode/prompts/thresholds/embed_file/embed_dim/embed_md5/nms_iou/max_area_frac/min_box_px/max_props/max_targets/subpixel`，并校验 mode、prompt 列表与 yaml 对应组一致、行数/md5/阈值范围；改 prompt 文本后用 `tools/gen_owl_text_embed.py --target <target>` 或 `./set_prompt.sh --target <target>` 重新生成该目标 bin/json。当前 models 为 armor / green_tape / dot_matrix 三套：armor 1 行（`embed_md5=6752e7425c282845c617a86937cccbe7`）、green_tape 1 行（`86d878a908f59413328703c0e65e6ef4`）、dot_matrix 2 行（`514be2697b75f2ad88973f7c0fc96953`）。
 
-精修与输出：`armor` 走既有灯条配对路径，并采样灯条内部彩度像素按 B−R 判蓝/红（蓝 `class_id` 6=BS，红 13=RS，未知丢弃）；`dot_matrix` 只走 `_find_panel_scaled` 彩色高饱和面板路径（V=max、S=C/V≥0.75、轮廓/凸包/4 点近似，score=0.55+0.25·sat_frac+0.10·fill）；`black_rect` 只走 `_find_dark_scaled` 暗矩形路径（Otsu 暗区、轮廓/凸包/4 点近似、面积/边长/截断检查、V 通道内外对比度≥12，score=0.55+0.20·min(1,contrast/40)）。`black_rect`/`dot_matrix` 不做颜色分类，统一输出 `class_id` 6=BS，四角 TL→BL→BR→TR、bbox=四角外接框、conf=clamp(refine score)；默认 `subpixel=false` 与 Python fast 档对齐，`RM_OWL_SUBPIXEL=1` 可选开亚像素。2027-12 新增 2027 新方形 LED 点阵屏通道（`model` 新提示词行 + `target_filter.targets.<armor|dot_matrix>.led_square: true`）：`find_led_square_candidates` 在全图 0.5× 最近邻缩略图上找高亮蓝/红 LED 方形候选（蓝 B≥195/B−G≥65/B−R≥105，红 R≥195/R−G≥65/R−B≥90；3×3 闭+膨胀+连通域，≥6px/方形 0.55~1.85/面积≥30），回原图按“中心 40% 高饱和占比 + V≥253 比例 + V 标准差”排除蓝箱/红桶这类实心塑料；取面积最大候选裁 ROI（边长 max(112, 4×候选长边)，封顶整帧），只对该 ROI 跑一次 OWL（整图时 5m 小屏缩到 512 只有 13px、分数 0.02；裁 160px 放大后 0.15~0.35、框中心差 1~5px），输出框加 ROI 偏移映回原图；精修 `refine_led_square_in_box`（V≥max(60,0.30·p99V) 且 S≥0.60，主色通道占优；闭运算后最大轮廓 minAreaRect 四角；aspect 0.50~2.0 / fill 0.55~1.35 / 亮像素占比≥0.06；score=0.55+0.25·min(1,2.5·sat_frac)+0.10·min(1,fill)）。`armor`：旧灯条配对返回空时走 LED 方框路径，按主色输出 BS/RS；`dot_matrix`：旧 `find_panel_scaled` 返回空时走 LED 方框路径，仍统一输出 BS。聚焦通道只对新提示词行（armor 0..3 / dot_matrix 0..2）生效，切到旧词行（armor 4..7 / dot_matrix 3..6）自动关闭并走旧整图流程。运行规则：默认 `runtime.mode: test` + `model.prompt_mode: dot_matrix`；`armor`/`dot_matrix` 允许所有运行模式；`black_rect`（复写纸）只允许 `--mode test`，`--mode stream|competition|bench` 在打开相机/引擎前报错并非零退出。
+精修与输出：`armor` 走灯条配对并采样灯条内部彩度像素按 B−R 判蓝/红（蓝 `class_id` 6=BS，红 13=RS，未知丢弃）；`dot_matrix` 在 `refine_in_box_target` 里先走 `find_panel_scaled` 彩色高饱和面板路径（V=max、S=C/V≥0.75、轮廓/凸包/4 点近似，score=0.55+0.25·sat_frac+0.10·fill），返回空时走 `refine_led_square_in_box` LED 方框路径；`green_tape` 不走 OWL 评分，直接由 `include/green_tape_detector.hpp` 的 `rm::green_tape::detect()` 做纯颜色几何全图检出（不跑 OWL 框内精修、不用 `led_square`；HSV 绿色 mask：H∈[58,102]、S≥50、V≥35、G≥R+16、G≥B−2；5×5 椭圆闭 + 3×3 开；连通域面积 ≥ max(800 px², 0.05% 整图)；凸包首次 4 点近似，门槛 fill=轮廓/四边形面积∈[0.86,1.10]、aspect∈[0.40,2.80]、直接路径 eps≤0.035；近距大目标 bbox 最长边 ≥320 px 且最短边 ≥120 px 时，对粘连同色胶带卷做 r=12..96 椭圆开运算剥离后再取四边形），按绿色面积降序只取 top-1 候选；conf = 0.55 + 0.25·min(1,fill) + 0.20·min(1,area/(5% 整图)) ≈ 0.80~1.00，`thresholds.green_tape` 仅作配置/元数据校验、不参与几何判定；C++ 切片（WSL g++11 + OpenCV 4.5.4）在 150 张含目标正样本上实测 150/150 命中、平均 6.5 ms/帧，粘连胶带卷等干扰未进入结果。`green_tape` / `dot_matrix` 不做颜色分类，统一输出 `class_id` 6=BS；四角 TL→BL→BR→TR、bbox=四角外接框；`armor`/`dot_matrix` 的 conf=clamp(refine score)，`green_tape` 的 conf 见上；默认 `subpixel=false` 与 Python fast 档对齐，`RM_OWL_SUBPIXEL=1` 可选开亚像素。
 
-误检过滤：`aimer.cpp` 的 `solve_armor_pnp` 按当前检测目标（`aimer.set_target(effective_target)`，来源 `--target` > `RM_OWL_TARGET` > `model.prompt_mode`）从 `target_filter` 取规则，armor / black_rect / dot_matrix 各一组。PnP 前查通用几何（凸性、最短边、面积、面积占当前帧整图比例、长宽比），PnP 后查位姿（深度、可选正面朝向、重投影、IPPE 两支深度比）；灯条等长/平行只用于 armor（`strip_checks`），black_rect/dot_matrix 不做灯条检查。长宽比用投影后的四边：宽 = 上下边均值、高 = 左右边均值，`宽/高` 的允许范围各目标独立配置（2027-12 起默认 armor [0.35,6.0] / black_rect [0.167,6.0] / dot_matrix [0.50,2.0]；dot_matrix max_depth_m 18.0）。整图面积由 predict 线程每帧 `aimer.set_frame_size(dm.img.cols, dm.img.rows)` 更新，帧尺寸无效时跳过占比上限；`RM_AIMER_DEBUG=1` 时被剔除的检测会打印目标名、原因、aspect、宽高和对应规则。PnP 物点：armor 用 `armor.half_w/half_h`（132×54 mm）；black_rect / dot_matrix 用各自 `target_filter.targets.<target>.width_mm/height_mm`（260×200 / 160×160，`allow_swap_wh` 按观测宽高自动交换）。参数表见 [config/算法参数说明.md](../config/算法参数说明.md)「误检过滤（target_filter）」。
+2027 年方形 LED 点阵屏：外圈 LED 点阵边框 + 中央点阵数字，整块蓝/红同色；5 m@15 mm 抽帧在 1440×810 上只有约 35×30 px，整图送 512 的 OWL 只剩约 13 px、分数极低。`target_filter.targets.<armor|dot_matrix>.led_square: true`（默认开）启用聚焦通道：`find_led_square_candidates` 按高亮蓝/红 LED 颜色在 0.5× 缩略图上找方形候选（闭运算+膨胀+连通域，回原图按高饱和占比、V≥253 比例与 V 标准差排除实心塑料），严格候选为空时走 relaxed fallback（蓝 B−G>24 且 B−R>24 且 B>60；红 R−G>24 且 R−B>24 且 R>60，面积/结构门放宽）；`choose_led_focus` 选面积最大候选裁 4× ROI（边长 max(112, 4×候选长边)，封顶整帧）送 OWL（Q=1），输出框加 ROI 偏移映回原图；`refine_led_square_in_box` 用颜色 mask 的最大轮廓 `minAreaRect` 精修四角（过曝断环、fill 0.22~0.55 时用框内颜色像素外接方形兜底）。`armor` 旧灯条配对返回空时走 LED 方框路径并按主色输出 BS/RS；`dot_matrix` 旧 `find_panel_scaled` 返回空时走 LED 方框路径，仍统一输出 BS；`green_tape` 不走该通道。`led_square` 由 `target_filter` 直接开关，不按 prompt 行号门控。PC（RTX 3060 + HF OWL-ViT 512，PC 512 C++ refine 真命中口径）复现 2027 官方 216 帧（蓝 106 / 红 110）：蓝 106/106=100%（错配红帧 7/110，额外蓝集 `newarmor_out/frames` 101/101）、红 110/110=100%（错配蓝帧 31/106，额外红集 `frames_red3` 99/99）；Jetson 真机 TensorRT 以板端复核为准。
+
+误检过滤：配置在 `rm_config.yaml` 的 `target_filter` 段，规则定义在 `include/armor_filter.hpp` 的 `TargetFilterRule`（通用凸性/最短边/面积/面积占比/长宽比 + 位姿深度/正面朝向/重投影/IPPE 两支深度比），`src/system/config.cpp` 有键表校验。`src/algorithms/pnp/aimer.cpp` 的 `solve_armor_pnp` 在 PnP 前查通用几何、PnP 后查位姿，按当前检测目标（`aimer.set_target(effective_target)`，来源 `--target` > `RM_OWL_TARGET` > `model.prompt_mode`）取 `target_filter.targets.<armor|green_tape|dot_matrix>.*`；`armor` 另查灯条等长/平行（`strip_len_diff_tol` / `strip_parallel_tol_deg`），`green_tape` / `dot_matrix` 不做灯条检查。armor / green_tape / dot_matrix 各自一组独立规则：长宽比（默认 armor [0.35,6.0] / green_tape [0.45,2.60] / dot_matrix [0.50,2.0]）、PnP 物理尺寸（132×54 / 132×54 / 160×160 mm，`allow_swap_wh` 按观测宽高自动交换）、深度范围、是否要求正面朝向、重投影上限等，数值见 [config/算法参数说明.md](../config/算法参数说明.md)「误检过滤（target_filter）」与 yaml。长宽比用投影后的四边：宽 = 上下边均值、高 = 左右边均值；整图面积由 predict 线程每帧 `aimer.set_frame_size(dm.img.cols, dm.img.rows)` 更新，帧尺寸无效时跳过占比上限；`RM_AIMER_DEBUG=1` 时被剔除的检测会打印目标名、原因、aspect、宽高和对应规则。`green_tape` 与 `dot_matrix` 各按自己的规则过滤。
 
 ---
 
@@ -219,7 +221,7 @@ CRC16 是 CCITT-FALSE（poly 0x1021 / init 0xFFFF / 不反射 / xorout 0x0000）
 | `competition` | **开** | **强制关** | **强制关** | **强制关** | **强制关** | 比赛 |
 | `bench` | **关** | **强制关** | **强制关** | 按配置 | **强制关** | 标定、测帧率、验证相机 |
 
-运行模式与检测目标的组合规则：默认是 `runtime.mode: test` + `model.prompt_mode: dot_matrix`（点阵屏）；`armor`、`dot_matrix` 允许所有模式；`black_rect`（复写纸）只允许 `test`，`stream` / `competition` / `bench` 在 `rm_pipeline` 启动（打开相机/引擎）前就会打印包含当前 `--mode` 与 `black_rect` 的错误并以非零退出码结束。`rm_pipeline --seconds 0`（或负数）表示一直运行，直到 Ctrl+C（SIGINT/SIGTERM）或其它线程把 `g_running` 置 false；`--seconds > 0` 保持定时退出。
+运行模式与检测目标的组合规则：默认是 `runtime.mode: test` + `model.prompt_mode: dot_matrix`（点阵屏）；`armor`、`dot_matrix` 允许所有模式；`green_tape`（绿色电工胶带目标）只允许 `test`，`stream` / `competition` / `bench` 在 `rm_pipeline` 启动（打开相机/引擎）前就会打印包含当前 `--mode` 与 `green_tape` 的错误并以非零退出码结束。`rm_pipeline --seconds 0`（或负数）表示一直运行，直到 Ctrl+C（SIGINT/SIGTERM）或其它线程把 `g_running` 置 false；`--seconds > 0` 保持定时退出。
 ---
 
 ## 7. 怎么跑
@@ -289,7 +291,7 @@ cd ~/rm_vision/jetson
 
 ### 7.2a 主循环检测吞吐与发送频率（2026-12-30）
 
-默认 OWL 检测器在 `rm_pipeline` 里走双槽异步流水（`OwlDetector::submit_async/collect_async`）：GPU 推理当前帧时，CPU 预处理下一帧、后处理上一帧；单 worker 按提交顺序 FIFO 发布 `DetsMsg`，`seq/ts` 不乱序。延迟感知调度只在预计 GPU 完成前约 7.5 ms 才准备下一帧（`gpu_est_ms` 用上一帧 CUDA event 实测的 GPU 区间）；`frames` 队列容量为 1（相机 78.9 fps > 检测 ~68 fps，必然丢帧时只保留最新帧，排队少约一帧）。相机 1440×1080、固定曝光 2 ms / 增益 8 dB、512 letterbox、OpenCV 精修与颜色阈值全部不变，异步路径与同步 `detect()` 共用同一 `preprocess/postprocess`，三张回归图检测结果与基线一致（上面 68 fps 是旧版 armor 阈值 0.085 的历史实测记录；2027-12 当前默认 `dot_matrix` 阈值 0.060 并新增 LED 方屏聚焦通道，Jetson 无 CAN 的 test 实测 detection 76~78 fps、检测线程处理 p50 21~22 ms、OWL 提案分 0.159 均值、精修 conf 0.858 均值，异步流水实现未变）。
+默认 OWL 检测器在 `rm_pipeline` 里走双槽异步流水（`OwlDetector::submit_async/collect_async`）：GPU 推理当前帧时，CPU 预处理下一帧、后处理上一帧；单 worker 按提交顺序 FIFO 发布 `DetsMsg`，`seq/ts` 不乱序。延迟感知调度只在预计 GPU 完成前约 7.5 ms 才准备下一帧（`gpu_est_ms` 用上一帧 CUDA event 实测的 GPU 区间）；`frames` 队列容量为 1（相机 78.9 fps > 检测 ~68 fps，必然丢帧时只保留当前帧，排队少约一帧）。相机 1440×1080、固定曝光 2 ms / 增益 8 dB、512 letterbox、OpenCV 精修与颜色阈值全部不变，异步路径与同步 `detect()` 共用同一 `preprocess/postprocess`，三张回归图检测结果与基线一致（上面 68 fps 是旧版 armor 阈值 0.085 的历史实测记录；当前默认 `dot_matrix` 阈值 0.050 并走 2027 年方形 LED 点阵屏聚焦通道，Jetson 无 CAN 的 test 实测 detection 76~78 fps、检测线程处理 p50 21~22 ms、OWL 提案分 0.159 均值、精修 conf 0.858 均值，异步流水实现未变）。
 
 15 W 模式实测（`./run_camera.sh ./build/rm_pipeline --camera --mode bench --seconds 6`，两次）：sensors 78.9 fps，detection 67.9 fps，GPU 区间 p50 14.5 ms，预处理 p50 4.0 ms / 后处理 p50 0.76 ms；「取帧→检测完成」p50 29.3 ms / p95 34.9 ms（同二进制同步回退 + 容量 2 队列对照：39.8 / 46.6 ms，吞吐 48.8 fps）。`transport.ec.tx_hz: 75`（`Channel::should_send` 取整节拍 13 ms ≈ 76.9 Hz 上限）；file 后端（不碰 CAN）实测 vision_to_ec 实发 68.0 fps、间隔 p50 14.7 ms / p95 14.8 ms，assist_to_ec 实发 25 Hz、`assist_hz` 未动。CAN 1 Mbps 负载估计：vision_to_ec 42 B/帧 = 6 片 × 68 fps + assist_to_ec 61 B/帧 = 9 片 × 25 fps ≈ 634 片/s ≈ 7–8% 总线（含位填充上界）。真实 C 板与 CAN 物理总线未在环。
 
@@ -347,11 +349,11 @@ cd ~/rm_vision/jetson
 | `--config <文件>` | 参数总源（默认 `config/rm_config.yaml`） |
 | `--protocol <文件>` | 帧格式定义（默认 `config/protocol.yaml`） |
 | `--mode test\|stream\|competition\|bench` | 运行模式 |
-| `--target armor\|black_rect\|dot_matrix` | 检测目标（覆盖 yaml `model.prompt_mode`；默认 `dot_matrix`；`black_rect` 只允许 `--mode test`） |
+| `--target armor\|green_tape\|dot_matrix` | 检测目标（覆盖 yaml `model.prompt_mode`；默认 `dot_matrix`；`green_tape` 只允许 `--mode test`） |
 | `--prompt-index N` | 提示词索引（覆盖 yaml `model.prompt`，所选目标组内 0 起） |
 | `--pc-ip <IP>` / `--pc-port <端口>` | 监看通道的目标（PC 的地址）。给了它就等于这一轮开了监看，不用改配置 |
 | `--our-color red\|blue` | 我方阵营（覆盖配置） |
-| `--conf 0.04` | 置信度全局下限（覆盖 yaml `model.conf_thres` 0.04；实际阈值 = max(thresholds[target]=armor 0.060 / black_rect 0.080 / dot_matrix 0.050, conf)） |
+| `--conf 0.04` | 置信度全局下限（覆盖 yaml `model.conf_thres` 0.04；armor/dot_matrix 实际阈值 = max(thresholds[target]=armor 0.060 / dot_matrix 0.050, conf)；green_tape 阈值 0.020 仅作配置/元数据校验） |
 | `--seconds 5` | 跑几秒；`--seconds 0`（或负数）一直运行到 Ctrl+C |
 | `--display` / `--display-scale` | 开窗口 / 缩放 |
 | `--save-dir <目录>` / `--save-every N` | 存合成画面 |
@@ -368,11 +370,3 @@ cd ~/rm_vision/jetson
 | `rm_assist_test` | 辅助瞄准：两个标记 + 投影回画面 |
 | `rm_transport_test config/rm_config.yaml config/protocol.yaml` | 配置解析 + CRC + 组帧拆帧 + 重同步 |
 | `rm_config_check config/rm_config.yaml` | 配置体检：缺键 / 多余键 / 逐键对账 |
-
-## 2027 新方形 LED 点阵装甲板/点阵屏与 2026-12-31 prompt 定稿（最新）
-2027 官方新装甲板是方形黑色 LED 点阵屏：外圈 LED 点阵边框 + 中央点阵数字（蓝/红单色）。5m@15mm 视频抽 1440×810 帧上目标仅 ~35×30px，整图送 512 会缩到 ~13px、OWL 分数极低；必须走 LED 候选 → 4× 聚焦 ROI 路径。
-
-- 检测代码（`src/algorithms/detection/owl_detector.cpp`）：`find_led_square_candidates` 严格路径 + 严格为空时 relaxed fallback（蓝 B−G>24 且 B−R>24 且 B>60；红 R−G>24 且 R−B>24 且 R>60；面积/结构门放宽）；`choose_led_focus` 选最大候选裁 4× ROI（≥112px）；`refine_led_square_in_box` 严格轮廓 + 过曝断环（fill 0.22~0.55）时用框内颜色像素外接方形兜底；`set_active_prompt_row` 按阵营切 dot_matrix 行。`include/armor_filter.hpp` + `src/algorithms/pnp/aimer.cpp`：`TargetFilterRule.led_square`、armor aspect [0.35,6.0]、dot_matrix aspect [0.50,2.0] + max_depth_m 18.0。`src/app/pipeline_main.cpp`：g_our_color 变化时切行。`src/tests/owl_detector_test.cpp`：`--our-color`、`--image-dir`。`tools/gen_owl_text_embed.py` + `owl_prompt.py`：固定行数校验/标准 embedding 生成。
-- 当前 prompt（每个目标固定条数）：armor 1 条 `a glowing robot vehicle in a competition`；black_rect 1 条 `Dark textured carbon paper taped onto a translucent sheet with green tape.`（复写纸以后不用、换目标）；dot_matrix 2 条：row0 Blue（我方红→敌方蓝）`a glowing LED panel showing a blue 3`、row1 Red（我方蓝→敌方红）`a glowing red LED armor panel showing the number 3 with red lights`（均 ≤16 token 标准 embedding，无截断）。阈值 armor 0.060 / black_rect 0.080 / dot_matrix 0.050。红蓝互换时 pipeline 自动切对应行；显式 `--prompt-index 0/1` 固定。
-- 2026-12-31 四个全新子代理并行在 PC（RTX 3060、HF `google/owlvit-base-patch32`、512 输入复现 LED 聚焦+精修）对官方 2027 216 帧（blue5/3m/2m 106 帧、red5/3m/2m 110 帧）评估，选出上述蓝/红各一条。`ledfix` 修复 `find_led_square_candidates` relaxed fallback（补回原无候选 7 帧：blue3m f_005/f_017/f_024、blue5 f_004/f_009/f_019、red5 f_006）与 `refine_led_square_in_box` 对 blue3m 7 帧（f_000/f_001/f_002/f_006/f_008/f_011/f_021）过曝断环的兜底。修复后 PC 复现 refined 命中：蓝 105/106=99.06%（仅漏 blue3m/f_004 运动模糊；额外蓝集 `newarmor_out/frames` 101/101，错配红帧 10/110）；红 108/110=98.18%（额外红集 `frames_red3` 99/99，错配蓝帧 51/106）。阈值 0.050 曲线：0.04 蓝 105/错配 18、红 110/错配 63；0.06 蓝 105/错配 5、红 107/错配 42。
-- 板端验证状态：2026-12-31 上午 Jetson 离线（SSH 超时），上述为 PC HF 复现结果；Jetson 恢复后需 scp `owl_detector.cpp`/`rm_config.yaml`/`models/owl_text_dot_matrix.{bin,json}` 等并 `./build.sh`，用 `rm_owl_detector_test --target dot_matrix --our-color red|blue --image-dir <官方帧目录>` 复核 TRT 真机命中率与全链路。

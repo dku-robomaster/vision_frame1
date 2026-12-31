@@ -430,7 +430,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="把 sim.py 的渲染帧送到 Jetson 跑 OWL-ViT 检测并取回 dets.json")
     ap.add_argument("--frames", required=True, help="sim.py 渲染的帧目录，由 --cmd 的 {frames} 替换")
     ap.add_argument("--out", required=True, help="sim.py 的输出目录，由 --cmd 的 {out} 替换；写 <out>/dets.json")
-    ap.add_argument("--target", choices=["armor", "black_rect", "dot_matrix"], default="armor",
+    ap.add_argument("--target", choices=["armor", "green_tape", "dot_matrix"], default="armor",
                     help="透传给 owl_sim_detector.py（默认 armor；仿真真值只有装甲板）")
     ap.add_argument("--conf", type=float, default=None,
                     help="精修置信度下限 0~1，透传给 owl_sim_detector.py（省略用它的默认 0.0）")

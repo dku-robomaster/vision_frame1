@@ -2,7 +2,7 @@
 """按 rm_config.yaml 的 model.prompts[target] / model.thresholds[target] 生成 OWL-ViT 文本 embedding。
 
 在 Jetson 上运行（需要 torch + transformers + 已缓存的 google/owlvit-base-patch32 模型）：
-  python3 tools/gen_owl_text_embed.py [--target armor|black_rect|dot_matrix|all]
+  python3 tools/gen_owl_text_embed.py [--target armor|green_tape|dot_matrix|all]
                                       [--config config/rm_config.yaml] [--out-dir models]
 输出（每个目标一份；行顺序 = YAML 对应组的 prompts 顺序）：
   owl_text_<target>.bin   [Q,512] float32 raw（行主序，小端；与 owl_rt.load_text_embeds 的 embeds 相同）
@@ -10,11 +10,12 @@
 
 三个检测目标（每个目标只对应固定条数，yaml 与生成的 json/bin 必须一致）：
   armor      —— owl_text_armor.{bin,json}       max_area_frac=0.62
-  black_rect —— owl_text_black_rect.{bin,json}  max_area_frac=0.60（仅 --mode test 允许运行）
+  green_tape —— owl_text_green_tape.{bin,json}  max_area_frac=0.60（仅 --mode test 允许运行；
+                检测走 green_tape_detector.hpp 的颜色几何路径，prompt/embedding/阈值保留作合法 OWL 配置）
   dot_matrix —— owl_text_dot_matrix.{bin,json}  max_area_frac=0.90
-  条数：armor / black_rect 各 1 条（row 0）；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
-  OWL-ViT 文本上下文 16 token：若某条（如 2026-12-30 指定的点阵屏句，含首尾共 17 token）
-  超长，YAML/JSON 保留逐字原文，embedding 计算按官方 tokenizer 标准截断到前 16 token。
+  条数：armor / green_tape 各 1 条（row 0）；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
+  OWL-ViT 文本上下文 16 token（含首尾特殊 token）：当前三目标提示词均 ≤16 token
+  （armor 1 条、green_tape 1 条、dot_matrix 2 条），按标准 embedding 直接计算，无截断。
 
 prompts 与阈值读取规则：
   默认读 --config（脚本相对 ../config/rm_config.yaml）的 model.prompts[target] 与
@@ -30,7 +31,7 @@ prompts 与阈值读取规则：
   build_meta / write_embedding_atomic / read_config_model / read_config_all / file_md5
 
 日常换词/换阈值/选索引优先用 tools/owl_prompt.py（或 jetson/set_prompt.sh）：
-  --target armor|black_rect|dot_matrix 指定目标；改完 rm_config.yaml 后需重启主循环程序生效（不热加载）。
+  --target armor|green_tape|dot_matrix 指定目标；改完 rm_config.yaml 后需重启主循环程序生效（不热加载）。
 """
 import argparse
 import ast
@@ -46,12 +47,12 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 MODEL_NAME = "google/owlvit-base-patch32"
-TARGETS = ("armor", "black_rect", "dot_matrix")
-EXPECTED_PROMPT_COUNTS = {"armor": 1, "black_rect": 1, "dot_matrix": 2}
-# 2027-12：armor / dot_matrix 换新方形 LED 点阵屏提示词，聚焦裁剪实测 0.156~0.252，阈值统一 0.060
-DEFAULT_THRESH = {"armor": 0.060, "black_rect": 0.080, "dot_matrix": 0.060}
+TARGETS = ("armor", "green_tape", "dot_matrix")
+EXPECTED_PROMPT_COUNTS = {"armor": 1, "green_tape": 1, "dot_matrix": 2}
+# 三目标默认阈值，与 rm_config.yaml 的 model.thresholds 一致；green_tape 仅配置校验，几何路径不使用阈值
+DEFAULT_THRESH = {"armor": 0.060, "green_tape": 0.020, "dot_matrix": 0.050}
 DEFAULT_THRESH_ARMOR = DEFAULT_THRESH["armor"]   # 兼容旧引用
-DEFAULT_MAX_AREA_FRAC = {"armor": 0.62, "black_rect": 0.60, "dot_matrix": 0.90}
+DEFAULT_MAX_AREA_FRAC = {"armor": 0.62, "green_tape": 0.60, "dot_matrix": 0.90}
 DEFAULT_MAX_AREA_BY_TARGET = DEFAULT_MAX_AREA_FRAC
 MAX_PROMPT_TOKENS = 16
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -206,7 +207,7 @@ def read_config_model(config_path, target=None):
     if t not in TARGETS:
         raise ValueError("target=%r 非法（只支持 %s）：%s" % (t, " / ".join(TARGETS), config_path))
     if t not in allc["prompts"]:
-        raise ValueError("model.prompts.%s 缺失（需要有 armor / black_rect / dot_matrix 三组）：%s" % (
+        raise ValueError("model.prompts.%s 缺失（需要有 armor / green_tape / dot_matrix 三组）：%s" % (
             t, config_path))
     if t not in allc["thresholds"]:
         raise ValueError("model.thresholds.%s 缺失：%s" % (t, config_path))
@@ -485,11 +486,11 @@ def main():
     default_out = os.path.normpath(os.path.join(here, "..", "models"))
     ap = argparse.ArgumentParser(
         description="按 rm_config.yaml 的 model.prompts[target]/thresholds[target] 生成 OWL 文本 embedding"
-                    "（默认 --target all：依次检查 armor / black_rect / dot_matrix；改 yaml 后重启生效）")
+                    "（默认 --target all：依次检查 armor / green_tape / dot_matrix；改 yaml 后重启生效）")
     ap.add_argument("--config", default=DEFAULT_CONFIG,
                     help="rm_config.yaml 路径（默认脚本相对 ../config/rm_config.yaml）")
     ap.add_argument("--target", choices=list(TARGETS) + ["all"], default=None,
-                    help="目标：armor / black_rect / dot_matrix / all（默认 all；--from-owl-targets 时默认 armor）")
+                    help="目标：armor / green_tape / dot_matrix / all（默认 all；--from-owl-targets 时默认 armor）")
     ap.add_argument("--from-owl-targets", action="store_true",
                     help="旧流程：从 --owl-targets 的 TARGET_PROMPTS[target] 生成（不写 yaml；默认读 yaml）")
     ap.add_argument("--owl-targets", default=os.path.expanduser("~/owlvit/owl_targets.py"))
@@ -563,7 +564,7 @@ def main():
                   "检测器会拒绝加载" % args.config, flush=True)
         else:
             if target not in config_all["prompts"]:
-                raise SystemExit("[error] model.prompts.%s 缺失（需要 armor / black_rect / dot_matrix 三组）：%s" % (
+                raise SystemExit("[error] model.prompts.%s 缺失（需要 armor / green_tape / dot_matrix 三组）：%s" % (
                     target, args.config))
             if target not in config_all["thresholds"]:
                 raise SystemExit("[error] model.thresholds.%s 缺失：%s" % (target, args.config))

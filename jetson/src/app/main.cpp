@@ -8,7 +8,7 @@
 //   --our-color red|blue       默认 red；只会保留**敌方颜色**的装甲板
 //
 // 检测目标（不传用 YAML model.prompt_mode，默认 dot_matrix）：
-//   --target armor|black_rect|dot_matrix
+//   --target armor|green_tape|dot_matrix
 //   --prompt-index N           覆盖 YAML model.prompt（该目标组内第 N 条，0 起）
 //
 // 用法：
@@ -87,15 +87,15 @@ int main(int argc, char** argv) {
     std::cerr << "用法: " << argv[0]
               << " --engine <engine> (--source <图|目录|视频> | --camera)"
                  " [--our-color red|blue] [--conf 0.085] [--frames N] [--draw out.jpg]"
-                 " [--config config/rm_config.yaml] [--target armor|black_rect|dot_matrix]"
+                 " [--config config/rm_config.yaml] [--target armor|green_tape|dot_matrix]"
                  " [--prompt-index N]"
               << std::endl;
     return 2;
   }
   if (!target_override.empty() && target_override != "armor" &&
-      target_override != "black_rect" && target_override != "dot_matrix") {
+      target_override != "green_tape" && target_override != "dot_matrix") {
     std::cerr << "[error] 未知检测目标 --target " << target_override
-              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
+              << "（有效值：armor / green_tape / dot_matrix）" << std::endl;
     return 2;
   }
 

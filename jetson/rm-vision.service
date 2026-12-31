@@ -1,5 +1,5 @@
 [Unit]
-Description=RoboMaster vision pipeline (rm_pipeline, default test + black_rect)
+Description=RoboMaster vision pipeline (rm_pipeline, default test + dot_matrix; green_tape test target supported)
 After=local-fs.target systemd-udev-settle.service
 Wants=systemd-udev-settle.service
 StartLimitIntervalSec=0

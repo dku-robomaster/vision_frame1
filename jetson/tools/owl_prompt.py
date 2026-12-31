@@ -2,14 +2,14 @@
 """改 rm_config.yaml 的 OWL 三目标提示词/阈值并重新生成对应 embedding（改完 yaml 需重启主循环生效）。
 
 三个检测目标（各自独立 prompts / thresholds / models/owl_text_<target>.{bin,json}）：
-  armor（装甲板） / black_rect（复写纸，仅 --mode test 允许） / dot_matrix（点阵屏）
+  armor（装甲板） / green_tape（绿色电工胶带目标，仅 --mode test 允许） / dot_matrix（点阵屏）
 
 用法（在 Jetson 的 ~/rm_vision/jetson 下）：
   python3 tools/owl_prompt.py --show                                   # 看当前 mode/prompt/文本 + 三目标 json/bin 一致性
   python3 tools/owl_prompt.py --target armor --show                    # 额外显示指定目标的提示词组
   python3 tools/owl_prompt.py --target armor "p1" "p2" [--threshold 0.060]
   python3 tools/owl_prompt.py --target dot_matrix --prompt "Blue ..." --prompt "Red ..."  # 恰好 2 条（0=Blue,1=Red）
-  python3 tools/owl_prompt.py --target black_rect --file prompts.txt [--threshold 0.080]   # 恰好 1 条
+  python3 tools/owl_prompt.py --target green_tape --file prompts.txt [--threshold 0.020]   # 恰好 1 条
   python3 tools/owl_prompt.py --target armor --select 1                # 改 model.prompt（当前目标索引），不重生成 bin
   python3 tools/owl_prompt.py --target armor --threshold 0.09          # 只改 thresholds.armor + json thresholds，bin 不变
   python3 tools/owl_prompt.py --from-owl-targets                       # 旧流程：按 owl_targets.py（默认 armor）生成并写回 yaml
@@ -21,9 +21,9 @@ model.prompts.<target>（--config 可指定别的路径）。改 prompts 或阈�
 models/owl_text_<target>.{bin,json}（先原子替换 bin，再 json）并写回 YAML；只改 model.prompt 数字不重生成模型文件。
 检测器只在启动 load() 时读取 YAML 与模型文件，运行中不热加载，改完需重启 rm_pipeline / rm_infer
 （重新运行 rm_owl_detector_test --target <target> 即可验证所选提示词）。
-每个目标对应固定条数：armor / black_rect 恰好 1 条，dot_matrix 恰好 2 条（0=Blue 我方红时用，
-1=Red 我方蓝时用）。提示词含首尾特殊 token 超过 16（如指定的点阵屏句为 17 token）时，
-YAML/JSON 保留原文，生成 embedding 时按官方 tokenizer 标准截断到前 16 token；阈值必须在 (0, 1)。
+每个目标对应固定条数：armor / green_tape 恰好 1 条，dot_matrix 恰好 2 条（0=Blue 我方红时用，
+1=Red 我方蓝时用）。当前提示词含首尾特殊 token 均 ≤16 token（armor 1 条、green_tape 1 条、
+dot_matrix 2 条），按标准 embedding 计算，无截断；阈值必须在 (0, 1)。
 """
 import argparse
 import ast
@@ -516,11 +516,11 @@ def _read_prompt_file(path):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="改 rm_config.yaml 的 OWL 三目标（armor/black_rect/dot_matrix）提示词/阈值并生成 embedding；"
+        description="改 rm_config.yaml 的 OWL 三目标（armor/green_tape/dot_matrix）提示词/阈值并生成 embedding；"
                     "改完 yaml 需重启主循环生效")
     ap.add_argument("prompts", nargs="*", help="提示词（每个位置参数一条；替换目标组全部 prompts）")
     ap.add_argument("--target", choices=list(TARGETS), default=None,
-                    help="目标：armor / black_rect / dot_matrix（写操作默认当前 prompt_mode；"
+                    help="目标：armor / green_tape / dot_matrix（写操作默认当前 prompt_mode；"
                          "--from-owl-targets 默认 armor）")
     ap.add_argument("--prompt", action="append", default=[], help="提示词（可重复）")
     ap.add_argument("--file", default=None, help="从文件读提示词：每行一条，# 后为注释")

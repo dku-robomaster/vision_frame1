@@ -187,13 +187,13 @@ armor:
 #      （帧尺寸由 pipeline 每帧传给 Aimer；尺寸无效时跳过占比上限）
 #  各目标特殊规则：
 #    · armor 额外检查两条灯条：长度差 ≤ strip_len_diff_tol、夹角 ≤ strip_parallel_tol_deg
-#    · black_rect / dot_matrix 没有灯条，不做等长/平行检查
+#    · green_tape / dot_matrix 没有灯条，不做等长/平行检查
 #    · 每个目标各自配置 aspect_min/aspect_max 与位姿限制（深度/正面朝向/重投影/支深度比）
 #    · led_square: true = 启用 2027 新方形 LED 点阵屏快速通道（armor / dot_matrix 各自可关）：
 #      OwlDetector 先用高亮蓝/红 LED 颜色找方形候选 → 以候选为中心裁 4×候选大小的聚焦 ROI
 #      放大送 OWL（5m 远距小屏整图缩到 512 只有 ~13px，文本分数 0.02~0.03 检不到；裁 160px
 #      放大后 0.15~0.35）→ LED 方框精修（minAreaRect 四角），旧精修路径仍保留兜底。
-#      旧多词行已删除：armor / black_rect 各 1 条、dot_matrix 2 条；此开关直接按目标生效。
+#      旧多词行已删除：armor / green_tape 各 1 条、dot_matrix 2 条；此开关直接按目标生效。
 #
 #  ⚠ armor 灯条容差不是拍脑袋写的，来自训练集 pc/data/XJTLU_2023_Detection_ALL
 #    全部 13506 个标注框实测：
@@ -224,17 +224,17 @@ target_filter:
       branch_depth_ratio: 3.0       # PnP 两支深度差超过这个倍数 → 关键点退化
       max_reproj_px: 8.0            # 重投影 RMS 误差上限
       led_square: true              # 2027 新方形 LED 点阵装甲板快速通道（颜色候选→聚焦裁剪→LED 方框精修）
-    black_rect:                # 复写纸/深色矩形（仅 test 模式）
-      aspect_min: 0.167        # 约 1/6（对应 Python 快速精修 max/min side ≤ 6）
-      aspect_max: 6.0
-      width_mm: 260.0          # PnP 物点：复写纸实际宽×高 260×200 mm
-      height_mm: 200.0
-      allow_swap_wh: true      # 纸张横放时按观测宽高比自动交换宽高
-      min_depth_m: 0.30
-      max_depth_m: 12.0
-      require_front_facing: false   # 纸片两面都能检测，不要求发光面朝向
-      branch_depth_ratio: 3.0
-      max_reproj_px: 25.0      # 纸张是大目标，像素重投影按绝对像素放宽（参考图实测 16.1px）
+    green_tape:                # 绿色电工胶带目标（贴旧装甲板；仅 test 模式；全图颜色几何检出，不依赖 OWL 分数）
+      aspect_min: 0.45         # 150 帧实测投影四边形 aspect 0.551~1.626（132×54 正面投影 2.444）
+      aspect_max: 2.60         # 覆盖 132/54=2.444 的正面投影上限并留余量
+      width_mm: 132.0          # PnP 物点：与旧装甲板一致 132×54 mm
+      height_mm: 54.0
+      allow_swap_wh: true      # 观测 aspect<1 时按 54×132 解 PnP（实测重投影最大 97.2px；不 swap 165.9px）
+      min_depth_m: 0.15        # 实测 IPPE 深度 0.201~2.528 m（内部面积门槛下最远可检出约 4.5 m）
+      max_depth_m: 6.0
+      require_front_facing: false   # 胶带板无发光面，不要求正面朝向（photo_153 单帧实测 dot=-0.44）
+      branch_depth_ratio: 3.0       # 实测最大两支深度比 1.049
+      max_reproj_px: 120.0     # 实测最大 97.2px（photo_153 单帧）、p99 66.0px；近距大目标近方形投影+畸变所致
     dot_matrix:                # 点阵屏/LED 面板（默认目标）
       aspect_min: 0.50         # 2027 方形 LED 屏：实测投影宽/高 0.72~1.32，收紧到 [0.50,2.0]
       aspect_max: 2.0          # 旧全亮方屏 ≈0.93 兼容；旧横/竖非方屏不再放行
@@ -361,45 +361,50 @@ ekf:
 model:
   # 默认检测器：OWL-ViT TensorRT 提案 + OpenCV 框内精修（owl_detector.cpp）。
   # engine 是 OWL encoder（输入 [1,3,512,512]）；文本 embedding 按目标放在 models/owl_text_<target>.json/.bin
-  # （owl_text_armor / owl_text_black_rect / owl_text_dot_matrix，由 tools/gen_owl_text_embed.py 生成）。
+  # （owl_text_armor / owl_text_green_tape / owl_text_dot_matrix，由 tools/gen_owl_text_embed.py 生成）。
   # 相对路径按启动目录算；在 ~/rm_vision/jetson 下启动。
   # ⚠ engine 与芯片型号 + TensorRT 版本绑定；旧的 YOLO best_fp16.engine 仍保留供 TrtModule 对照。
   engine: models/encoder_512_fp16.engine
   input_size: 512           # OWL encoder 固定输入边长 512（engine 里烤死；DetectOptions.input_w 对 OWL 不生效）
-  conf_thres: 0.04          # OWL 全局最低分下限：实际阈值 = max(thresholds[target], conf_thres)。
-                            # 0.04 低于三个目标阈值，让 thresholds 按目标生效；调高会同时抬高所有目标
+  conf_thres: 0.04          # OWL 全局最低分下限：armor/dot_matrix 实际阈值 = max(thresholds[target], conf_thres)，
+                            # 两者阈值（0.060/0.050）都高于 0.04；green_tape 走纯颜色几何检出，不受该阈值影响
+                            # （thresholds.green_tape=0.020 仅作 OWL 配置/元数据校验，不参与几何判定）
   nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_<target>.json（默认 0.55）
   num_classes: 14           # 类别编号仍按 types.h：0..13；OWL 只输出 6=BS（蓝）/ 13=RS（红，仅 armor 颜色分类）
   # ── OWL 检测目标与提示词（每帧只挂载当前生效的一行；改完 YAML 需重启程序生效，不热加载）──
   # 三个检测目标（每个目标只对应固定条数的 prompt，加载时严格校验行数）：
   #   armor      装甲板（灯条配对 / LED 方框兜底 + B−R 颜色分类：蓝 6=BS / 红 13=RS）：1 条，row 0
-  #   black_rect 复写纸/深色矩形（不做颜色分类，输出 6=BS；⚠ 只允许 --mode test）：1 条，row 0
+  #   green_tape 绿色电工胶带目标（贴旧装甲板；全图绿色 mask 几何检出，不依赖 OWL 分数，不做颜色分类，
+  #              输出 6=BS；⚠ 只允许 --mode test）：1 条，row 0
   #   dot_matrix 点阵屏/LED 面板（不做颜色分类，输出 6=BS）：恰好 2 条
   #              row 0 = 蓝方屏 Blue LED  prompt（我方红方时检测敌方蓝方用）
   #              row 1 = 红方屏 Red  LED  prompt（我方蓝方时检测敌方红方用）
   # 命令行 --target 覆盖 prompt_mode；--prompt-index N / RM_OWL_PROMPT_INDEX 显式固定行（dot_matrix
-  # 有效 0..1，armor/black_rect 只有 0），固定后不随阵营切；未显式指定时 rm_pipeline 自动按
+  # 有效 0..1，armor/green_tape 只有 0），固定后不随阵营切；未显式指定时 rm_pipeline 自动按
   # g_our_color（电控 ec_to_vision.self_color 或 --our-color）切 dot_matrix 行，换行前先收完在途帧。
   # model.prompt 是启动初始行（默认 0=Blue）；自动模式下首帧前/阵营变化时由 detection 线程覆盖。
   # 2026-12-31 四个并行子代理在 2027 官方 216 帧（蓝 106 / 红 110）上实测筛选的最终两句，
   # 均为 ≤16 token 标准 embedding（无截断）；改文本后必须用 ./set_prompt.sh 或
   # tools/gen_owl_text_embed.py 重新生成对应 owl_text_<target>.{bin,json}。
-  prompt_mode: dot_matrix   # 默认检测目标：armor / black_rect / dot_matrix（默认 test 模式 + 点阵屏）
-  prompt: 0                 # 启动初始行 / 显式固定时的索引（0 起）：armor、black_rect 只能 0；dot_matrix 0=Blue / 1=Red
-  thresholds:               # 各目标默认置信度阈值，必须在 (0,1)；实际阈值 = max(thresholds[target], conf_thres)
+  prompt_mode: dot_matrix   # 默认检测目标：armor / green_tape / dot_matrix（默认 test 模式 + 点阵屏）
+  prompt: 0                 # 启动初始行 / 显式固定时的索引（0 起）：armor、green_tape 只能 0；dot_matrix 0=Blue / 1=Red
+  thresholds:               # 各目标默认阈值，必须在 (0,1)；armor/dot_matrix 实际阈值 = max(thresholds[target], conf_thres)；
+                            # green_tape 纯颜色几何检出（conf≈0.80~1.00），本组阈值仅作 OWL 配置/元数据校验
     armor: 0.060            # 装甲板（2026-12-30 保留词旧参考图实测 0.121~0.714，阈值 0.060）
-    black_rect: 0.080       # 复写纸/深色矩形（仅 test 模式；新句实测见文档）
-    dot_matrix: 0.050       # 点阵屏 2027（蓝/红各 1 条实测词；官方 216 帧 PC 复现 refined 命中 105/106、108/110）
+    green_tape: 0.020       # 绿色电工胶带目标（仅 test 模式；纯颜色几何 conf≈0.80~1.00，本阈值仅作 OWL 配置/元数据校验，不参与几何判定）
+    dot_matrix: 0.050       # 点阵屏 2027（蓝/红各 1 条实测词；官方 216 帧 PC 复现 refined 命中 蓝 106/106=100.00%、红 110/110=100.00%）
   prompts:                  # 每个目标一组；组内顺序与 models/owl_text_<target>.bin 的行一一对应
     armor:                  # 1 条（从旧 8 条中按实测最通用保留；row 0）
       - "a glowing robot vehicle in a competition"
-    black_rect:             # 1 条（row 0）；改文本后必须重新生成 owl_text_black_rect.bin/json
-      - "Dark textured carbon paper taped onto a translucent sheet with green tape."
+    green_tape:             # 1 条（row 0）；全图颜色几何检出，prompt/embedding 仅保留合法 OWL 配置；改文本后必须重新生成 owl_text_green_tape.bin/json
+      - "a green tape board"
     dot_matrix:             # 2 条；row 0 = Blue（我方红→敌方蓝），row 1 = Red（我方蓝→敌方红）
-      # 2026-12-31 多子代理在 2027 官方 216 帧（蓝 106 / 红 110）上的 best prompt；阈值 0.050。
-      # 蓝 PC 复现 refined 105/106=99.06%、额外蓝集 101/101、错配红帧 10/110；红 108/110=98.18%、额外红集 99/99、错配蓝帧 51/106。
-      - "a glowing LED panel showing a blue 3"
-      - "a glowing red LED armor panel showing the number 3 with red lights"
+      # 2026-12-31 多子代理在 2027 官方 216 帧（蓝 106 / 红 110）上筛选，dotcheck-b 在 PC 512 C++ refine 真命中口径复测；阈值保持 0.050。
+      # 蓝 row0 官方 106/106=100.00%、额外蓝集 newarmor_out/frames 101/101、错配红帧 7/110、额外红集 0/99；阈值 0.04/0.045/0.05/0.06 均 106/106。
+      # 红 row1 官方 110/110=100.00%、额外红集 frames_red3 99/99、错配蓝帧 31/106、额外蓝集 7/101；阈值 0.04/0.045/0.05 均 110/110、0.06 为 109/110。
+      # 两句均 ≤16 token，标准 embedding 无截断。
+      - "center badge colored led armor panel showing emitting a blue 3"
+      - "a glowing bright red armor box with the number 3 in red lights"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -459,11 +464,11 @@ camera_motion:
 # 检测目标（model.prompt_mode / 命令行 --target）与运行模式的组合规则：
 #   默认：runtime.mode=test + model.prompt_mode=dot_matrix（点阵屏）
 #   armor、dot_matrix：test / stream / competition / bench 均可
-#   black_rect（复写纸）：**只允许 test**；其他模式在打开相机/引擎前报错并非零退出
+#   green_tape（绿色电工胶带目标）：**只允许 test**；其他模式在打开相机/引擎前报错并非零退出
 runtime:
   mode: test              # test | stream | competition | bench（默认 test）
                           # 比赛时改成 competition，或者命令行加 --mode competition
-                          # 检测目标用命令行 --target armor|black_rect|dot_matrix 临时切换
+                          # 检测目标用命令行 --target armor|green_tape|dot_matrix 临时切换
 
 
 # ═══════════════════════════════════════════════════════════════════════════

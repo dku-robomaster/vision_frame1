@@ -3,7 +3,7 @@
 // 用法：
 //   ./rm_owl_detector_test --engine models/encoder_512_fp16.engine --image ~/owlvit/100.jpg
 //                          [--iters 30] [--conf 0.085] [--config config/rm_config.yaml]
-//                          [--target armor|black_rect|dot_matrix] [--prompt-index N]
+//                          [--target armor|green_tape|dot_matrix] [--prompt-index N]
 //                          [--our-color red|blue]
 //                          [--subpixel] [--draw /tmp/owl_draw.jpg]
 //   ./rm_owl_detector_test --image-dir <帧目录> [...]   # 批量逐帧一次推理，每帧输出一行 JSON
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
     else if (a == "--help" || a == "-h") {
       std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
                    " [--conf 0.085] [--config config/rm_config.yaml]"
-                   " [--target armor|black_rect|dot_matrix] [--prompt-index N] [--our-color red|blue]"
+                   " [--target armor|green_tape|dot_matrix] [--prompt-index N] [--our-color red|blue]"
                    " [--subpixel] [--draw out.jpg]"
                 << std::endl;
       return 0;
@@ -94,16 +94,16 @@ int main(int argc, char** argv) {
   if (image_path.empty() && image_dir.empty()) {
     std::cerr << "用法: " << argv[0] << " --engine <engine> --image <图> [--iters 30]"
                  " [--conf 0.085] [--config config/rm_config.yaml]"
-                 " [--target armor|black_rect|dot_matrix] [--prompt-index N] [--our-color red|blue]"
+                 " [--target armor|green_tape|dot_matrix] [--prompt-index N] [--our-color red|blue]"
                  " [--subpixel] [--draw out.jpg]"
                  "\n      或 --image-dir <目录> 批量逐帧推理"
               << std::endl;
     return 2;
   }
   if (!target_override.empty() && target_override != "armor" &&
-      target_override != "black_rect" && target_override != "dot_matrix") {
+      target_override != "green_tape" && target_override != "dot_matrix") {
     std::cerr << "[error] 未知检测目标 --target " << target_override
-              << "（有效值：armor / black_rect / dot_matrix）" << std::endl;
+              << "（有效值：armor / green_tape / dot_matrix）" << std::endl;
     return 2;
   }
   if (!config_path.empty()) setenv("RM_OWL_CONFIG", config_path.c_str(), 1);

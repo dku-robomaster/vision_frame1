@@ -2,7 +2,7 @@
 //
 // 分工：
 //   solve_armor_pnp   4 个角点 → 误检过滤（按当前目标的 target_filter 规则）→
-//                     相机系位姿（OpenCV solvePnP，IPPE 优先，物点仍用 armor.half_w/half_h）
+//                     相机系位姿（OpenCV solvePnP，IPPE 优先；非 armor 目标用各自 width_mm/height_mm）
 //   Aimer::step       敌方检测全部 PnP → 选离相机最近的一块 → EKF → 输出 TargetDecision
 //
 // 选板规则（多目标）：
@@ -29,13 +29,12 @@ struct AimerConfig {
   // 相机内参（与 pc\camera\camera-param.yml 保持一致）
   double fx = 2518.2860, fy = 2333.8585, cx = 429.7546, cy = 831.3437;
   double k1 = 0.11806, k2 = -0.54834, p1 = 0.05290, p2 = -0.05489, k3 = 1.23564;
-  // 物点（米）：132 × 54 mm 灯条矩形。三个检测目标（armor/black_rect/dot_matrix）
-  // 的 PnP 物点目前都用这一组占位尺寸；非 armor 目标的实际物理尺寸未标定，
-  // 解出的绝对距离只作功能/方向验证用。
+  // 物点（米）：132 × 54 mm 灯条矩形（armor 用）。green_tape 贴在旧装甲板上，target_filter 里
+  // 同样按 132×54 mm 处理（allow_swap_wh=true）；dot_matrix 用自己 target_filter 的 160×160 mm。
   double armor_half_w = 0.066, armor_half_h = 0.027;
   // 三目标独立误检过滤（通用几何检查 + 每目标长宽比/位姿/armor 灯条规则，见 armor_filter.hpp）
   TargetFilterConfig target_filter;
-  // 当前检测目标（armor / black_rect / dot_matrix）；pipeline 启动时用 set_target 设置。
+  // 当前检测目标（armor / green_tape / dot_matrix）；pipeline 启动时用 set_target 设置。
   // 默认 armor，保持旧测试（selector_test）语义。
   std::string target = "armor";
   // 当前输入帧尺寸（像素）；pipeline 每帧用 set_frame_size 更新，用于 max_area_frac。
@@ -94,7 +93,7 @@ class Aimer {
   // 运行期更新我方阵营（每帧可由上层调用）；阵营确实变化时清空锁定与 EKF，
   // 避免把已变成我方的旧目标继续外推或输出。
   void set_ours(TeamColor c);
-  // 设置当前检测目标（armor / black_rect / dot_matrix）；按目标选用 target_filter 规则。
+  // 设置当前检测目标（armor / green_tape / dot_matrix）；按目标选用 target_filter 规则。
   // 合法值且发生变化时清空 EKF/锁定；非法值打印错误并忽略。pipeline 在启动时调用一次。
   void set_target(const std::string& target);
   // 设置当前输入帧尺寸（整图面积用于 max_area_frac）；只在 predict 线程调用。

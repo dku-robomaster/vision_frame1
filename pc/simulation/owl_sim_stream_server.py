@@ -76,7 +76,7 @@ def read_exact(stream, n, allow_clean_eof=False):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Jetson 常驻 OWL-ViT 检测流服务（stdin/stdout 二进制协议）")
-    ap.add_argument("--target", choices=["armor", "black_rect", "dot_matrix"], default="armor",
+    ap.add_argument("--target", choices=["armor", "green_tape", "dot_matrix"], default="armor",
                     help="目标模式（默认 armor）")
     ap.add_argument("--conf", type=float, default=0.0,
                     help="精修置信度下限 0~1，低于它的目标不返回（默认 0.0 不筛）")

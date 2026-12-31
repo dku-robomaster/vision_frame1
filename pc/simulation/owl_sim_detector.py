@@ -76,12 +76,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="对仿真的渲染帧跑 OWL-ViT 检测，写 sim.py 的 dets.json")
     ap.add_argument("--frames", required=True, help="sim.py 渲染的帧目录（里面是 frame_000000.png ...）")
     ap.add_argument("--out", required=True, help="输出目录；写 <out>/dets.json")
-    ap.add_argument("--target", choices=["armor", "black_rect", "dot_matrix"], default="armor",
+    ap.add_argument("--target", choices=["armor", "green_tape", "dot_matrix"], default="armor",
                     help="目标模式（默认 armor）；仿真真值只有装甲板")
     ap.add_argument("--conf", type=float, default=0.0,
                     help="精修置信度下限 0~1，低于它的目标不写进 dets.json（默认 0.0 不筛）")
     ap.add_argument("--threshold", type=float, default=None,
-                    help="OWL 提案阈值，覆盖该模式的默认阈值（armor 0.085 / black_rect 0.080 / dot_matrix 0.045）")
+                    help="OWL 提案阈值，覆盖该模式的默认阈值（armor 0.085 / green_tape 0.020 / dot_matrix 0.045）")
     ap.add_argument("--engine", default="encoder_512_fp16.engine",
                     help="TensorRT 引擎路径；相对路径先按当前目录、再按本脚本目录找（默认 encoder_512_fp16.engine）")
     ap.add_argument("--subpixel", action="store_true",

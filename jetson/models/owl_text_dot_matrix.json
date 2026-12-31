@@ -3,8 +3,8 @@
   "mode": "dot_matrix",
   "model": "google/owlvit-base-patch32",
   "prompts": [
-    "a glowing LED panel showing a blue 3",
-    "a glowing red LED armor panel showing the number 3 with red lights"
+    "center badge colored led armor panel showing emitting a blue 3",
+    "a glowing bright red armor box with the number 3 in red lights"
   ],
   "thresholds": [
     0.05,
@@ -15,7 +15,7 @@
   "embed_layout": "row-major [Q,512]",
   "embed_dim": 512,
   "num_prompts": 2,
-  "embed_md5": "912f050e0903f4e19d3e286a3a3c25ec",
+  "embed_md5": "514be2697b75f2ad88973f7c0fc96953",
   "nms_iou": 0.55,
   "max_area_frac": 0.9,
   "min_box_px": 16,
@@ -23,5 +23,5 @@
   "max_targets": 6,
   "subpixel": false,
   "source": "model.prompts in E:\\robomaster\\视觉框架\\jetson\\config\\rm_config.yaml",
-  "created": "2026-12-31T10:02:54"
+  "created": "2026-12-31T10:34:30"
 }

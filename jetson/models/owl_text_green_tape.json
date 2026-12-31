@@ -1,19 +1,19 @@
 {
   "format": "rm_owl_text_embeds_v1",
-  "mode": "black_rect",
+  "mode": "green_tape",
   "model": "google/owlvit-base-patch32",
   "prompts": [
-    "Dark textured carbon paper taped onto a translucent sheet with green tape."
+    "a green tape board"
   ],
   "thresholds": [
-    0.08
+    0.02
   ],
-  "embed_file": "owl_text_black_rect.bin",
+  "embed_file": "owl_text_green_tape.bin",
   "embed_dtype": "float32",
   "embed_layout": "row-major [Q,512]",
   "embed_dim": 512,
   "num_prompts": 1,
-  "embed_md5": "c496df6f1699ff967a7b5f9e196e59fa",
+  "embed_md5": "86d878a908f59413328703c0e65e6ef4",
   "nms_iou": 0.55,
   "max_area_frac": 0.6,
   "min_box_px": 16,
@@ -21,5 +21,5 @@
   "max_targets": 6,
   "subpixel": false,
   "source": "model.prompts in E:\\robomaster\\视觉框架\\jetson\\config\\rm_config.yaml",
-  "created": "2026-12-31T10:02:54"
+  "created": "2026-12-31T10:25:58"
 }

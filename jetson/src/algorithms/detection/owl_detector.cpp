@@ -1,14 +1,15 @@
 // owl_detector.cpp —— OWL-ViT TensorRT 提案 + OpenCV 框内精修（主循环默认检测器）
 //
 // Python 参考实现在 owl/（Jetson ~/owlvit/）：owl_rt.py（预处理/TRT/解码）、
-// target_refiner.py（refine_in_box 的三条路径）、owl_targets.py（proposal 过滤/NMS）。
+// target_refiner.py（框内精修路径）、owl_targets.py（proposal 过滤/NMS）。
 // 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR）：
 //   · armor      ：灯条配对 + 灯条 B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
 //   · dot_matrix ：彩色高饱和面板轮廓（hint=dot_matrix 只走 _find_panel_scaled）；
-//   · black_rect ：暗矩形 Otsu 轮廓 + 内外对比度（hint=black_rect 只走 _find_dark_scaled）；
-//   非 armor 目标不做颜色分类，统一输出 6=BS（蓝方小装甲），conf=clamp(refine score)。
+//   · green_tape ：绿色电工胶带目标——全图绿色 mask → 连通域 → 凸包 4 点近似
+//                  （green_tape_detector.hpp 的 rm::green_tape::detect，不依赖 OWL 分数）；
+//   非 armor 目标不做颜色分类，统一输出 6=BS（蓝方小装甲），conf=clamp(refine/几何 score)。
 // 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin；每帧只把当前生效的一行送 OWL。
-// 组大小：armor / black_rect 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
+// 组大小：armor / green_tape 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
 // rm_pipeline 自动模式下由 detection 线程在提交新帧前同步切行；显式 --prompt-index 固定不切。
 //
 // 不依赖 contrib 模块，只用 OpenCV core/imgproc/imgcodecs/calib3d 的标准 API。
@@ -38,6 +39,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "green_tape_detector.hpp"
 
 namespace rm {
 namespace {
@@ -744,13 +746,13 @@ std::vector<RefinedArmor> refine_in_box_armor(const cv::Mat& frame_bgr,
   return kept;
 }
 
-// ------------------------------------------------------------------ dot_matrix / black_rect 精修
+// ------------------------------------------------------------------ dot_matrix 精修
 // 逐项移植 target_refiner.py 的快速路径（subpixel=false，默认与 Python fast 对齐）：
 //   · dot_matrix：hint=dot_matrix 只走 _find_panel_scaled 彩色高饱和面板路径；
-//   · black_rect：hint=black_rect 只走 _find_dark_scaled 暗矩形路径，强制 type=black_rect。
+//   · green_tape：不走框内精修，postprocess 直接调用 green_tape_detector.hpp 的全图颜色几何检出。
 // RM_OWL_SUBPIXEL=1 时同样可走可选亚像素精修（对应 Python subpixel=True 分支）。
 struct RefinedTarget {
-  std::string type;                     // "dot_matrix" / "black_rect"
+  std::string type;                     // "dot_matrix"
   std::array<cv::Point2f, 4> quad;      // TL, BL, BR, TR（原图像素）
   float score = 0.f;
   std::string method;
@@ -927,74 +929,6 @@ std::vector<PanelCand> find_panel_scaled(const cv::Mat& roi_bgr, int max_cands =
     out.push_back(pc);
     if (static_cast<int>(out.size()) >= max_cands) break;
   }
-  return out;
-}
-
-struct DarkCand {
-  double area = 0.0;
-  std::array<cv::Point2f, 4> quad{};
-};
-
-// 缩略 ROI 上找暗矩形（_find_dark_scaled）：Otsu 暗区 → 闭/开 → 凸包 → 4 点近似 → 边/长宽比筛选。
-std::vector<DarkCand> find_dark_scaled(const cv::Mat& roi_bgr, int max_cands = 3) {
-  std::vector<DarkCand> out;
-  const int h = roi_bgr.rows, w = roi_bgr.cols;
-  const double roi_area = static_cast<double>(h) * w;
-  cv::Mat bgr[3];
-  cv::split(roi_bgr, bgr);
-  cv::Mat V = cv::max(cv::max(bgr[0], bgr[1]), bgr[2]);
-  cv::Mat dark;
-  try {
-    cv::threshold(V, dark, 0, 255, cv::THRESH_BINARY_INV | cv::THRESH_OTSU);
-  } catch (const cv::Exception&) {
-    return out;
-  }
-  const int kc = (std::min(h, w) < 200) ? 3 : 5;
-  cv::morphologyEx(dark, dark, cv::MORPH_CLOSE, cv::Mat::ones(kc, kc, CV_8U));
-  cv::morphologyEx(dark, dark, cv::MORPH_OPEN, cv::Mat::ones(2, 2, CV_8U));
-  std::vector<std::vector<cv::Point>> cnts;
-  cv::findContours(dark, cnts, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-  static const double kEps[] = {0.02, 0.03, 0.045, 0.06, 0.08};
-  for (const auto& c : cnts) {
-    const double a = cv::contourArea(c);
-    if (a < std::max(30.0, 0.008 * roi_area) || a > 0.95 * roi_area) continue;
-    std::vector<cv::Point> hull;
-    cv::convexHull(c, hull);
-    const double peri = cv::arcLength(hull, true);
-    bool got = false;
-    std::array<cv::Point2f, 4> quad{};
-    for (double eps : kEps) {
-      std::vector<cv::Point> ap;
-      cv::approxPolyDP(hull, ap, eps * peri, true);
-      if (ap.size() == 4) {
-        for (int i = 0; i < 4; ++i) {
-          quad[i] = cv::Point2f(static_cast<float>(ap[i].x), static_cast<float>(ap[i].y));
-        }
-        got = true;
-        break;
-      }
-    }
-    if (!got || !is_convex(quad)) continue;
-    quad = order_quad_rm(quad);
-    float min_side = 1e30f, max_side = 0.f;
-    for (int i = 0; i < 4; ++i) {
-      const cv::Point2f d = quad[(i + 1) % 4] - quad[i];
-      const float len = std::sqrt(d.x * d.x + d.y * d.y);
-      min_side = std::min(min_side, len);
-      max_side = std::max(max_side, len);
-    }
-    if (static_cast<double>(min_side) < 4.0 ||
-        static_cast<double>(max_side) / std::max(1e-6, static_cast<double>(min_side)) > 14.0) {
-      continue;
-    }
-    DarkCand dc;
-    dc.area = a;
-    dc.quad = quad;
-    out.push_back(dc);
-  }
-  std::stable_sort(out.begin(), out.end(),
-                   [](const DarkCand& a, const DarkCand& b) { return a.area > b.area; });
-  if (static_cast<int>(out.size()) > max_cands) out.resize(static_cast<size_t>(max_cands));
   return out;
 }
 
@@ -1411,7 +1345,7 @@ bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
   return false;
 }
 
-// refine_in_box 的 dot_matrix（彩色面板）/ black_rect（暗矩形）路径（hint 专用，不互走）。
+// refine_in_box 的 dot_matrix（彩色面板）路径（hint 专用）。
 std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const float bbox[4],
                                                 const std::string& target, bool subpixel,
                                                 int max_out = 3) {
@@ -1519,136 +1453,6 @@ std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const 
     return out;
   }
 
-  if (target == "black_rect") {
-    std::vector<RefinedTarget> cands;
-    for (const auto& dc : find_dark_scaled(roi_s, 3)) {
-      const std::array<cv::Point2f, 4> quad_full = to_orig(dc.quad);
-      const auto bx = box_of_quad(quad_full);
-      const int px1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[0]) - 10.0)));
-      const int py1 = static_cast<int>(std::max(0.0, std::floor(static_cast<double>(bx[1]) - 10.0)));
-      const int px2 = static_cast<int>(std::min(static_cast<double>(W), std::ceil(static_cast<double>(bx[2]) + 10.0)));
-      const int py2 = static_cast<int>(std::min(static_cast<double>(H), std::ceil(static_cast<double>(bx[3]) + 10.0)));
-      if (px2 - px1 < 4 || py2 - py1 < 4) continue;
-      const cv::Mat patch = frame_bgr(cv::Rect(px1, py1, px2 - px1, py2 - py1));
-      cv::Mat gray;
-      cv::cvtColor(patch, gray, cv::COLOR_BGR2GRAY);
-      std::array<cv::Point2f, 4> ql;
-      for (int i = 0; i < 4; ++i) {
-        ql[i] = cv::Point2f(quad_full[i].x - static_cast<float>(px1),
-                            quad_full[i].y - static_cast<float>(py1));
-      }
-      std::array<cv::Point2f, 4> ref = ql;
-      if (subpixel) {
-        const float dark_radius = std::min(12.0f, std::max(3.5f, 1.8f / min_s));
-        ref = refine_quad_subpixel(gray, ql, dark_radius, 12, 2);
-      }
-      if (!is_convex(ref) || quad_area(ref) < 0.3 * quad_area(ql)) ref = ql;
-      std::array<cv::Point2f, 4> quad_ref = ref;
-      for (int i = 0; i < 4; ++i) {
-        quad_ref[i].x += static_cast<float>(px1);
-        quad_ref[i].y += static_cast<float>(py1);
-      }
-      // 合理性：占候选 ROI 的可见比例、接近矩形、不被候选框截断（图像边界裁掉不算）
-      const double area_full = quad_area(quad_ref);
-      if (area_full < 0.04 * static_cast<double>(rw) * rh ||
-          area_full > 0.75 * static_cast<double>(rw) * rh) {
-        continue;
-      }
-      float qmin = 1e30f, qmax = 0.f;
-      for (int i = 0; i < 4; ++i) {
-        const cv::Point2f d = quad_ref[(i + 1) % 4] - quad_ref[i];
-        const float len = std::sqrt(d.x * d.x + d.y * d.y);
-        qmin = std::min(qmin, len);
-        qmax = std::max(qmax, len);
-      }
-      if (static_cast<double>(qmin) < 12.0 ||
-          static_cast<double>(qmax) / std::max(1e-6, static_cast<double>(qmin)) > 6.0) {
-        continue;
-      }
-      const auto bxq = box_of_quad(quad_ref);
-      if ((ox > 0 && bxq[0] <= static_cast<float>(ox) + 2.0f) ||
-          (oy > 0 && bxq[1] <= static_cast<float>(oy) + 2.0f) ||
-          (ex < W && bxq[2] >= static_cast<float>(ex) - 2.0f) ||
-          (ey < H && bxq[3] >= static_cast<float>(ey) - 2.0f)) {
-        continue;
-      }
-      // 对比度在 ≤220px 缩略 patch 的 V 通道上算（内外均值差）
-      cv::Mat pb[3];
-      cv::split(patch, pb);
-      cv::Mat pv = cv::max(cv::max(pb[0], pb[1]), pb[2]);
-      const int ph = pv.rows, pw = pv.cols;
-      const double ms = std::min(1.0, 220.0 / static_cast<double>(std::max(ph, pw)));
-      cv::Mat pv_s;
-      std::array<cv::Point2f, 4> ref_s = ref;
-      if (ms < 1.0) {
-        const int nsw = std::max(16, round_even(pw * ms));
-        const int nsh = std::max(16, round_even(ph * ms));
-        cv::resize(pv, pv_s, cv::Size(nsw, nsh), 0, 0, cv::INTER_AREA);
-        for (int i = 0; i < 4; ++i) {
-          ref_s[i].x = ref[i].x * static_cast<float>(nsw) / static_cast<float>(pw);
-          ref_s[i].y = ref[i].y * static_cast<float>(nsh) / static_cast<float>(ph);
-        }
-      } else {
-        pv_s = pv;
-      }
-      cv::Mat mask = cv::Mat::zeros(pv_s.rows, pv_s.cols, CV_8U);
-      std::vector<cv::Point> mpts;
-      mpts.reserve(4);
-      for (int i = 0; i < 4; ++i) mpts.emplace_back(round_even(ref_s[i].x), round_even(ref_s[i].y));
-      const std::vector<std::vector<cv::Point>> mpoly = {mpts};
-      cv::fillPoly(mask, mpoly, cv::Scalar(1));
-      cv::Mat dilated;
-      cv::dilate(mask, dilated, cv::Mat::ones(7, 7, CV_8U));
-      double sum_in = 0.0, sum_out = 0.0;
-      long long n_in = 0, n_out = 0;
-      for (int y = 0; y < pv_s.rows; ++y) {
-        const uchar* vr = pv_s.ptr<uchar>(y);
-        const uchar* mr = mask.ptr<uchar>(y);
-        const uchar* dr = dilated.ptr<uchar>(y);
-        for (int x = 0; x < pv_s.cols; ++x) {
-          if (mr[x]) {
-            sum_in += static_cast<double>(vr[x]);
-            ++n_in;
-          } else if (dr[x]) {
-            sum_out += static_cast<double>(vr[x]);
-            ++n_out;
-          }
-        }
-      }
-      const double contrast = (n_out > 0 && n_in > 0)
-                                  ? (sum_out / static_cast<double>(n_out) -
-                                     sum_in / static_cast<double>(n_in))
-                                  : 0.0;
-      if (contrast < 12.0 || area_full > 0.75 * static_cast<double>(rw) * rh) continue;
-      RefinedTarget rt;
-      rt.type = "black_rect";
-      rt.quad = quad_ref;
-      rt.score = static_cast<float>(0.55 + 0.20 * std::max(0.0, std::min(1.0, contrast / 40.0)));
-      rt.method = "dark_contour+subpixel";
-      rt.contrast = static_cast<float>(contrast);
-      rt.area_px = static_cast<float>(area_full);
-      cands.push_back(rt);
-    }
-    std::stable_sort(cands.begin(), cands.end(),
-                     [](const RefinedTarget& a, const RefinedTarget& b) { return a.score > b.score; });
-    std::vector<RefinedTarget> kept;
-    for (auto& c : cands) {
-      if (c.score < 0.15f) continue;
-      const auto cb = box_of_quad(c.quad);
-      bool dup = false;
-      for (const auto& k : kept) {
-        const auto kb = box_of_quad(k.quad);
-        if (iou_bbox(cb.data(), kb.data()) > 0.28f ||
-            containment_bbox(cb.data(), kb.data()) > 0.70f) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) kept.push_back(std::move(c));
-      if (static_cast<int>(kept.size()) >= max_out) break;
-    }
-    return kept;
-  }
   return out;
 }
 
@@ -2300,20 +2104,20 @@ struct OwlDetector::Impl {
     }
     const std::string cfg_target = rcfg.get_string("model.prompt_mode", "");
     if (cfg_target.empty()) {
-      return fail("OWL 配置缺少 model.prompt_mode（armor / black_rect / dot_matrix）：" + yaml_path);
+      return fail("OWL 配置缺少 model.prompt_mode（armor / green_tape / dot_matrix）：" + yaml_path);
     }
     // 命令行 --target（pipeline/rm_infer/test 会设 RM_OWL_TARGET）优先于 YAML prompt_mode。
     const char* env_target = std::getenv("RM_OWL_TARGET");
     const std::string target = (env_target && *env_target) ? std::string(env_target) : cfg_target;
     auto is_target = [](const std::string& t) {
-      return t == "armor" || t == "black_rect" || t == "dot_matrix";
+      return t == "armor" || t == "green_tape" || t == "dot_matrix";
     };
     if (!is_target(target)) {
       return fail("检测目标非法：target=" + target + "（model.prompt_mode=" + cfg_target +
                   "，RM_OWL_TARGET=" + (env_target && *env_target ? std::string(env_target) : std::string("<unset>")) +
-                  "；只支持 armor / black_rect / dot_matrix）：" + yaml_path);
+                  "；只支持 armor / green_tape / dot_matrix）：" + yaml_path);
     }
-    // 2027 新方形 LED 点阵屏通道开关（armor / dot_matrix 各自独立；black_rect 不启用）。
+    // 2027 新方形 LED 点阵屏通道开关（armor / dot_matrix 各自独立；green_tape 不启用）。
     bool led_sq_cfg = true;
     {
       const std::string lkey = "target_filter.targets." + target + ".led_square";
@@ -2322,7 +2126,7 @@ struct OwlDetector::Impl {
     const std::string pkey = "model.prompts." + target;
     const cfg::Node* pnode = rcfg.get(pkey);
     if (!pnode || !pnode->is_list()) {
-      return fail(pkey + " 缺失或不是 YAML 列表（每个目标一组提示词，如 prompts.armor/prompts.black_rect/"
+      return fail(pkey + " 缺失或不是 YAML 列表（每个目标一组提示词，如 prompts.armor/prompts.green_tape/"
                   "prompts.dot_matrix）：" + yaml_path);
     }
     for (const auto& item : pnode->list) {
@@ -2330,7 +2134,7 @@ struct OwlDetector::Impl {
     }
     const std::vector<std::string> all_prompts = rcfg.get_strings(pkey);
     if (all_prompts.empty()) return fail(pkey + " 为空：" + yaml_path);
-    // 每个目标只对应固定条数：armor/black_rect 各 1 条，dot_matrix 2 条（0=Blue / 1=Red）。
+    // 每个目标只对应固定条数：armor/green_tape 各 1 条，dot_matrix 2 条（0=Blue / 1=Red）。
     const size_t expected_rows = (target == "dot_matrix") ? 2u : 1u;
     if (all_prompts.size() != expected_rows) {
       std::ostringstream os;
@@ -2390,15 +2194,20 @@ struct OwlDetector::Impl {
       return fail("OWL 文本配置无效：" + err);
     }
     // 2027 LED 方屏通道由 target_filter.targets.<armor|dot_matrix>.led_square 直接控制：
-    // 旧多词行已删除（armor/black_rect 各 1 条，dot_matrix 2 条颜色专用），不再按索引/文本门控。
+    // 旧多词行已删除（armor/green_tape 各 1 条，dot_matrix 2 条颜色专用），不再按索引/文本门控。
     led_square = led_sq_cfg && (target == "armor" || target == "dot_matrix");
     apply_state(std::move(st));
     std::cout << "  [owl] prompt_config=" << yaml_path << " target=" << prompt_mode
               << " mode=" << prompt_mode << " prompt_index=" << active_prompt
               << " prompt_total=" << prompt_total << " prompt_threshold=" << yaml_threshold
               << std::endl;
-    std::cout << "  [owl] prompt_selected=\"" << prompts[0] << "\" threshold=" << thresholds[0]
-              << "（实际取 max(它, DetectOptions.conf_thres)）" << std::endl;
+    std::cout << "  [owl] prompt_selected=\"" << prompts[0] << "\" threshold=" << thresholds[0];
+    if (target == "green_tape") {
+      std::cout << "（绿色几何路径不使用阈值，仅配置校验）";
+    } else {
+      std::cout << "（实际取 max(它, DetectOptions.conf_thres)）";
+    }
+    std::cout << std::endl;
     std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompt_total << "," << embed_dim
               << "] active_row=" << active_prompt << " md5=" << active_md5 << " meta=" << meta_path
               << " subpixel=" << (subpixel ? "true" : "false")
@@ -2583,6 +2392,34 @@ struct OwlDetector::Impl {
                                      const float* ce_h, const float* sh_h, const float* sc_h,
                                      const float* bx_h) {
     const int width = frame.cols, height = frame.rows;
+    // green_tape：绿色电工胶带目标走独立颜色几何路径（不依赖 OWL proposal/分数，不做颜色分类）。
+    if (prompt_mode == "green_tape") {
+      std::vector<Detection> dets;
+      auto cands = green_tape::detect(frame);
+      if (cands.empty()) return dets;
+      const auto& c = cands.front();   // 目标唯一：只取绿色面积最大的通过候选
+      Detection d;
+      d.class_id = kClassBlueSmall;
+      d.conf = std::max(0.f, std::min(1.f, c.score));
+      float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
+      for (int k = 0; k < 4; ++k) {
+        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.quad[k].x));
+        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.quad[k].y));
+        xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
+        ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
+      }
+      d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
+      if (std::getenv("RM_OWL_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "[owl][dbg] cand type=green_tape score=%.3f method=%s area=%.0f aspect=%.3f qfill=%.3f "
+                     "quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) -> class=%d(BS)\n",
+                     c.score, c.method.c_str(), c.area, c.aspect, c.qfill,
+                     d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
+                     d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y, kClassBlueSmall);
+      }
+      dets.push_back(d);
+      return dets;
+    }
     // focus.active：输入是原图里的一个方形 ROI，decode 得到的是 ROI 坐标，要加上偏移。
     const int src_w = focus.active ? focus.w : width;
     const int src_h = focus.active ? focus.h : height;
