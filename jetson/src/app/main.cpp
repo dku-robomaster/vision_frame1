@@ -115,8 +115,21 @@ int main(int argc, char** argv) {
   if (!cli_conf) conf = static_cast<float>(rcfg.get_double("model.conf_thres", conf));
 
   const rm::TeamColor ours = rm::parse_team_color(our_color);
-  std::printf("我方阵营：%s → 只保留敌方（%s）装甲板\n",
-              rm::team_color_name(ours), ours == rm::TeamColor::kRed ? "蓝" : "红");
+  // 颜色过滤只对 armor 生效；dot_matrix / green_tape 不做颜色分类，统一输出 BS，
+  // 颜色由 prompt 行 / 我方阵营决定，不按 class 颜色过滤。
+  const char* env_target = std::getenv("RM_OWL_TARGET");
+  const std::string y_prompt_mode = rcfg.get_string("model.prompt_mode", "dot_matrix");
+  const std::string effective_target =
+      !target_override.empty() ? target_override
+                               : ((env_target && *env_target) ? std::string(env_target)
+                                                              : y_prompt_mode);
+  const bool color_agnostic =
+      (effective_target == "dot_matrix" || effective_target == "green_tape");
+  std::printf("我方阵营：%s → %s\n", rm::team_color_name(ours),
+              color_agnostic
+                  ? "颜色无关目标（dot_matrix / green_tape），不按 class 颜色过滤"
+                  : (ours == rm::TeamColor::kRed ? "只保留敌方（蓝）装甲板"
+                                                 : "只保留敌方（红）装甲板"));
 
   std::cout << "[1/3] 加载 engine: " << engine << std::endl;
   auto module = rm::make_default_detector();
@@ -190,7 +203,8 @@ int main(int argc, char** argv) {
 
     int enemy = 0;
     for (auto& d : dets) {
-      if (!d.is_enemy(ours)) continue;          // 打自己人是要出事的
+      // armor：打自己人是要出事的；dot_matrix / green_tape 颜色无关（统一 BS），不过滤
+      if (!color_agnostic && !d.is_enemy(ours)) continue;
       ++enemy;
       if (shown < 10) {
         std::printf("  帧%4d  %-3s conf %.3f  框 [%.1f, %.1f, %.1f, %.1f]\n",
