@@ -1213,5 +1213,5 @@
     "calib_467_20261231_112034.png"
   ],
   "time": "20270101_102247",
-  "note": "Re-filtered the existing 930 images and fitted with dx=25.8333 / dy=26.2667 mm (measured). 586 views used: 297 mid + 165 far + 124 early-batch inliers (early-batch err<=0.8 under the mid-batch initial K); 344 early-batch images were outliers and excluded. GPU bundle adjustment (PyTorch/CUDA) with a centred principal-point prior; fx/fy=+0.66%, centre dev (-0.2,+0.5) px, RMS 0.242 px. Pose spread is inflated by 0.46-5.26 m distance span and planar-PnP ambiguity, not by reprojection error."
+  "note": "Re-filtered the existing 930 images and fitted with dx=25.8333 / dy=26.2667 mm (measured). 586 views used: 297 mid + 165 far + 124 early-batch inliers (early-batch err<=0.8 under the mid-batch initial K); 344 early-batch images were outliers and excluded. GPU bundle adjustment (PyTorch/CUDA) with a centred principal-point prior; fx/fy=+0.66%, centre dev (-0.2,+0.5) px; final reprojection RMS 0.239 px (rms_px; solver reported 0.242 px). Pose spread is inflated by 0.46-5.26 m distance span and planar-PnP ambiguity, not by reprojection error."
 }
