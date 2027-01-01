@@ -415,11 +415,11 @@ TargetDecision Aimer::step(const std::vector<Detection>& dets, uint64_t ts_ms) {
   TargetDecision out;
   out.omega_deg = ekf_.initialized() ? ekf_.phi_rate_deg_per_s() : 0.f;
 
-  // ---- ① 转观测：armor 只要敌方颜色；dot_matrix / green_tape 颜色无关，跳过颜色过滤 ----
-  // dot_matrix / green_tape 不做颜色分类，检测器统一输出 BS(class 6)，颜色由 prompt 行 /
-  // 我方阵营决定；按 class 颜色过滤会在我方蓝时把红屏 / 绿胶带当成同色丢掉。
-  const bool color_agnostic =
-      (cfg_.target == "dot_matrix" || cfg_.target == "green_tape");
+  // ---- ① 转观测：armor / dot_matrix 只要敌方颜色；仅 green_tape 颜色无关，跳过颜色过滤 ----
+  // armor：蓝 BS(6) / 红 RS(13)。dot_matrix：按 LED 颜色分类，蓝屏 BS(6) / 红屏 RS(13)。
+  // 两者都按 class 颜色与所选阵营 is_enemy 过滤（我方红打蓝 BS，我方蓝打红 RS；错配色被滤掉）。
+  // green_tape 不做颜色分类，固定输出 BS(6)、与红蓝无关，只有它跳过 is_enemy。
+  const bool color_agnostic = (cfg_.target == "green_tape");
   std::vector<MeasArmor> ms;
   for (const auto& d : dets) {
     if (!color_agnostic && !d.is_enemy(cfg_.ours)) continue;

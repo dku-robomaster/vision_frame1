@@ -370,13 +370,13 @@ model:
                             # 两者阈值（0.060/0.050）都高于 0.04；green_tape 走纯颜色几何检出，不受该阈值影响
                             # （thresholds.green_tape=0.020 仅作 OWL 配置/元数据校验，不参与几何判定）
   nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_<target>.json（默认 0.55）
-  num_classes: 14           # 类别编号仍按 types.h：0..13；OWL 只输出 6=BS（蓝）/ 13=RS（红，仅 armor 颜色分类）
+  num_classes: 14           # 类别编号仍按 types.h：0..13；armor 蓝 BS(6)/红 RS(13)；dot_matrix 按 LED 颜色：蓝屏 BS(6)/红屏 RS(13)；green_tape 固定 BS(6)
   # ── OWL 检测目标与提示词（每帧只挂载当前生效的一行；改完 YAML 需重启程序生效，不热加载）──
   # 三个检测目标（每个目标只对应固定条数的 prompt，加载时严格校验行数）：
   #   armor      装甲板（灯条配对 / LED 方框兜底 + B−R 颜色分类：蓝 6=BS / 红 13=RS）：1 条，row 0
   #   green_tape 绿色电工胶带目标（贴旧装甲板；全图绿色 mask 几何检出，不依赖 OWL 分数，不做颜色分类，
   #              输出 6=BS；⚠ 只允许 --mode test）：1 条，row 0
-  #   dot_matrix 点阵屏/LED 面板（不做颜色分类，输出 6=BS）：恰好 2 条
+  #   dot_matrix 点阵屏/LED 面板（按 LED 颜色分类：蓝屏 6=BS / 红屏 13=RS；LED 方框路径取实测主导色，旧面板路径回退当前提示词行；完整管线按 class 颜色与所选阵营 is_enemy 过滤/映射）：恰好 2 条
   #              row 0 = 蓝方屏 Blue LED  prompt（我方红方时检测敌方蓝方用）
   #              row 1 = 红方屏 Red  LED  prompt（我方蓝方时检测敌方红方用）
   # 命令行 --target 覆盖 prompt_mode；--prompt-index N / RM_OWL_PROMPT_INDEX 显式固定行（dot_matrix

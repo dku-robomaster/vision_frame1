@@ -6,10 +6,14 @@
 //      逐提示词阈值 + argmax → 反 letterbox 回原图 → 跨提示词 IoU 0.55 NMS，取前 4 个候选框；
 //   3) 每个候选框内按当前目标精修（移植 owl/target_refiner.py）：
 //        armor      — 灯条配对 + 灯条颜色分类：蓝 → 6（BS），红 → 13（RS），未知丢弃；
-//        dot_matrix — 彩色高饱和面板（_find_panel_scaled），不做颜色分类 → 6（BS）；
+//        dot_matrix — 按 LED 颜色分类：蓝屏 → 6（BS），红屏 → 13（RS）。暗底 LED 方屏走
+//                     led_square+contour（含断环兜底），颜色取方框内实测主导色；旧的彩色高饱和
+//                     面板（_find_panel_scaled）不带颜色时回退到当前生效提示词行
+//                     （row 0=Blue → BS，row 1=Red → RS）；
 //        green_tape — 绿色电工胶带目标：不走框内精修，也不依赖 OWL 分数；postprocess 直接调用
 //                     green_tape_detector.hpp 的全图绿色 mask → 连通域 → 凸包 4 点近似，取绿色
-//                     面积最大的 1 个候选，不做颜色分类 → 6（BS），conf=clamp(几何 score 0.80~1.0)；
+//                     面积最大的 1 个候选，不做颜色分类，固定 → 6（BS）（与红蓝无关），
+//                     conf=clamp(几何 score 0.80~1.0)；
 //   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine score)。
 //
 // 检测目标 target ∈ {armor, green_tape, dot_matrix}：

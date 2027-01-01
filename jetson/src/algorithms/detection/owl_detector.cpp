@@ -4,10 +4,14 @@
 // target_refiner.py（框内精修路径）、owl_targets.py（proposal 过滤/NMS）。
 // 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR）：
 //   · armor      ：灯条配对 + 灯条 B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
-//   · dot_matrix ：彩色高饱和面板轮廓（hint=dot_matrix 只走 _find_panel_scaled）；
+//   · dot_matrix ：按 LED 颜色分类 → 蓝屏 6=BS / 红屏 13=RS。暗底 LED 方屏走
+//                  led_square+contour（含断环兜底），颜色取方框内实测主导色；
+//                  旧的彩色高饱和面板路径（_find_panel_scaled）不带颜色，回退到当前
+//                  生效提示词行（row 0=Blue → BS，row 1=Red → RS）；
 //   · green_tape ：绿色电工胶带目标——全图绿色 mask → 连通域 → 凸包 4 点近似
-//                  （green_tape_detector.hpp 的 rm::green_tape::detect，不依赖 OWL 分数）；
-//   非 armor 目标不做颜色分类，统一输出 6=BS（蓝方小装甲），conf=clamp(refine/几何 score)。
+//                  （green_tape_detector.hpp 的 rm::green_tape::detect，不依赖 OWL 分数），
+//                  不做颜色分类，固定输出 6=BS（与红蓝无关）；
+//   conf=clamp(refine/几何 score)。
 // 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin；每帧只把当前生效的一行送 OWL。
 // 组大小：armor / green_tape 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
 // rm_pipeline 自动模式下由 detection 线程在提交新帧前同步切行；显式 --prompt-index 固定不切。
@@ -748,7 +752,9 @@ std::vector<RefinedArmor> refine_in_box_armor(const cv::Mat& frame_bgr,
 
 // ------------------------------------------------------------------ dot_matrix 精修
 // 逐项移植 target_refiner.py 的快速路径（subpixel=false，默认与 Python fast 对齐）：
-//   · dot_matrix：hint=dot_matrix 只走 _find_panel_scaled 彩色高饱和面板路径；
+//   · dot_matrix：先走 _find_panel_scaled 彩色高饱和面板路径（不带颜色信息，输出时回退
+//                 当前提示词行）；返回空时走 LED 方框路径（refine_led_square_in_box，含断环兜底，
+//                 带方框内实测主导色 led_color：蓝屏 BS(6)/红屏 RS(13)）；
 //   · green_tape：不走框内精修，postprocess 直接调用 green_tape_detector.hpp 的全图颜色几何检出。
 // RM_OWL_SUBPIXEL=1 时同样可走可选亚像素精修（对应 Python subpixel=True 分支）。
 struct RefinedTarget {
@@ -758,6 +764,7 @@ struct RefinedTarget {
   std::string method;
   float contrast = 0.f;
   float area_px = 0.f;
+  int led_color = 0;                    // LED 方框路径实测主导色：1=蓝 2=红；0=旧面板路径未带颜色
 };
 
 // 任意顺序 4 点 → [TL, BL, BR, TR]（对应 target_refiner.order_quad_rm）。
@@ -940,7 +947,7 @@ std::vector<PanelCand> find_panel_scaled(const cv::Mat& roi_bgr, int max_cands =
 // 同一提示词分数 0.15~0.35、框正好落在屏上。因此流程是：
 //   高亮蓝/红 LED 方形候选（颜色+结构初筛，排除蓝箱/红桶等实心塑料）
 //   → 聚焦 ROI（只裁候选附近一小块）→ OWL 语义确认 → LED 方框精修
-//   → armor 颜色分类（BS/RS）/ dot_matrix 统一 BS → PnP → target_filter。
+//   → armor 颜色分类（BS/RS）/ dot_matrix 按 LED 颜色分类（蓝屏 BS / 红屏 RS）→ PnP → target_filter。
 struct LedSquareCand {
   float box[4] = {0.f, 0.f, 0.f, 0.f};   // 原图 bbox
   float area = 0.f;                      // 颜色连通域面积
@@ -1442,6 +1449,7 @@ std::vector<RefinedTarget> refine_in_box_target(const cv::Mat& frame_bgr, const 
         rt.score = sc;
         rt.method = "led_square+contour";
         rt.area_px = static_cast<float>(quad_area(q));
+        rt.led_color = lc;
         out.push_back(rt);
       }
     }
@@ -2488,6 +2496,7 @@ struct OwlDetector::Impl {
           c.score = r.score;
           c.method = std::move(r.method);
           c.contrast = r.contrast;
+          c.led_color = r.led_color;
           c.prop_score = p.score;
           c.prop_label = p.label;
           cands.push_back(std::move(c));
@@ -2544,13 +2553,31 @@ struct OwlDetector::Impl {
         }
         if (col == LightColor::kUnknown) continue;
         class_id = (col == LightColor::kBlue) ? kClassBlueSmall : kClassRedSmall;
-      } else if (dbg) {
-        std::fprintf(stderr,
-                     "[owl][dbg] cand type=%s score=%.3f prop=%.3f(label=%d) method=%s contrast=%.1f quad="
-                     "(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) -> class=%d(BS)\n",
-                     c.type.c_str(), c.score, c.prop_score, c.prop_label, c.method.c_str(),
-                     c.contrast, c.quad[0].x, c.quad[0].y, c.quad[1].x, c.quad[1].y,
-                     c.quad[2].x, c.quad[2].y, c.quad[3].x, c.quad[3].y, kClassBlueSmall);
+      } else {
+        // dot_matrix（green_tape 已在函数开头返回）：按 LED 颜色分类，蓝屏 BS(6) / 红屏 RS(13)。
+        // led_color 来自 LED 方框精修的实测主导色（1=蓝 2=红）；旧彩色高饱和面板路径不带颜色
+        // （led_color=0）时回退到当前生效提示词行：row 0=Blue → BS，row 1=Red → RS。
+        LightColor col = LightColor::kUnknown;
+        const char* col_src = "led";
+        if (c.led_color == 1) {
+          col = LightColor::kBlue;
+        } else if (c.led_color == 2) {
+          col = LightColor::kRed;
+        } else {
+          col = (active_prompt == 1) ? LightColor::kRed : LightColor::kBlue;
+          col_src = "prompt_row";
+        }
+        class_id = (col == LightColor::kBlue) ? kClassBlueSmall : kClassRedSmall;
+        if (dbg) {
+          std::fprintf(stderr,
+                       "[owl][dbg] cand type=%s score=%.3f prop=%.3f(label=%d) method=%s contrast=%.1f quad="
+                       "(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) led_color=%d color_src=%s "
+                       "active_row=%d -> class=%d(%s)\n",
+                       c.type.c_str(), c.score, c.prop_score, c.prop_label, c.method.c_str(),
+                       c.contrast, c.quad[0].x, c.quad[0].y, c.quad[1].x, c.quad[1].y,
+                       c.quad[2].x, c.quad[2].y, c.quad[3].x, c.quad[3].y, c.led_color, col_src,
+                       active_prompt, class_id, kClassNames[class_id]);
+        }
       }
       Detection d;
       d.class_id = class_id;

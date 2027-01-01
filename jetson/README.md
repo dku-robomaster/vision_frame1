@@ -42,9 +42,9 @@ sudo ip link set can0 up type can bitrate 1000000
 
 | `--target` | 检测对象 | 输出类别 |
 | --- | --- | --- |
-| `dot_matrix`（默认） | 点阵屏 / LED 面板（含 2027 年方形 LED 点阵屏） | `BS`（蓝方小装甲，`class_id=6`） |
-| `green_tape` | 绿色电工胶带目标，尺寸与老装甲板相同（132×54 mm） | `BS`（蓝方小装甲，`class_id=6`）；**只允许 `--mode test`** |
-| `armor` | 装甲板（含 2027 年方形 LED 点阵装甲板） | 按颜色分类：蓝 `BS(6)` / 红 `RS(13)` |
+| `dot_matrix`（默认） | 点阵屏 / LED 面板（含 2027 年方形 LED 点阵屏） | 按 LED 颜色分类：蓝屏 `BS(6)` / 红屏 `RS(13)`；完整管线按 class 颜色与所选阵营过滤（我方红打蓝 BS，我方蓝打红 RS） |
+| `green_tape` | 绿色电工胶带目标，尺寸与老装甲板相同（132×54 mm） | 不做颜色分类，颜色无关，固定 `BS`（蓝方小装甲，`class_id=6`）；**只允许 `--mode test`** |
+| `armor` | 装甲板（含 2027 年方形 LED 点阵装甲板） | 按颜色分类：蓝 `BS(6)` / 红 `RS(13)` / 未知丢弃 |
 
 `green_tape` 搭配其他模式会在启动前报错退出（非零），不会打开相机。示例：`./run_camera.sh ./build/rm_pipeline --camera --mode test --target green_tape --seconds 0`；`armor` 可跑比赛模式，`--mode competition --target armor`。
 

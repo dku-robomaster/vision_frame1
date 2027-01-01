@@ -26,9 +26,11 @@
 // 运行期阵营与配置：
 //   电控 ec_to_vision.self_color（0=红 1=蓝）由 io 线程写入原子变量 g_our_color；
 //   predict 线程每帧 aimer.set_ours(cur_ours)，并在送 Aimer 前只保留敌方检测
-//   （同色/未知颜色不进 PnP/EKF/云台）；overlay 也只画敌方框。以上颜色过滤只针对 armor。
-//   dot_matrix / green_tape 不做颜色分类、检测器统一输出 BS(class 6)，整条管线不按
-//   class 颜色过滤：predict 全部送入 Aimer（Aimer::step 内同样跳过 is_enemy），overlay 画全部框/角点。
+//   （同色/未知颜色不进 PnP/EKF/云台）；overlay 也只画敌方框。
+//   armor 蓝 BS(6)/红 RS(13)，未知丢弃；dot_matrix 按 LED 颜色分类，蓝屏 BS(6)/红屏 RS(13)，
+//   与 armor 一样按 class 颜色与所选阵营 is_enemy 过滤/映射板号（我方红打蓝 BS，我方蓝打红 RS；
+//   Aimer::step 内同样执行 is_enemy）。只有 green_tape 不做颜色分类、固定 BS(6) 且颜色无关：
+//   predict 全部送入 Aimer，overlay 画全部框/角点。
 //   --our-color 显式指定时固定阵营（测试/bench 用），不再被电控改写。
 //   dot_matrix 自动提示词：未显式给 --prompt-index / RM_OWL_PROMPT_INDEX 时，detection 线程
 //   在提交每帧前读取 g_our_color，我方红→敌方蓝→row 0 (Blue prompt)，我方蓝→敌方红→row 1
@@ -277,9 +279,9 @@ int main(int argc, char** argv) {
               << "（有效值：armor / green_tape / dot_matrix）" << std::endl;
     return 2;
   }
-  // 颜色无关目标：不做颜色分类，统一输出 BS(class 6)，不按 class 颜色过滤。
-  const bool color_agnostic_target =
-      (effective_target == "dot_matrix" || effective_target == "green_tape");
+  // 仅 green_tape 颜色无关：不做颜色分类，固定输出 BS(class 6)，不按 class 颜色过滤。
+  // armor 与 dot_matrix 都按 class 颜色 + 所选阵营过滤（dot_matrix 蓝屏 BS(6)/红屏 RS(13)）。
+  const bool color_agnostic_target = (effective_target == "green_tape");
   const size_t group_size = effective_target == "armor"
                                 ? y_prompts_armor.size()
                                 : (effective_target == "green_tape" ? y_prompts_green.size()
@@ -431,7 +433,7 @@ int main(int argc, char** argv) {
   std::printf("我方阵营：%s → %s（%s）\n",
               rm::team_color_name(acfg.ours),
               color_agnostic_target
-                  ? "颜色无关目标（dot_matrix/green_tape）不按 class 颜色过滤，全部送入解算"
+                  ? "颜色无关目标（green_tape）不做颜色分类，固定 BS(6)，全部送入解算"
                   : (acfg.ours == rm::TeamColor::kRed ? "只保留敌方（蓝）装甲板"
                                                       : "只保留敌方（红）装甲板"),
               our_color_forced ? "--our-color 固定，忽略电控 self_color"
@@ -890,7 +892,7 @@ int main(int argc, char** argv) {
       const rm::TeamColor cur_ours =
           static_cast<rm::TeamColor>(g_our_color.load());
       for (const auto& d : dm.dets) {
-        // armor 只画敌方；dot_matrix/green_tape 颜色无关（统一 BS），全部画框 + 四红角点 + 类别名
+        // armor / dot_matrix 只画敌方（按 class 颜色与阵营）；只有 green_tape 颜色无关，全部画框 + 四红角点 + 类别名
         if (!color_agnostic_target && !d.is_enemy(cur_ours)) continue;
         ++enemy_total;
         cv::rectangle(canvas, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
@@ -1023,8 +1025,8 @@ int main(int argc, char** argv) {
       }
       // armor：只把敌方检测送进 Aimer（在 PnP/EKF 之前显式过滤）：
       // 我方同色与未知颜色的检测完全不进 PnP/EKF，也就不会产生云台/开火指令。
-      // dot_matrix / green_tape：颜色无关（统一输出 BS），不按 class 颜色过滤，全部送入
-      // （Aimer::step 内对这两类同样跳过 is_enemy）。
+      // dot_matrix：蓝屏 BS(6)/红屏 RS(13)，与 armor 一样只把敌方检测送入（Aimer::step 内同样 is_enemy）。
+      // 只有 green_tape 颜色无关（固定 BS(6)），不按 class 颜色过滤，全部送入。
       std::vector<rm::Detection> enemy_dets;
       enemy_dets.reserve(dm.dets.size());
       for (const auto& d : dm.dets) {
@@ -1064,8 +1066,9 @@ int main(int argc, char** argv) {
         }
         // 类别 → 板号：armor 模型类别是 B1..B5,BO,BS,R1..R5,RO,RS；
         // 敌方那一组的类别序号 +1 就是板号（BO/BS = 大装甲/英雄，算 6/7）。
-        // 颜色无关目标（dot_matrix/green_tape）统一输出 BS(6)，与阵营无关 → 板号 7（小装甲）。
-        if (color_agnostic_target) {
+        // green_tape 颜色无关、固定 BS(6)，与阵营无关 → 板号 7（小装甲）；
+        // armor 与 dot_matrix 走下方敌方基址映射（我方红打蓝: BS 6 → 7；我方蓝打红: RS 13 → 13-7+1 = 7）。
+        if (effective_target == "green_tape") {
           cmd.target_id = (dec.class_id >= 0 && dec.class_id < 7)
                               ? static_cast<uint8_t>(dec.class_id + 1)
                               : static_cast<uint8_t>(255);
