@@ -572,6 +572,26 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"extrinsics.z_off", "枪口偏移 z m", true},
       {"extrinsics.pitch_off_deg", "枪口俯仰偏置 deg", true},
       {"extrinsics.yaw_off_deg", "枪口偏航偏置 deg", true},
+      // ---- 裁判/图传相机（C 板 assist_to_ec 那路的内参 + 相机→裁判相机外参）----
+      // 全部是占位默认值：外参单位旋转/零平移，内参 1280×720、fx=fy=700、cx=640、cy=360、畸变 0。
+      {"referee_camera.calibrated", "裁判相机内参+外参标定过没有（只作记录，不改投影路径；默认 false）", true},
+      {"referee_camera.img_w", "裁判/图传画面宽 px（默认占位 1280）", true},
+      {"referee_camera.img_h", "裁判/图传画面高 px（默认占位 720）", true},
+      {"referee_camera.fx", "裁判相机焦距 x px（默认占位 700）", true},
+      {"referee_camera.fy", "裁判相机焦距 y px（默认占位 700）", true},
+      {"referee_camera.cx", "裁判相机主点 x px（默认占位 640）", true},
+      {"referee_camera.cy", "裁判相机主点 y px（默认占位 360）", true},
+      {"referee_camera.k1", "裁判相机径向畸变 k1（默认占位 0）", true},
+      {"referee_camera.k2", "裁判相机径向畸变 k2（默认占位 0）", true},
+      {"referee_camera.p1", "裁判相机切向畸变 p1（默认占位 0）", true},
+      {"referee_camera.p2", "裁判相机切向畸变 p2（默认占位 0）", true},
+      {"referee_camera.k3", "裁判相机径向畸变 k3（默认占位 0）", true},
+      {"referee_camera.x_off", "裁判相机光心在我们相机系 x 的偏移 m（x 右；默认占位 0）", true},
+      {"referee_camera.y_off", "裁判相机光心在我们相机系 y 的偏移 m（y 下；默认占位 0）", true},
+      {"referee_camera.z_off", "裁判相机光心在我们相机系 z 的偏移 m（z 前；默认占位 0）", true},
+      {"referee_camera.yaw_off_deg", "裁判相机相对我们相机向右偏航 deg（默认占位 0）", true},
+      {"referee_camera.pitch_off_deg", "裁判相机相对我们相机向上抬 deg（默认占位 0）", true},
+      {"referee_camera.roll_off_deg", "裁判相机相对我们相机绕光轴顺时针滚 deg（默认占位 0）", true},
       // ---- 弹道 ----
       {"ballistics.v0", "初速 m/s（裁判系统没给弹速时的默认值 22）", true},
       {"ballistics.k1", "阻力系数 1/m", true},
@@ -618,6 +638,11 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"camera_motion.vel_x", "兜底：相机平动速度 x（相机系 m/s）", true},
       {"camera_motion.vel_y", "兜底：相机平动速度 y（相机系 m/s）", true},
       {"camera_motion.vel_z", "兜底：相机平动速度 z（相机系 m/s）", true},
+      {"camera_motion.angular_compensation", "云台转动（相机角速度）补偿子开关", true},
+      {"camera_motion.gun_rate_alpha", "云台角速度差分低通系数 (0,1]", true},
+      {"camera_motion.gun_rate_max_deg_s", "云台角速度估计限幅 deg/s", true},
+      {"camera_motion.ec_timeout_ms", "电控帧超过此时长 ms 角速度按 0", true},
+      {"camera_motion.angle_jump_deg", "gun 角相邻帧跳变阈值 deg，超过按 0", true},
       // ---- 运行模式 ----
       {"runtime.mode", "test/competition/bench", true},
       // ---- 管线 ----

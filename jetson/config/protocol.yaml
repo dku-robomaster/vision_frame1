@@ -344,35 +344,35 @@ frames:
       - name: aim_px_x
         type: f32
         unit: px
-        desc: 绿环（建议命中点）像素 x
+        desc: 绿环（建议命中点）像素 x。所在画面由 px_frame 指明（0=视觉相机 1440×1080；1=裁判/图传相机，按 referee_camera 段投影）
       - name: aim_px_y
         type: f32
         unit: px
-        desc: 绿环像素 y
+        desc: 绿环像素 y（画面同 px_frame）
       - name: drop_px_x
         type: f32
         unit: px
-        desc: 十字（当前炮口落点）像素 x
+        desc: 红十字（当前炮口方向的弹道落点，含 extrinsics 相机→枪口外参）像素 x（画面同 px_frame）
       - name: drop_px_y
         type: f32
         unit: px
-        desc: 十字像素 y
+        desc: 红十字像素 y（画面同 px_frame）
       - name: target_px_x
         type: f32
         unit: px
-        desc: 预测命中点像素 x
+        desc: 目标（预测命中位置）像素 x（画面同 px_frame）
       - name: target_px_y
         type: f32
         unit: px
-        desc: 预测命中点像素 y
+        desc: 目标（预测命中位置）像素 y（画面同 px_frame）
       - name: img_w
         type: u16
         unit: px
-        desc: 这些坐标对应的图像宽度（操作手端要知道按什么比例缩放）
+        desc: 这些坐标对应的图像宽度 px（操作手端要知道按什么比例缩放）。px_frame=1 时发 referee_camera.img_w（默认占位 1280），不是工业相机帧宽
       - name: img_h
         type: u16
         unit: px
-        desc: 图像高度
+        desc: 图像高度 px。px_frame=1 时发 referee_camera.img_h（默认占位 720）
       - name: flight_ms
         type: f32
         unit: ms
@@ -388,7 +388,7 @@ frames:
       - name: px_frame
         type: u8
         unit: ''
-        desc: 上面那三个像素坐标在哪台相机的画面坐标系里。0=视觉相机（工业相机 1440×1080，现在发的就是这个）；1=图传相机（官方 720P，做完双目外参标定才用）。两台相机位置不同，要把标记画在图传画面上得先用「视觉相机→图传相机」的相对位姿 + 图传相机内参把点投影过去。标定没做前只能发 0，标好改发 1，操作手端按这一位换算法；尺寸看 img_w/img_h
+        desc: 上面那三个像素坐标在哪台相机的画面坐标系里。0=视觉相机（工业相机原图，1440×1080，内参与 PC 叠加同一套，旧行为）；1=裁判/图传相机（当前固定发 1）：同一个相机系 3D 标记点先经 rm_config.yaml 的 referee_camera 段「相机→裁判相机」外参旋转/平移，再用裁判相机内参投影到裁判画面，img_w/img_h 发 referee_camera.img_w/img_h。相机→枪口外参（extrinsics）只决定红十字/绿环的 3D 落点，不用于这一步投影。未标定时（referee_camera.calibrated=false）仍发 1，但用占位默认值（外参单位旋转/零平移，内参 1280×720、fx=fy=700、cx=640、cy=360），此时像素坐标不对应真实图传画面；标定后只替换 referee_camera.* 数值。操作手端按这一位选叠加画面
       # ── VER 3 追加（加在末尾）────────────────────────────────────
       - name: will_hit
         type: u8

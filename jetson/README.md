@@ -1,6 +1,6 @@
 # jetson
 
-Jetson 上的 C++ 实时视觉主程序：相机取帧、OWL-ViT + OpenCV 检测、PnP/EKF、弹道/目标解算，以及 C 板通信。
+Jetson 上的 C++ 实时视觉主程序：相机取帧、OpenCV 几何检测（`armor` 仍走 OWL-ViT + OpenCV）、PnP/EKF、弹道/目标解算，以及 C 板通信。
 
 ## 目录
 - [编译与运行](#编译与运行)
@@ -52,13 +52,13 @@ sudo ip link set can0 up type can bitrate 1000000
 
 ## 检测目标与提示词
 
-检测器 `OwlDetector`（`src/algorithms/detection/owl_detector.cpp`）：`armor` / `dot_matrix` 用 OWL-ViT 出候选框，再用 OpenCV 在框内精修；`green_tape` 不走 OWL 评分，由 `include/green_tape_detector.hpp` 的 `rm::green_tape::detect()` 做纯颜色几何全图检出（HSV 绿色 mask + 轮廓四边形门槛，只取绿色面积最大的 1 个候选，conf≈0.80~1.00，输出 BS）。目标、提示词和阈值都在 `config/rm_config.yaml` 的 `model` 段：
+检测器 `OwlDetector`（`src/algorithms/detection/owl_detector.cpp`）：`armor` 仍用 OWL-ViT 出候选框 + OpenCV 框内精修；`dot_matrix` 改由 `include/led_square_detector.hpp` 做纯 OpenCV 检测（中阈值蓝/红颜色候选 → LED 结构初筛 → 凸包边线 TLS 拟合，亚像素四角；按实测 LED 颜色输出蓝屏 BS(6)/红屏 RS(13)，每色最多 1 个），加载与每帧检测都不再需要 TensorRT engine、不跑 OWL 推理；`green_tape` 由 `include/green_tape_detector.hpp` 的 `rm::green_tape::detect()` 做纯 HSV 绿色几何检出（四边形门槛 + 粘连胶带卷剥离 + 凸包边线亚像素拟合，固定输出 1 个 BS，conf≈0.80~1.00），同样不跑 OWL。`dot_matrix`/`green_tape` 的 `prompt`/`prompts`/`thresholds`/embedding 只保留配置与元数据校验。目标、提示词和阈值都在 `config/rm_config.yaml` 的 `model` 段：
 
 - `prompt_mode` / `prompt`：默认检测目标（当前 `dot_matrix`，`--target` 可覆盖）与当前目标挂载的提示词行（0 开始，改完重启）。
-- `thresholds.<target>`：各目标阈值，armor 0.060 / green_tape 0.020（仅配置/元数据校验，不参与判定） / dot_matrix 0.050；armor / dot_matrix 实际阈值 = max(它, `model.conf_thres`=0.04)。
-- `prompts.<target>`：三套模型 `owl_text_armor` / `owl_text_green_tape` / `owl_text_dot_matrix`（`.bin/.json` 行与列表一一对应）。`armor` 1 条：`a glowing robot vehicle in a competition`；`green_tape` 1 条：`a green tape board`；`dot_matrix` 2 条：row0 Blue（我方红→敌方蓝）`center badge colored led armor panel showing emitting a blue 3`，row1 Red（我方蓝→敌方红）`a glowing bright red armor box with the number 3 in red lights`，运行中按我方阵营自动切行，`--prompt-index 0/1` 显式固定。
+- `thresholds.<target>`：各目标阈值，armor 0.060（实际阈值 = max(它, `model.conf_thres`=0.04)）；green_tape 0.020 / dot_matrix 0.050 仅作配置/元数据校验，不参与几何判定（纯 OpenCV 路径的 conf 为几何质量分，dot_matrix 不低于 0.44）。
+- `prompts.<target>`：三套模型 `owl_text_armor` / `owl_text_green_tape` / `owl_text_dot_matrix`（`.bin/.json` 行与列表一一对应，加载时照旧校验）。`armor` 1 条提示词真正送 OWL；`green_tape` 1 条、`dot_matrix` 2 条（row0 Blue / row1 Red）只保留兼容校验；`--prompt-index 0/1` / 阵营切行仍可调用 `set_active_prompt_row()`，但不影响 `dot_matrix` 纯几何检出颜色。
 
-2027 年方形 LED 点阵屏在 5 m 抽帧里只有约 35×30 px，整图送 512 的 OWL 只剩约 13 px，分数极低。`target_filter.targets.<armor|dot_matrix>.led_square: true` 开启 LED 聚焦通道：高亮蓝/红 LED 颜色候选 → 选最大候选裁 4× ROI（≥112 px）→ OWL → LED 方框精修；严格候选为空时走 relaxed fallback，精修轮廓因过曝断环时用框内颜色像素外接方形兜底。`dot_matrix` 与 `armor` 都以原精修路径优先，返回空时走 LED 方框路径。PC（RTX 3060 + HF OWL-ViT 512，PC 512 C++ refine 真命中口径）复现 2027 官方 216 帧：蓝 106/106=100%（错配红帧 7/110，额外蓝集 `newarmor_out/frames` 101/101）、红 110/110=100%（错配蓝帧 31/106，额外红集 `frames_red3` 99/99）；Jetson 真机 TensorRT 以板端结果为准。改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json，`./set_prompt.sh --show` 查看当前配置。
+2027 年方形 LED 点阵屏的 `dot_matrix` 纯 OpenCV 路径：中阈值蓝/红 mask 找候选（蓝 B≥150/B−G≥40/B−R≥60；红 R≥150/R−G≥40/R−B≥60），按过曝亮芯/亮度方差/内圈饱和度排除实心塑料；候选 ROI 内重建 mask → 凸包 → 边线 TLS 拟合取亚像素四角，并按凸包 IoU、边缘密度、填充率、过曝占比等拒真（中阈值全空时走宽松阈值兜底）。`armor` 的 `led_square` 通道仍保留旧 OWL 聚焦 + LED 精修路径。WSL 纯 OpenCV 切片（1440×810，单线程）实测 `dot_matrix`：官方蓝 106/106、红 110/110（同色命中、0 错色），额外蓝 `newarmor_out/frames` 101/101、额外红 `frames_red3` 99/99，150 张绿色胶带场景负样本 0 误检；`green_tape`：150/150 命中、216 张官方帧负样本 0 误检；检测均值约 4.2~5.1 ms/帧（PC 切片），Jetson 真机耗时以板端为准。改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json。
 
 ## 误检过滤
 
@@ -103,7 +103,9 @@ sudo systemctl start rm-vision
 
 PC 看调试画面（Jetson 发到 `transport.debug.udp_host`，当前 `10.203.1.81`，端口 `5600`）：`python pc\monitor\viewer.py --udp 5600`，加 `--record` 录像。
 
-单帧上限 `transport.debug.image_max_bytes: 30000`，超限自动降 JPEG 质量/缩图。目标解算结果由预测线程直接发 `vision_to_ec`（无 MPC）：`yaw_deg/pitch_deg` 为位置控制目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 为角速度参考。
+单帧上限 `transport.debug.image_max_bytes: 30000`，超限自动降 JPEG 质量/缩图。目标解算结果由预测线程直接发 `vision_to_ec`（无 MPC）：`yaw_deg/pitch_deg` 为位置控制目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 为角速度参考。控制帧按 `transport.ec.tx_hz: 100` 限速（100 Hz，`should_send` 取整节拍 10 ms，每拍取最新解算结果；解算未更新时零阶保持重发最新目标，超过 `min(100 ms, timeout_ms)` 无新解算则发 `valid=0` 心跳）；操作手提示帧 `assist_to_ec` 按 `transport.ec.assist_hz: 20` 限速（20 Hz，50 ms 节拍，在官方 0x0310 的 50 Hz 上限内）。
+
+两路辅助投影分开：PC 叠加（工业相机原图）的红十字/绿环用 `extrinsics` 相机→枪口外参（弹道从枪口出发、沿枪管方向；默认全 0 = 旧同轴行为）；C 板 `assist_to_ec` 的像素用 `referee_camera` 段（裁判/图传相机内参 + 相机→裁判相机外参）投影，`px_frame=1`、`img_w/img_h=referee_camera.img_w/img_h`。`referee_camera` 默认是占位值（单位旋转/零平移、1280×720 占位内参，`calibrated: false`），未标定也按占位值投影；标定方法见 `pc\calib\docs\采图指南--外参.md`。
 
 ## 更多文档
 

@@ -41,11 +41,15 @@ bool AngleSolver::load(const cfg::Config& c) {
   cfg_.cam_vel_x = c.get_double("camera_motion.vel_x", cfg_.cam_vel_x);
   cfg_.cam_vel_y = c.get_double("camera_motion.vel_y", cfg_.cam_vel_y);
   cfg_.cam_vel_z = c.get_double("camera_motion.vel_z", cfg_.cam_vel_z);
+  // 转动补偿子开关（角速度本身由 pipeline io 线程从 gun_yaw/pitch 差分估计后写入）
+  cfg_.angular_compensation =
+      c.get_bool("camera_motion.angular_compensation", cfg_.angular_compensation);
   std::printf("[solver] 弹道：v0=%.1f m/s, k1=%.2e /m, 延迟 v=%.0f c=%.0f s=%.0f solve=%.0f ms\n",
               cfg_.ball.v0, cfg_.ball.k1, cfg_.ball.vision_delay_ms, cfg_.ball.comm_delay_ms,
               cfg_.ball.shoot_delay_ms, cfg_.solve_delay_ms);
-  std::printf("[solver] 自运动补偿：%s（兜底速度 %.2f, %.2f, %.2f m/s）\n",
+  std::printf("[solver] 自运动补偿：%s（含转动补偿 %s；兜底速度 %.2f, %.2f, %.2f m/s）\n",
               cfg_.self_motion_enable ? "开" : "关",
+              cfg_.angular_compensation ? "开" : "关",
               cfg_.cam_vel_x, cfg_.cam_vel_y, cfg_.cam_vel_z);
   return true;
 }

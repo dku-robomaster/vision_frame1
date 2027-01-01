@@ -61,6 +61,7 @@
 #include "angle_solver.hpp"
 #include "assist.hpp"
 #include "config.hpp"
+#include "gun_rate_estimator.hpp"
 #include "messages.hpp"
 #include "runtime.hpp"
 #include "transport.hpp"
@@ -98,12 +99,23 @@ std::atomic<bool> g_self_color_warned{false};
 std::atomic<float> g_cam_vx{0.f};   // 相机/枪口实际平动速度（相机系，m/s）
 std::atomic<float> g_cam_vy{0.f};
 std::atomic<float> g_cam_vz{0.f};
+// 云台/相机角速度估计（rad/s，相机系：x=pitch 抬头正，y=yaw 右正）。
+// 由 io 线程对 gun_yaw_deg/gun_pitch_deg 到达时刻差分 + 低通得到；预测线程读。
+std::atomic<float> g_gun_rate_x{0.f};
+std::atomic<float> g_gun_rate_y{0.f};
+// 最近一次收到 ec_to_vision 的视觉时钟时刻（ms）；角速度新鲜度判断用。
+std::atomic<double> g_ec_last_rx_ms{-1.0};
 // 收到过有效的电控数据没有
 std::atomic<bool> g_ec_data_valid{false};
 // 辅助瞄准标记的像素坐标（overlay 线程算完写、io 线程读）
 std::atomic<float> g_mark_aim[2] = {{0.f}, {0.f}};
 std::atomic<float> g_mark_drop[2] = {{0.f}, {0.f}};
 std::atomic<float> g_mark_tgt[2] = {{0.f}, {0.f}};
+// 裁判/图传相机画面里的三个像素坐标（overlay 线程用裁判外参+内参投影后写，io 线程读，
+// 填进 assist_to_ec 的 px_frame=1 那一版）。默认 -1 = 还没投过/投不到画面。
+std::atomic<float> g_ref_aim[2] = {{-1.f}, {-1.f}};
+std::atomic<float> g_ref_drop[2] = {{-1.f}, {-1.f}};
+std::atomic<float> g_ref_tgt[2] = {{-1.f}, {-1.f}};
 std::atomic<float> g_last_flight_ms{0.f};
 // 标记是否算出来了（没有目标/还没算过时为 false）。
 // io 线程发 assist 帧时用它：valid=1 但坐标还是 0 的话，
@@ -390,6 +402,12 @@ int main(int argc, char** argv) {
   // io 线程收到电控的帧后更新 g_chassis_*，解算线程在这里读。
   // 电控还没回传时，就用配置里的兜底值（默认 0 = 当作"相机不动"）。
   const bool cam_motion_valid = rcfg.get_bool("camera_motion.valid", false);
+  // 云台角速度估计/转动补偿参数（gun_yaw/pitch 差分见 io 线程）
+  const bool angular_compensation = rcfg.get_bool("camera_motion.angular_compensation", false);
+  const double gun_rate_alpha = rcfg.get_double("camera_motion.gun_rate_alpha", 0.5);
+  const double gun_rate_max_deg_s = rcfg.get_double("camera_motion.gun_rate_max_deg_s", 720.0);
+  const double gun_rate_ec_timeout_ms = rcfg.get_double("camera_motion.ec_timeout_ms", 250.0);
+  const double gun_rate_angle_jump_deg = rcfg.get_double("camera_motion.angle_jump_deg", 45.0);
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
   // 检测器（OWL-ViT）也读统一配置：把当前 --config 路径经 RM_OWL_CONFIG 交给它，
@@ -447,6 +465,50 @@ int main(int argc, char** argv) {
   rm::AngleSolver solver;
   solver.load(rcfg);
   const rm::SolverConfig scfg = solver.config();
+  // 相机→枪口外参：辅助投影（红十字/绿环）的弹道起点和枪管方向都用它。
+  // 全 0（默认）= 旧版"枪口与相机同轴"；填了外参就生效，不看 gun_camera_coaxial。
+  rm::MuzzleExtrinsics muzzle_extr;
+  muzzle_extr.x = scfg.x_off;
+  muzzle_extr.y = scfg.y_off;
+  muzzle_extr.z = scfg.z_off;
+  muzzle_extr.yaw_deg = scfg.yaw_off_deg;
+  muzzle_extr.pitch_deg = scfg.pitch_off_deg;
+
+  // 裁判/图传相机（C 板 assist_to_ec 那路）：内参 + 相机→裁判相机外参。
+  // 没有标定数据时用配置里的占位值（单位旋转、零平移、1280×720 占位内参），
+  // 仍然走裁判相机投影并 px_frame=1；calibrated 只用于日志提示，不改变投影路径。
+  rm::RefereeCameraConfig refcfg;
+  refcfg.calibrated = rcfg.get_bool("referee_camera.calibrated", refcfg.calibrated);
+  refcfg.img_w = rcfg.get_int("referee_camera.img_w", refcfg.img_w);
+  refcfg.img_h = rcfg.get_int("referee_camera.img_h", refcfg.img_h);
+  refcfg.fx = rcfg.get_double("referee_camera.fx", refcfg.fx);
+  refcfg.fy = rcfg.get_double("referee_camera.fy", refcfg.fy);
+  refcfg.cx = rcfg.get_double("referee_camera.cx", refcfg.cx);
+  refcfg.cy = rcfg.get_double("referee_camera.cy", refcfg.cy);
+  refcfg.k1 = rcfg.get_double("referee_camera.k1", refcfg.k1);
+  refcfg.k2 = rcfg.get_double("referee_camera.k2", refcfg.k2);
+  refcfg.p1 = rcfg.get_double("referee_camera.p1", refcfg.p1);
+  refcfg.p2 = rcfg.get_double("referee_camera.p2", refcfg.p2);
+  refcfg.k3 = rcfg.get_double("referee_camera.k3", refcfg.k3);
+  refcfg.x_off = rcfg.get_double("referee_camera.x_off", refcfg.x_off);
+  refcfg.y_off = rcfg.get_double("referee_camera.y_off", refcfg.y_off);
+  refcfg.z_off = rcfg.get_double("referee_camera.z_off", refcfg.z_off);
+  refcfg.yaw_off_deg = rcfg.get_double("referee_camera.yaw_off_deg", refcfg.yaw_off_deg);
+  refcfg.pitch_off_deg = rcfg.get_double("referee_camera.pitch_off_deg", refcfg.pitch_off_deg);
+  refcfg.roll_off_deg = rcfg.get_double("referee_camera.roll_off_deg", refcfg.roll_off_deg);
+  if (!refcfg.calibrated) {
+    std::printf("[referee_cam] ⚠ calibrated=false：用占位外参（单位旋转/零平移）和占位内参"
+                "（%dx%d fx=%.1f fy=%.1f cx=%.1f cy=%.1f）投影，assist_to_ec.px_frame=1；"
+                "标定后填 referee_camera.* 再改 calibrated: true\n",
+                refcfg.img_w, refcfg.img_h, refcfg.fx, refcfg.fy, refcfg.cx, refcfg.cy);
+  } else {
+    std::printf("[referee_cam] calibrated=true：%dx%d fx=%.1f fy=%.1f cx=%.1f cy=%.1f，"
+                "C=(%.3f, %.3f, %.3f) m，yaw=%.2f° pitch=%.2f° roll=%.2f°，"
+                "assist_to_ec.px_frame=1\n",
+                refcfg.img_w, refcfg.img_h, refcfg.fx, refcfg.fy, refcfg.cx, refcfg.cy,
+                refcfg.x_off, refcfg.y_off, refcfg.z_off, refcfg.yaw_off_deg,
+                refcfg.pitch_off_deg, refcfg.roll_off_deg);
+  }
 
   // 相机参数
   const rm::CameraConfig camcfg = rm::load_camera_config(rcfg);
@@ -862,6 +924,19 @@ int main(int argc, char** argv) {
       }
       out = cv::Point(static_cast<int>(px), static_cast<int>(py));
     };
+    // 裁判/图传相机那一路的像素：同一个相机系 3D 点先经 referee_camera 外参
+    // 变到裁判相机系，再用裁判内参投到裁判画面（与上面 project() 完全分开）。
+    // 只写原子量给 io 线程组 assist_to_ec，不在这张工业相机画布上画。
+    auto project_ref = [&](const double pc[3], std::atomic<float> (&dst)[2]) {
+      double px = 0, py = 0;
+      if (rm::project_to_referee_pixel(pc, refcfg, &px, &py)) {
+        dst[0].store(static_cast<float>(px));
+        dst[1].store(static_cast<float>(py));
+      } else {
+        dst[0].store(-1.f);   // 投不到裁判画面（在相机后方/失败）→ 负坐标，操作手端不画
+        dst[1].store(-1.f);
+      }
+    };
     while (g_running) {
       rm::DetsMsg dm;
       try {
@@ -914,12 +989,13 @@ int main(int argc, char** argv) {
         const double cur_yaw = cur_cmd.yaw * 0.01745329;
         const double cur_pitch = cur_cmd.pitch * 0.01745329;
         const auto marks = rm::compute_marks(cur_yaw, cur_pitch, am.sol_yaw,
-                                             am.sol_pitch, am.tgt_cam, scfg.ball);
+                                             am.sol_pitch, am.tgt_cam, scfg.ball, muzzle_extr);
         cv::Point pc;
         // 目标（预测命中位置）投到画面的像素——给操作手提示用
         project(am.tgt_cam, pc);
         g_mark_tgt[0].store(static_cast<float>(pc.x));
         g_mark_tgt[1].store(static_cast<float>(pc.y));
+        project_ref(am.tgt_cam, g_ref_tgt);   // 裁判相机画面里的目标像素
         g_last_flight_ms.store(static_cast<float>(marks.flight_s * 1000.0));
         // 三个标记算出来了（下面逐项投影，至少有一个能用）
         g_marks_valid.store(marks.has_cross || marks.has_ring);
@@ -927,6 +1003,7 @@ int main(int argc, char** argv) {
           project(marks.cross_p, pc);
           g_mark_drop[0].store(static_cast<float>(pc.x));
           g_mark_drop[1].store(static_cast<float>(pc.y));
+          project_ref(marks.cross_p, g_ref_drop);   // 裁判相机画面里的红十字
           cv::line(canvas, cv::Point(pc.x - 10, pc.y), cv::Point(pc.x + 10, pc.y),
                    cv::Scalar(0, 0, 255), 2);
           cv::line(canvas, cv::Point(pc.x, pc.y - 10), cv::Point(pc.x, pc.y + 10),
@@ -939,6 +1016,7 @@ int main(int argc, char** argv) {
           project(marks.ring_p, pc);
           g_mark_aim[0].store(static_cast<float>(pc.x));
           g_mark_aim[1].store(static_cast<float>(pc.y));
+          project_ref(marks.ring_p, g_ref_aim);   // 裁判相机画面里的绿环
           cv::circle(canvas, pc, 9, cv::Scalar(0, 255, 0), 2);
           cv::putText(canvas, "hit", cv::Point(pc.x + 12, pc.y - 8),
                       cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 0), 1);
@@ -1022,6 +1100,21 @@ int main(int argc, char** argv) {
         solver.config().cam_vel_x = g_cam_vx.load();
         solver.config().cam_vel_y = g_cam_vy.load();
         solver.config().cam_vel_z = g_cam_vz.load();
+      }
+      // 云台转动 = 相机转动（相机与云台/枪口刚体安装）：只在 EC 帧新鲜时用，
+      // 过期按 0 处理（不拿最后一份角速度继续外推转动）。
+      {
+        const double ec_age_ms = t0 - g_ec_last_rx_ms.load();
+        const bool rate_fresh = g_ec_data_valid.load() && ec_age_ms >= 0.0 &&
+                                ec_age_ms <= gun_rate_ec_timeout_ms;
+        solver.config().angular_compensation = angular_compensation;
+        if (angular_compensation && rate_fresh) {
+          solver.config().cam_rate_x = g_gun_rate_x.load();
+          solver.config().cam_rate_y = g_gun_rate_y.load();
+        } else {
+          solver.config().cam_rate_x = 0.0;
+          solver.config().cam_rate_y = 0.0;
+        }
       }
       // armor：只把敌方检测送进 Aimer（在 PnP/EKF 之前显式过滤）：
       // 我方同色与未知颜色的检测完全不进 PnP/EKF，也就不会产生云台/开火指令。
@@ -1122,15 +1215,19 @@ int main(int argc, char** argv) {
     // 电控回传的真实云台角（gun_yaw_deg / gun_pitch_deg），用来判“当前姿态开火会不会中”
     double last_ec_rx_ms = -1.0;
     float gun_yaw_deg = 0.f, gun_pitch_deg = 0.f;
+    // 云台角速度估计（gun_yaw_deg/gun_pitch_deg 到达时刻差分 + 低通）
+    rm::GunRateEstimator gun_rate({gun_rate_alpha, gun_rate_max_deg_s,
+                                   gun_rate_ec_timeout_ms, gun_rate_angle_jump_deg});
     const rm::tx::Schema* v2e = schemas.count("vision_to_ec") ? &schemas["vision_to_ec"] : nullptr;
     const rm::tx::Schema* e2v = schemas.count("ec_to_vision") ? &schemas["ec_to_vision"] : nullptr;
     const rm::tx::Schema* ast = schemas.count("assist_to_ec") ? &schemas["assist_to_ec"] : nullptr;
     uint16_t seq = 0;
     uint16_t aseq = 0;
     double next_assist_ms = 0.0;   // 下次允许发提示帧的时刻（累加，保证频率准）
-    // mode 0（OFF）安全心跳：不给 C 板任何目标/云台指令，只让 C 板知道视觉在线。
+    // 无目标心跳：不给 C 板任何目标/云台指令，只让 C 板知道视觉在线。
     // 角速度/状态/有效位全 0；yaw/pitch 填最近一次电控回传的真实云台角，避免任何潜在跳变。
-    auto fill_safe_heartbeat = [&](uint16_t s) {
+    // mode 由调用方指定：OFF 固定 0，非 OFF 目标过期时回显当前档位 cur_mode。
+    auto fill_heartbeat = [&](uint16_t s, uint8_t mode) {
       v.yaw_deg = gun_yaw_deg;
       v.pitch_deg = gun_pitch_deg;
       v.yaw_rate_deg_s = 0.f;
@@ -1138,13 +1235,15 @@ int main(int argc, char** argv) {
       v.distance = 0.f;
       v.omega_deg_s = 0.f;
       v.valid = 0;
-      v.mode = 0;
+      v.mode = mode;
       v.target_id = 255;
       v.flags = 0;
       v.seq = s;
       v.ts_ms = static_cast<uint32_t>(now_ms());
       v.fire_ready = 0;
     };
+    // mode 0（OFF）安全心跳（保持原语义：mode=0、yaw/pitch=gun 角，其余全 0）
+    auto fill_safe_heartbeat = [&](uint16_t s) { fill_heartbeat(s, 0); };
     // 实际发送成功的 vision_to_ec 帧计入统计（含 mode 0 心跳），用于核对 tx_hz 上限下
     // 的真实组帧/发送节奏（CAN/file/serial 都一样；should_send 拒绝或 send 失败不计）。
     auto record_v2e_tx = [&]() {
@@ -1167,6 +1266,16 @@ int main(int argc, char** argv) {
                      (unsigned long long)can_send_fail_total);
       }
     };
+    // 目标过期阈值：超过这么久没有新的 TargetCmd 就不再重发旧目标，改发 valid=0 心跳。
+    // 取 min(100 ms, transport.ec.timeout_ms)：100 ms 约等于 30 fps 下 3 帧的解算间隔，
+    // 足够跨过正常抖动，又不让陈旧目标保持太久；timeout_ms 配得更小时跟随配置。
+    const double cmd_stale_ms = (ec_lc.timeout_ms > 0 && ec_lc.timeout_ms < 100)
+                                    ? static_cast<double>(ec_lc.timeout_ms)
+                                    : 100.0;
+    rm::TargetCmd cmd;              // 最新一条 TargetCmd（无新解算时零阶保持重发）
+    bool have_cmd = false;          // 是否收到过 cmd
+    double cmd_rx_ms = 0.0;         // 最近一次收到新 cmd 的本机时刻
+    bool cmd_sub_stopped = false;   // 发布线程已结束：不再等，按过期阈值发心跳
     while (g_running) {
       // 1) 先收电控的回复（不阻塞）
       while (ec_ch && e2v) {
@@ -1203,49 +1312,66 @@ int main(int argc, char** argv) {
         g_cam_vy.store(msg.cam_vy);
         g_cam_vz.store(msg.cam_vz);
         g_ec_data_valid.store(true);
-        last_ec_rx_ms = now_ms();
+        const double ec_rx_ms = now_ms();
+        last_ec_rx_ms = ec_rx_ms;
+        g_ec_last_rx_ms.store(ec_rx_ms);
         gun_yaw_deg = msg.gun_yaw_deg;
         gun_pitch_deg = msg.gun_pitch_deg;
+        // 云台角速度：到达时刻差分 + 低通；断档/角度跳变时本次及低通状态都按 0。
+        gun_rate.update(msg.gun_yaw_deg, msg.gun_pitch_deg, ec_rx_ms);
+        g_gun_rate_x.store(static_cast<float>(gun_rate.pitch_rate_dps() * 0.017453292519943295));
+        g_gun_rate_y.store(static_cast<float>(gun_rate.yaw_rate_dps() * 0.017453292519943295));
       }
       // 本拍生效的档位：收完 ec 帧后取 C 板回传的实际值（0=OFF 1=ASSIST 2=AUTO）
       const int cur_mode = g_ec_mode.load();
-      // 2) 等云台指令
-      rm::TargetCmd cmd;
-      try {
-        cmd = sub.pop_for(20);
-      } catch (const umt::MessageError_Stopped&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        continue;
-      } catch (const umt::MessageError_Timeout&) {
-        // mode 0（OFF）下心跳不依赖 cmd：没有新解算结果也按 tx_hz 发安全心跳
-        if (cur_mode == 0 && ec_ch && v2e &&
-            ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
-          fill_safe_heartbeat(++seq);
-          const bool ok = ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
-          if (ok) record_v2e_tx();
-          note_can_send(ok);
+      // 2) 短等云台指令：只等 1 ms（远小于 100 Hz 的 10 ms 节拍），有新 cmd 立即更新
+      //    “最新 cmd”；等不到不跳过本拍，后面的发送/统计/提示帧照常走。
+      if (!cmd_sub_stopped) {
+        try {
+          cmd = sub.pop_for(1);
+          have_cmd = true;
+          cmd_rx_ms = now_ms();
+        } catch (const umt::MessageError_Stopped&) {
+          cmd_sub_stopped = true;   // 发布线程停了：保留最后 cmd 直到过期，然后心跳
+        } catch (const umt::MessageError_Timeout&) {
+          // 没有新解算结果：沿用最新 cmd，是否重发由下面的过期检查决定
+        } catch (const rm::TargetCmd&) {
+          // 队列里混入的不是 TargetCmd，忽略
+        } catch (const std::exception& e) {
+          std::cerr << "[io] 退出：" << e.what() << std::endl;
+          break;
         }
-        continue;
-      } catch (const rm::TargetCmd&) {
-        continue;
-      } catch (const std::exception& e) {
-        std::cerr << "[io] 退出：" << e.what() << std::endl;
-        break;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
-      if (st_io.count == 0) st_io.t_first_ms = now_ms();
-      st_io.t_last_ms = now_ms();
+      const double io_now = now_ms();
+      // 过期判定：从未收到 cmd，或距上次新 cmd 超过阈值 → 归零最新 cmd。
+      // 归零后控制帧走 valid=0 心跳，assist_to_ec 的 valid/will_hit 也随之变 0，
+      // 不把陈旧目标/辅助标记继续发出去。
+      const bool cmd_stale = !have_cmd || (io_now - cmd_rx_ms > cmd_stale_ms);
+      if (cmd_stale) cmd = rm::TargetCmd();
+      // io 统计的是循环次数（短轮询节拍）；真实发送频率看 tx_v2e_ok / lat_tx_gap
+      if (st_io.count == 0) st_io.t_first_ms = io_now;
+      st_io.t_last_ms = io_now;
       ++st_io.count;
       // 刷新最近一次解算结果（不阻塞；没有新结果就沿用上一帧）
       try { am = sub_assist.pop_for(1); have_am = true; } catch (const std::exception&) {}
-      // 3) 组帧发送
-      if (ec_ch && v2e && ec_ch->should_send(static_cast<uint64_t>(now_ms()))) {
+      // 3) 组帧发送：每个循环都按 tx_hz 节拍尝试发一次，不再只在收到新 cmd 时发。
+      //    有新 cmd 用最新值；没有新 cmd（pop 超时）零阶保持重发最新 cmd；
+      //    OFF 发原安全心跳；非 OFF 且 cmd 已过期发 valid=0 心跳（回显当前档位、
+      //    yaw/pitch 用最近电控回传的 gun 角，避免云台跳回 0°）。
+      if (ec_ch && v2e && ec_ch->should_send(static_cast<uint64_t>(io_now))) {
         if (cur_mode == 0) {
           // mode 0（OFF）：不向 C 板输出目标、不发云台指令，只发安全心跳。
           // 检测/解算线程仍在跑，但结果在这里被门控掉（suppressed）。
           fill_safe_heartbeat(++seq);
+        } else if (cmd_stale) {
+          // 非 OFF 但没有新鲜 cmd：不重发陈旧目标，发 valid=0 心跳
+          fill_heartbeat(++seq, static_cast<uint8_t>(cur_mode));
         } else {
           // 视觉始终按位置控下发：yaw/pitch 是解算出来的绝对目标角（电控自己闭环）；
           // 同时把同一解的目标角速度填进 rate 字段，供电控参考/前馈，不再置 0。
+          // 字段按最新 cmd 填（无新 cmd 时即零阶保持重发）；ts_ms 刷新为本次发送时刻。
           v.yaw_deg = cmd.yaw;
           v.pitch_deg = cmd.pitch;
           v.yaw_rate_deg_s = cmd.yaw_rate_deg;
@@ -1261,7 +1387,7 @@ int main(int argc, char** argv) {
           v.target_id = cmd.target_id;
           v.flags = cmd.gray_flag ? 1 : 0;
           v.seq = ++seq;
-          v.ts_ms = static_cast<uint32_t>(cmd.ts);
+          v.ts_ms = static_cast<uint32_t>(io_now);
         }
         const bool ok = ec_ch->send(v2e->cmd(), rm::tx::encode_v2e(*v2e, v));
         if (ok) record_v2e_tx();
@@ -1291,19 +1417,22 @@ int main(int argc, char** argv) {
           a.flight_ms = g_last_flight_ms.load();
           a.yaw_deg = cmd.yaw;
           a.pitch_deg = cmd.pitch;
-          // 用实际帧尺寸（离线视频不等于配置里的分辨率）
-          a.img_w = static_cast<uint16_t>(g_frame_w.load() > 0 ? g_frame_w.load() : cam_w);
-          a.img_h = static_cast<uint16_t>(g_frame_h.load() > 0 ? g_frame_h.load() : cam_h);
-          a.aim_px[0] = g_mark_aim[0].load();
-          a.aim_px[1] = g_mark_aim[1].load();
-          a.drop_px[0] = g_mark_drop[0].load();
-          a.drop_px[1] = g_mark_drop[1].load();
-          a.target_px[0] = g_mark_tgt[0].load();
-          a.target_px[1] = g_mark_tgt[1].load();
-          // 坐标在视觉相机系里（1440×1080）。
-          // 等做完「视觉相机→图传相机」的双目外参标定，就能把 3D 点投影到
-          // 图传相机（720P）再发，这里改成 1、img_w/h 换成图传分辨率。
-          a.px_frame = 0;
+          // ── 裁判/图传相机画面坐标（px_frame=1）──
+          // overlay 线程把三个相机系 3D 点（目标预测命中点 / 绿环 / 红十字）经
+          // referee_camera 段的「相机→裁判相机」外参 + 裁判相机内参投影后写 g_ref_*。
+          // img_w/h 是裁判相机分辨率（默认占位 1280×720），不是我们工业相机的帧尺寸。
+          // PC 叠加那条路（g_mark_*，工业相机内参）与这里无关。
+          a.img_w = static_cast<uint16_t>(refcfg.img_w);
+          a.img_h = static_cast<uint16_t>(refcfg.img_h);
+          a.aim_px[0] = g_ref_aim[0].load();
+          a.aim_px[1] = g_ref_aim[1].load();
+          a.drop_px[0] = g_ref_drop[0].load();
+          a.drop_px[1] = g_ref_drop[1].load();
+          a.target_px[0] = g_ref_tgt[0].load();
+          a.target_px[1] = g_ref_tgt[1].load();
+          // 1 = 坐标在裁判/图传相机画面坐标系里（按 referee_camera.* 投影）。
+          // 未标定时也是 1：发的是占位外参/内参算出来的坐标，标定后只换数值。
+          a.px_frame = 1;
           // will_hit：按当前实际云台姿态，此刻开火会不会命中。
           //   当前角优先用电控回传的真实云台角（300 ms 内新鲜），没有就退回到
           //   视觉当前下发的指令角；目标解算结果同样要新鲜（≤300 ms）。
@@ -1330,8 +1459,9 @@ int main(int argc, char** argv) {
           note_can_send(ok);
         }
       }
-      if (st_io.count - last_print >= 30) {
-        last_print = st_io.count;
+      // 打印节流按实际发送成功帧数（io 循环现在是 ~2 ms 的短轮询，不能按循环数节流）
+      if (tx_v2e_ok - last_print >= 30) {
+        last_print = tx_v2e_ok;
         if (cur_mode != 0 && cmd.shoot_flag) {   // mode 0 不输出目标，本地也别报"开火"
           std::printf("[io] TargetCmd  yaw %+7.2f°  pitch %+6.2f°  dist %.2f m  开火\n",
                       cmd.yaw, cmd.pitch, cmd.distance);
@@ -1395,7 +1525,8 @@ int main(int argc, char** argv) {
         f.armor_cam[1] = am.tgt_cam[1];
         f.armor_cam[2] = am.tgt_cam[2];
         const auto marks = rm::compute_marks(cur.yaw * 0.01745329, cur.pitch * 0.01745329,
-                                             am.sol_yaw, am.sol_pitch, am.tgt_cam, scfg.ball);
+                                             am.sol_yaw, am.sol_pitch, am.tgt_cam, scfg.ball,
+                                             muzzle_extr);
         double px = 0, py = 0;
         if (marks.has_cross &&
             dbg_proj(marks.cross_p, &px, &py)) {

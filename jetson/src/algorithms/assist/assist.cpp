@@ -8,6 +8,10 @@
 #include <vector>
 
 namespace rm {
+namespace {
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kDegToRad = kPi / 180.0;
+}  // namespace
 
 void dir_world(double yaw, double pitch, double out[3]) {
   const double cp = std::cos(pitch);
@@ -42,9 +46,13 @@ void world_to_cam(double yaw_c, double pitch_c, const double dir_w[3], double ou
 
 bool simulate_to_plane(const double dir_cam[3], const double g_cam[3], double z_plane,
                        const BallisticsConfig& cfg, double out_p[3],
-                       double* out_flight_s) {
-  if (z_plane <= 0.05) return false;
-  double p[3] = {0, 0, 0};
+                       double* out_flight_s, const double* start_p) {
+  // 起点默认原点（旧行为）；给了 start_p 就从枪口位置出发
+  const double sx = start_p ? start_p[0] : 0.0;
+  const double sy = start_p ? start_p[1] : 0.0;
+  const double sz = start_p ? start_p[2] : 0.0;
+  if (z_plane - sz <= 0.05) return false;   // 目标平面不在枪口前方
+  double p[3] = {sx, sy, sz};
   double v[3] = {cfg.v0 * dir_cam[0], cfg.v0 * dir_cam[1], cfg.v0 * dir_cam[2]};
   if (v[2] <= 1e-6) return false;   // 不朝前，飞不到目标平面
 
@@ -82,32 +90,58 @@ bool simulate_to_plane(const double dir_cam[3], const double g_cam[3], double z_
   return false;
 }
 
+void muzzle_dir_camera(double yaw_deg, double pitch_deg, double out[3]) {
+  if (yaw_deg == 0.0 && pitch_deg == 0.0) {
+    // 精确走旧路径的常量方向，保证默认同轴时与旧版逐位一致（不引入 -0.0）
+    out[0] = 0.0;
+    out[1] = 0.0;
+    out[2] = 1.0;
+    return;
+  }
+  const double y = yaw_deg * kDegToRad;
+  const double p = pitch_deg * kDegToRad;
+  const double cy = std::cos(y), sy = std::sin(y);
+  const double cp = std::cos(p), sp = std::sin(p);
+  // 相机 z 轴先绕 x（右）抬 p：(0, -sin p, cos p)，再绕 y（下）右偏 yaw
+  out[0] = sy * cp;
+  out[1] = -sp;
+  out[2] = cy * cp;
+}
+
 AssistMarks compute_marks(double cur_yaw, double cur_pitch, double sol_yaw,
                            double sol_pitch, const double tgt_cam[3],
-                           const BallisticsConfig& cfg) {
+                           const BallisticsConfig& cfg,
+                           const MuzzleExtrinsics& muzzle) {
   AssistMarks m;
   if (tgt_cam[2] <= 0.05) return m;
 
   double g_cam[3];
   gravity_in_camera(cur_yaw, cur_pitch, cfg.gravity, g_cam);
 
-  // ---- 红十字：当前炮口方向（枪口与相机同轴 → 相机光轴）----
-  const double barrel[3] = {0.0, 0.0, 1.0};
+  // 枪口位置（相机系，米）。默认全 0 = 相机光心。
+  const bool has_offset =
+      (muzzle.x != 0.0 || muzzle.y != 0.0 || muzzle.z != 0.0);
+  const double origin[3] = {muzzle.x, muzzle.y, muzzle.z};
+  const double* start = has_offset ? origin : nullptr;
+
+  // ---- 红十字：当前炮口方向（枪管方向 + 枪口起点）----
+  double barrel[3];
+  muzzle_dir_camera(muzzle.yaw_deg, muzzle.pitch_deg, barrel);
   double p_cross[3];
   double t_cross = 0.0;
-  if (simulate_to_plane(barrel, g_cam, tgt_cam[2], cfg, p_cross, &t_cross)) {
+  if (simulate_to_plane(barrel, g_cam, tgt_cam[2], cfg, p_cross, &t_cross, start)) {
     m.has_cross = true;
     for (int i = 0; i < 3; ++i) m.cross_p[i] = p_cross[i];
     m.drop_m = p_cross[1];       // 相机系 y 向下，正值 = 低于光轴
     m.flight_s = t_cross;
   }
 
-  // ---- 绿环：建议发射方向 ----
+  // ---- 绿环：建议发射方向（同样从枪口出发）----
   double dir_w[3], dir_c[3];
   dir_world(sol_yaw, sol_pitch, dir_w);
   world_to_cam(cur_yaw, cur_pitch, dir_w, dir_c);
   double p_ring[3];
-  if (simulate_to_plane(dir_c, g_cam, tgt_cam[2], cfg, p_ring, nullptr)) {
+  if (simulate_to_plane(dir_c, g_cam, tgt_cam[2], cfg, p_ring, nullptr, start)) {
     m.has_ring = true;
     for (int i = 0; i < 3; ++i) m.ring_p[i] = p_ring[i];
   }
@@ -143,6 +177,38 @@ bool project_to_pixel(double fx, double fy, double cx, double cy, const double d
   *px = proj[0].x;
   *py = proj[0].y;
   return true;
+}
+
+void our_to_referee_camera(const double p_our[3], const RefereeCameraConfig& cam,
+                           double out_ref[3]) {
+  const double y = cam.yaw_off_deg * kDegToRad;
+  const double p = cam.pitch_off_deg * kDegToRad;
+  const double r = cam.roll_off_deg * kDegToRad;
+  const double cy = std::cos(y), sy = std::sin(y);
+  const double cp = std::cos(p), sp = std::sin(p);
+  const double cr = std::cos(r), sr = std::sin(r);
+
+  // R_cam = Ry(yaw) · Rx(pitch) · Rz(roll)：裁判相机三轴在我们相机系中的方向
+  const double Rcam[3][3] = {
+      {cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp},
+      {cp * sr, cp * cr, -sp},
+      {-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp},
+  };
+  // p_ref = R_ref · (p_our − C)，R_ref = R_camᵀ，C = (x_off, y_off, z_off)
+  const double d[3] = {p_our[0] - cam.x_off, p_our[1] - cam.y_off,
+                       p_our[2] - cam.z_off};
+  for (int i = 0; i < 3; ++i) {
+    out_ref[i] = Rcam[0][i] * d[0] + Rcam[1][i] * d[1] + Rcam[2][i] * d[2];
+  }
+}
+
+bool project_to_referee_pixel(const double p_our[3], const RefereeCameraConfig& cam,
+                              double* px, double* py) {
+  double pr[3];
+  our_to_referee_camera(p_our, cam, pr);
+  if (pr[2] <= 0.05) return false;   // 在裁判相机后方/贴镜头，投影无意义
+  const double kd[5] = {cam.k1, cam.k2, cam.p1, cam.p2, cam.k3};
+  return project_to_pixel(cam.fx, cam.fy, cam.cx, cam.cy, kd, pr, px, py);
 }
 
 }  // namespace rm

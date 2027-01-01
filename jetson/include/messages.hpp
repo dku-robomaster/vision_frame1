@@ -81,9 +81,9 @@ struct AssistToEc {
   float pitch_deg = 0.f;
   // 上面三个像素坐标在哪个坐标系里：
   //   0 = 视觉相机（我们的工业相机，1440×1080）
-  //   1 = 图传相机（官方 720P）—— 做完双目外参标定之后才可能发这个
-  // 两台相机位置不同，要画在图传画面上得先把 3D 点投影到图传相机。
-  // 标定没做就老老实实发 0，别报一个画不准的坐标。
+  //   1 = 裁判/图传相机（按 referee_camera 的内参与我们相机→裁判相机外参投影）
+  // pipeline_main 现在固定发 1：用 referee_camera.* 投影（未标定时是占位默认值，
+  // 标定后替换即可；img_w/img_h 也取裁判相机分辨率）。
   uint8_t px_frame = 0;
   // VER 3 新增：1 = Jetson 判定“按当前实际云台姿态，此刻开火会命中”。
   // 由 pipeline_main 的 io 线程结合电控回传的 gun_yaw/gun_pitch 与辅助标记算出来；
@@ -161,11 +161,11 @@ struct LinkConfig {
   bool enabled = false;
   std::string device;        // 串口设备（serial）或 SocketCAN 接口名（can，如 can0）
   int baud = 460800;
-  double tx_hz = 50.0;
+  double tx_hz = 100.0;      // 缺省发送频率上限 100 Hz（YAML transport.ec.tx_hz / debug.tx_hz 覆盖）
   int heartbeat_ms = 100;
   int timeout_ms = 200;
   OutputMode output_mode = OutputMode::kPosition;   // 位置环 / 速度环
-  double assist_hz = 25.0;   // 操作手提示帧的频率（0 = 不发）
+  double assist_hz = 20.0;   // 操作手提示帧的频率 20 Hz（0 = 不发）
   // debug 专用
   std::string mode = "serial";   // serial | udp | file
   std::string udp_host = "127.0.0.1";
