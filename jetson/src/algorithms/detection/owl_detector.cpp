@@ -10,7 +10,8 @@
 //                  每帧 OWL 实测再送入 plate_tracker.hpp 的 PlateTracker（每色多板假设/四槽环/
 //                  遮挡 ROI 局部搜索恢复，恢复 conf≤0.48、纯预测不输出；RM_DOT_TRACK=0 回退旧单帧 OWL）；
 //   · green_tape ：HSV 几何候选（green_tape_detector.hpp：HSV mask → 连通域 → 四边形门槛 → 胶带卷
-//                  剥离 → 凸包边线 TLS 亚像素拟合）→ 以候选 bbox 中心裁 3.5× 正方形 ROI
+//                  剥离 → 凸包边线 TLS 亚像素拟合 → 四角复验 → quad 内颜色/材质门（严格绿占比
+//                  ≥0.62 且 G−R 均值≥25.0，失焦彩边/反光渐变候选直接丢弃））→ 以候选 bbox 中心裁 3.5× 正方形 ROI
 //                  （≥64、≤min(W,H)、越界平移回图内）→ resize 512 送 OWL → 用当前 green_tape
 //                  prompt（row 0 "a green tape board"）在 256 proposal 上的最大 sigmoid 分数门控
 //                  （实际阈值 = max(thresholds.green_tape, conf_thres)，YAML 0.020/0.020）→
@@ -2490,6 +2491,14 @@ struct OwlDetector::Impl {
   // 主检测仍是本文件的 OWL 路线（颜色候选 → 4×ROI → OWL 评分框选 → refine_led_square_in_box）；
   // tracker 只接收每帧 OWL 实测，不回退到 led_square 全帧检测。RM_DOT_TRACK=0 时旁路。
   rm::dm_track::PlateTracker dot_tracker;
+  // green_tape 轻量时序（2027-01-02）：同位置帧间加权平滑 + 位置跳变两帧确认；
+  // 连续 3 帧无候选/OWL 未过则重置。reset_tracking() 清零（rm_owl_detector_test 逐图 reset
+  // → 每张独立首帧直接输出，不丢正样本）。
+  bool green_prev_valid = false;
+  std::array<cv::Point2f, 4> green_prev{};
+  bool green_pending_valid = false;
+  std::array<cv::Point2f, 4> green_pending{};
+  int green_miss = 0;
 
   static bool dot_track_enabled() {
     const char* e = std::getenv("RM_DOT_TRACK");
@@ -2584,6 +2593,7 @@ struct OwlDetector::Impl {
           std::fprintf(stderr, "[owl][dbg] cand type=green_tape geom=none owl_score=0 thr=%.4f pass=0 -> reject\n",
                        gthr);
         }
+        if (++green_miss >= 3) { green_prev_valid = false; green_pending_valid = false; }
         return dets;
       }
       const float owl_score = owl_prompt_max_score(ce_h, sh_h, sc_h);
@@ -2591,20 +2601,66 @@ struct OwlDetector::Impl {
       if (dbg) {
         std::fprintf(stderr,
                      "[owl][dbg] cand type=green_tape owl_score=%.4f thr=%.4f pass=%d geom_score=%.3f method=%s "
-                     "roi=(%d,%d,%d,%d) area=%.0f aspect=%.3f qfill=%.3f -> class=%d(BS)\n",
+                     "roi=(%d,%d,%d,%d) area=%.0f aspect=%.3f qfill=%.3f fgreen=%.3f gr=%.2f -> class=%d(BS)\n",
                      owl_score, gthr, pass ? 1 : 0, green_cand->score, green_cand->method.c_str(),
                      focus.x, focus.y, focus.w, focus.h, green_cand->area, green_cand->aspect,
-                     green_cand->qfill, kClassBlueSmall);
+                     green_cand->qfill, green_cand->green_ratio, green_cand->gr_mean, kClassBlueSmall);
       }
-      if (!pass) return dets;
+      if (!pass) {
+        if (++green_miss >= 3) { green_prev_valid = false; green_pending_valid = false; }
+        return dets;
+      }
       const auto& c = *green_cand;   // 目标唯一：HSV 几何规则选出的 top1 候选
+      // 轻量时序：与上一帧输出位置接近（角点平均位移 ≤ max(6px, 0.08×对角线)）→ α=0.65
+      // 加权平滑压抖动；位置跳变需连续 2 帧在同一新位置才确认输出（跳变第一帧不输出）；
+      // 复位后首帧直接输出，单帧评测不受影响。
+      std::array<cv::Point2f, 4> q = c.quad;
+      {
+        auto avg_disp = [](const std::array<cv::Point2f, 4>& a, const std::array<cv::Point2f, 4>& b) {
+          double s = 0.0;
+          for (int i = 0; i < 4; ++i) {
+            s += std::hypot(static_cast<double>(a[i].x) - b[i].x,
+                            static_cast<double>(a[i].y) - b[i].y);
+          }
+          return s * 0.25;
+        };
+        double diag = 1.0;
+        if (green_prev_valid) {
+          float minx = green_prev[0].x, maxx = green_prev[0].x, miny = green_prev[0].y, maxy = green_prev[0].y;
+          for (int i = 1; i < 4; ++i) {
+            minx = std::min(minx, green_prev[i].x); maxx = std::max(maxx, green_prev[i].x);
+            miny = std::min(miny, green_prev[i].y); maxy = std::max(maxy, green_prev[i].y);
+          }
+          diag = std::hypot(static_cast<double>(maxx - minx), static_cast<double>(maxy - miny));
+        }
+        const double gate = std::max(6.0, 0.08 * diag);
+        if (!green_prev_valid) {
+          green_prev = q; green_prev_valid = true; green_pending_valid = false;
+        } else if (avg_disp(q, green_prev) <= gate) {
+          for (int i = 0; i < 4; ++i) {
+            q[i] = cv::Point2f(0.65f * q[i].x + 0.35f * green_prev[i].x,
+                               0.65f * q[i].y + 0.35f * green_prev[i].y);
+          }
+          green_prev = q; green_pending_valid = false;
+        } else if (green_pending_valid && avg_disp(q, green_pending) <= gate) {
+          green_prev = q; green_pending_valid = false;   // 连续两帧同位置 → 确认
+        } else {
+          green_pending = q; green_pending_valid = true;
+          if (dbg) {
+            std::fprintf(stderr, "[owl][dbg] green_track jump pending disp=%.1f gate=%.1f -> hold\n",
+                         avg_disp(q, green_prev), gate);
+          }
+          return dets;   // 跳变第一帧暂不输出
+        }
+        green_miss = 0;
+      }
       Detection d;
       d.class_id = kClassBlueSmall;
       d.conf = std::max(0.f, std::min(1.f, c.score));
       float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
       for (int k = 0; k < 4; ++k) {
-        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.quad[k].x));
-        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.quad[k].y));
+        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), q[k].x));
+        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), q[k].y));
         xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
         ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
       }
@@ -3048,7 +3104,12 @@ bool OwlDetector::set_active_prompt_row(int row) {
 }
 
 void OwlDetector::reset_tracking() {
-  if (impl_) impl_->dot_tracker.reset();
+  if (impl_) {
+    impl_->dot_tracker.reset();
+    impl_->green_prev_valid = false;
+    impl_->green_pending_valid = false;
+    impl_->green_miss = 0;
+  }
 }
 
 const std::string& OwlDetector::engine_path() const { return impl_->engine_path; }

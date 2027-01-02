@@ -15,13 +15,19 @@
 //                     led_square 局部候选 + 颜色支撑核实，不替换 OWL 全帧主检测；纯预测不输出）。
 //                     RM_DOT_TRACK=0 回退旧单帧 OWL 输出；
 //        green_tape — 绿色电工胶带目标：HSV 几何候选（green_tape_detector.hpp：绿色 mask → 连通域
-//                     → 四边形门槛 → 粘连胶带卷剥离 → 凸包边线 TLS 亚像素拟合）→ 以候选 bbox 中心裁
+//                     → 四边形门槛 → 粘连胶带卷剥离 → 凸包边线 TLS 亚像素拟合 → 四角复验 →
+//                     矩形约束边线拟合（RANSAC 边线 + 对边软平行 + 边线交点四角，失败回退旧法/粗四角）
+//                     → 四角复验（内角∈[50°,130°]、最短边≥40 px、面积≥max(2000 px²,0.12% 整图)）→
+//                     quad 内颜色/材质门（严格绿占比≥0.62 且 G−R 均值≥24.0，拒失焦彩边/反光渐变））
+//                     → 以候选 bbox 中心裁
 //                     3.5× 正方形 ROI（≥64、≤min(W,H)、越界平移回图内）→ resize 512 送 OWL →
 //                     当前 prompt row0 "a green tape board" 在 256 proposal 上的最大 sigmoid ≥
 //                     max(thresholds.green_tape, DetectOptions.conf_thres) 才确认通过 → 输出该
 //                     候选；不做颜色分类，固定 → 6（BS），conf=clamp(几何质量分)。分数不足（胶带卷/
 //                     背景/非目标绿物）返回空。同步 detect() 与异步 submit/collect 均生效（异步在
-//                     submit 阶段算一次候选并缓存到双槽，collect 后处理复用）；
+//                     submit 阶段算一次候选并缓存到双槽，collect 后处理复用）；green_tape 输出再做
+//                     轻量时序：同位置帧间 α=0.65 加权平滑，位置跳变需连续 2 帧确认，连续 3 帧
+//                     无候选重置；reset_tracking() 清零（逐图测试每张独立首帧直接输出）；
 //   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine/几何 score)。
 //
 // 检测目标 target ∈ {armor, green_tape, dot_matrix}：
