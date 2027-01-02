@@ -29,6 +29,7 @@ import argparse
 from collections import deque
 import math
 import os
+import select
 import socket
 import sys
 import time
@@ -52,6 +53,9 @@ MARK_TARGET = 0x04
 MARK_CLEAN_BASE = 0x08
 
 DEFAULT_MAX_SYNC_MS = 150.0
+DEFAULT_RENDER_HZ = 20.0
+UDP_RCVBUF_BYTES = 16 * 1024 * 1024
+MAX_RECV_BATCH = 64
 
 # BGR
 COL_BOX = (0, 255, 255)        # 黄框
@@ -454,7 +458,7 @@ class VideoRecorder:
 
 class Viewer:
     def __init__(self, prot, win="RM vision", scale=1.0, record_path="", record_fps=20.0,
-                 max_sync_ms=DEFAULT_MAX_SYNC_MS):
+                 max_sync_ms=DEFAULT_MAX_SYNC_MS, render_hz=DEFAULT_RENDER_HZ):
         self.prot = prot
         self.win = win
         self.scale = scale
@@ -463,19 +467,42 @@ class Viewer:
         self.paused = False
         self.last_img = None
         self.last_img_meta = {}
+        # 收包与显示解耦：JPEG 先放进 pending_img，到显示节拍才解码/重绘/imshow。
+        # 新图覆盖旧图（只保留最新一帧），数值帧只更新状态缓存。
+        self.pending_img = None
+        self.render_hz = max(1.0, float(render_hz))
+        self.render_interval = 1.0 / self.render_hz
+        self._dirty = False
+        self.last_render_t = None
+        self.last_img_drawn_t = None
         self.last_rendered = None
         self.status = {}
         self.data_cache = deque(maxlen=96)      # [{"ts_ms": int, "state": {...}}]
         self.n_img = 0
+        self.n_img_drawn = 0
+        self.n_img_skipped = 0
         self.n_data = 0
         self.save_idx = 0
         self.t0 = time.time()
+        self.t0_mono = time.monotonic()
         self.n_raw = 0
         self.gui_ok = True
         self.max_sync_ms = float(max_sync_ms)
         self.img_ts_hist = deque(maxlen=20)
         self.data_ts_hist = deque(maxlen=50)
         self.last_sync_dt = None
+        self.n_frames_rendered = 0
+        self.display_times = deque(maxlen=512)
+        self.draw_times = deque(maxlen=512)
+        self.feed_calls = 0
+        self.feed_ms_total = 0.0
+        self.feed_ms_max = 0.0
+        self.render_ms_total = 0.0
+        self.render_ms_max = 0.0
+        self.last_render_ms = 0.0
+        self.last_img_queue_ms = 0.0
+        self.img_queue_ms_total = 0.0
+        self.img_queue_ms_max = 0.0
 
     # -- 数值帧与图像帧配对 --
     def state_for_image(self, img_ts):
@@ -490,10 +517,9 @@ class Viewer:
             return None, dt
         return best["state"], dt
 
-    def _status_lines(self, state, sync_dt):
+    def _status_lines(self, state, sync_dt, img_w, img_h):
         fif = _rate(self.img_ts_hist)
         fda = _rate(self.data_ts_hist)
-        img_h, img_w = self.last_img.shape[:2]
         lines = []
         if state is not None:
             s = state
@@ -525,15 +551,22 @@ class Viewer:
             img_w, img_h, ("%.1ffps" % fif) if fif else "-", ("%.1ffps" % fda) if fda else "-")
         return [(line1, COL_WARN), (line2, COL_WARN)]
 
-    def _compose(self, state, sync_dt, *, paused=False):
-        lines = self._status_lines(state, sync_dt)
-        return render_overlay(self.last_img, state, status_lines=lines, paused=paused)
+    def _compose(self, state, sync_dt, *, paused=False, img=None):
+        base = self.last_img if img is None else img
+        img_h, img_w = base.shape[:2]
+        lines = self._status_lines(state, sync_dt, img_w, img_h)
+        return render_overlay(base, state, status_lines=lines, paused=paused)
 
     # -- 收包 --
-    def feed(self, data, *, replay=False):
+    def feed(self, data, *, replay=False, now=None):
+        """解析一个数据报，只更新最新状态/待显示图像，不做 imshow。
+
+        now 仅用于离线压力测试注入单调时钟；UDP 主循环用 time.monotonic()。
+        """
+        t_feed = time.perf_counter()
+        now = time.monotonic() if now is None else float(now)
         self.n_raw += 1
         self.decoder.feed(data)
-        need_draw = False
         while True:
             got = self.decoder.next_frame()
             if got is None:
@@ -547,19 +580,25 @@ class Viewer:
                 n = int(payload.get("jpeg_len") or 0)
                 if 0 < n <= len(jpeg):
                     jpeg = jpeg[:n]
-                img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-                if img is not None:
-                    self.last_img = img
-                    self.last_img_meta = meta
-                    self.n_img += 1
-                    ts = meta.get("ts_ms")
-                    if ts:
-                        self.img_ts_hist.append(int(ts))
-                    need_draw = True
-                    if self.recorder is not None:
+                ts = meta.get("ts_ms")
+                self.n_img += 1
+                if ts:
+                    self.img_ts_hist.append(int(ts))
+                if self.pending_img is not None:
+                    # 还没显示就被更新的一帧覆盖：旧图直接跳过，不排名也不解码
+                    self.n_img_skipped += 1
+                if self.recorder is not None:
+                    # 录像要保留每一帧清晰重绘，单独同步处理；显示仍走最新图覆盖。
+                    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        self.pending_img = {"img": img, "meta": meta, "ts_ms": ts, "arrival": now}
+                        self._dirty = True
                         state, dt = self.state_for_image(ts)
-                        rendered = self._compose(state, dt, paused=False)
-                        self.recorder.add(rendered, meta.get("ts_ms"))
+                        rendered = self._compose(state, dt, paused=False, img=img)
+                        self.recorder.add(rendered, ts)
+                else:
+                    self.pending_img = {"jpeg": jpeg, "meta": meta, "ts_ms": ts, "arrival": now}
+                    self._dirty = True
             elif name == "debug_frame":
                 # VER 4 旧帧固定区 75 字节、没有尾巴字段；VER 5 是 84 字节。按帧头 VER 兼容。
                 v, dets = proto.debug_parts(self.prot, payload)
@@ -572,12 +611,31 @@ class Viewer:
                 if ts:
                     self.data_ts_hist.append(ts)
                 self.n_data += 1
-                need_draw = True
+                self._dirty = True
             elif name == "assist_to_ec":
                 self.status.update(payload.as_dict())
-                need_draw = True
-        if need_draw:
-            self.draw(replay=replay)
+                self._dirty = True
+        dt_ms = (time.perf_counter() - t_feed) * 1000.0
+        self.feed_calls += 1
+        self.feed_ms_total += dt_ms
+        if dt_ms > self.feed_ms_max:
+            self.feed_ms_max = dt_ms
+
+    def _take_pending_image(self):
+        """取出最新待显示图并解码；返回 (是否是新的有效图, 到达时刻)。"""
+        p = self.pending_img
+        if p is None:
+            return False, None
+        self.pending_img = None
+        if "img" in p:
+            img = p["img"]
+        else:
+            img = cv2.imdecode(np.frombuffer(p["jpeg"], np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return False, None
+        self.last_img = img
+        self.last_img_meta = p["meta"]
+        return True, p.get("arrival")
 
     def _waiting_canvas(self):
         canvas = np.zeros((360, 640, 3), np.uint8)
@@ -593,7 +651,11 @@ class Viewer:
                     (14, 154), FONT, 0.5, (180, 180, 180), 1, cv2.LINE_AA)
         return canvas
 
-    def draw(self, *, replay=False):
+    def draw(self, *, replay=False, now=None):
+        """按当前最新图/状态完整重绘一次并 imshow（不做帧率节拍判断）。"""
+        t_draw = time.perf_counter()
+        now = time.monotonic() if now is None else float(now)
+        had_new, arrival = self._take_pending_image()
         if self.last_img is None:
             canvas = self._waiting_canvas()
             self.last_rendered = canvas
@@ -603,26 +665,67 @@ class Viewer:
             self.last_sync_dt = dt
             canvas = self._compose(state, dt, paused=(self.paused and not replay))
             self.last_rendered = canvas
+            if had_new:
+                self.n_img_drawn += 1
+                self.display_times.append(now)
+                self.last_img_drawn_t = now
+                if arrival is not None:
+                    q_ms = max(0.0, (now - arrival) * 1000.0)
+                    self.last_img_queue_ms = q_ms
+                    self.img_queue_ms_total += q_ms
+                    if q_ms > self.img_queue_ms_max:
+                        self.img_queue_ms_max = q_ms
         if self.scale != 1.0:
             canvas = cv2.resize(canvas, None, fx=self.scale, fy=self.scale,
                                 interpolation=cv2.INTER_AREA)
-        if not self.gui_ok:
-            return
-        try:
-            cv2.imshow(self.win, canvas)
-        except cv2.error as e:
-            self.gui_ok = False
-            print("[viewer] 打不开显示窗口（当前环境没有 GUI）：%s" % str(e).splitlines()[-1])
+        if self.gui_ok:
+            try:
+                cv2.imshow(self.win, canvas)
+            except cv2.error as e:
+                self.gui_ok = False
+                print("[viewer] 打不开显示窗口（当前环境没有 GUI）：%s" % str(e).splitlines()[-1])
+        self._dirty = False
+        self.last_render_t = now
+        self.draw_times.append(now)
+        self.n_frames_rendered += 1
+        dt_ms = (time.perf_counter() - t_draw) * 1000.0
+        self.last_render_ms = dt_ms
+        self.render_ms_total += dt_ms
+        if dt_ms > self.render_ms_max:
+            self.render_ms_max = dt_ms
+
+    def seconds_until_due(self, now=None):
+        """距离下一次允许渲染还有多少秒；没有待渲染更新返回 None。"""
+        now = time.monotonic() if now is None else float(now)
+        if not self._dirty:
+            return None
+        due = now
+        if self.last_render_t is not None:
+            due = max(due, self.last_render_t + self.render_interval)
+        # 有新图时图像优先；只有长时间没有新图（>120ms，如只发数值或图像断流）
+        # 才让纯数值刷新画面，避免它插队到下一张图之前把显示节拍错开。
+        if self.pending_img is None and self.last_img_drawn_t is not None:
+            due = max(due, self.last_img_drawn_t + 0.12)
+        return max(0.0, due - now)
+
+    def tick(self, *, now=None, replay=False):
+        """显示节拍：有更新且已到允许渲染时刻才画一次，返回是否画了。"""
+        now = time.monotonic() if now is None else float(now)
+        wait = self.seconds_until_due(now)
+        if wait is None or wait > 0.0:
+            return False
+        self.draw(replay=replay, now=now)
+        return True
 
     def key(self, wait=1):
         if not self.gui_ok:
-            time.sleep(0.02)
             return True
         k = cv2.waitKey(wait) & 0xFF
         if k in (27, ord("q"), ord("Q")):
             return False
         if k == 32:
             self.paused = not self.paused
+            self._dirty = True
         elif k in (ord("s"), ord("S")):
             if self.last_img is not None:
                 os.makedirs(SAVE_DIR, exist_ok=True)
@@ -636,9 +739,32 @@ class Viewer:
                 print("[viewer] 存到 %s" % fn)
         elif k in (ord("+"), ord("=")):
             self.scale = min(2.0, self.scale * 1.25)
+            self._dirty = True
         elif k in (ord("-"), ord("_")):
             self.scale = max(0.25, self.scale / 1.25)
+            self._dirty = True
         return True
+
+    def stats_line(self):
+        elapsed = max(1e-6, time.monotonic() - self.t0_mono)
+
+        def _fps(times):
+            if len(times) < 2:
+                return 0.0
+            span = times[-1] - times[0]
+            return (len(times) - 1) / span if span > 0 else 0.0
+
+        avg_feed = self.feed_ms_total / self.feed_calls if self.feed_calls else 0.0
+        avg_draw = self.render_ms_total / self.n_frames_rendered if self.n_frames_rendered else 0.0
+        avg_q = self.img_queue_ms_total / self.n_img_drawn if self.n_img_drawn else 0.0
+        return ("收包 %d (%.1f/s) 图 %d 数据 %d | 显示新图 %d 帧 (%.1f fps, 跳过旧图 %d) "
+                "重绘 %d 次 (%.1f fps) | feed 均 %.2f 最大 %.2f ms | 渲染+imshow 均 %.2f 最大 %.2f ms | "
+                "图入队到显示 均 %.1f 最大 %.1f ms" % (
+                    self.n_raw, self.n_raw / elapsed, self.n_img, self.n_data,
+                    self.n_img_drawn, _fps(self.display_times), self.n_img_skipped,
+                    self.n_frames_rendered, _fps(self.draw_times),
+                    avg_feed, self.feed_ms_max, avg_draw, self.render_ms_max,
+                    avg_q, self.img_queue_ms_max))
 
     def close(self):
         if self.recorder is not None:
@@ -646,35 +772,64 @@ class Viewer:
 
 
 def run_udp(v, port, bind="0.0.0.0", seconds=0.0):
+    try:
+        cv2.setNumThreads(1)       # 避免 OpenCV 内部线程池和 Windows GUI 消息泵抖
+    except Exception:
+        pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF_BYTES)
     except OSError:
         pass
     s.bind((bind, port))
-    s.settimeout(0.2)
-    print("[viewer] 监听 UDP %s:%d（Ctrl+C 退出）" % (bind, port))
+    s.setblocking(False)
+    try:
+        rcvbuf = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    except OSError:
+        rcvbuf = 0
+    print("[viewer] 监听 UDP %s:%d（RCVBUF=%dKB，显示上限 %.0ffps，Ctrl+C 退出）" % (
+        bind, port, rcvbuf // 1024, v.render_hz))
     v.draw()
-    last_draw = time.time()
-    deadline = time.time() + seconds if seconds > 0 else None
+    v.last_render_t = None       # 首帧数据到达立即显示，不从等待画面起算节拍
+    ui_interval = 1.0 / 30.0
+    next_ui = time.monotonic()
+    deadline = time.monotonic() + seconds if seconds > 0 else None
     try:
         while True:
-            if deadline is not None and time.time() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 break
-            try:
-                data, _ = s.recvfrom(65535)
-            except socket.timeout:
-                data = b""
-            if data:
-                v.feed(data)
+            if v._dirty:
+                due_wait = v.seconds_until_due(now)
+                wait = min(0.0 if due_wait is None else due_wait,
+                           max(0.0, next_ui - now))
             else:
-                now = time.time()
-                if now - last_draw >= 0.25:
-                    v.draw(replay=True)
-                    last_draw = now
-            if not v.key():
+                wait = max(0.0, next_ui - now)
+            wait = min(wait, 0.05)
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - now))
+            try:
+                select.select([s], [], [], wait)
+            except (OSError, ValueError):
                 break
+            # 非阻塞排空当前所有到达的数据报；积压时最多连续处理 MAX_RECV_BATCH 个，
+            # 让显示/按键仍有执行机会。feed 只解析和缓存最新图，不会 imshow。
+            for _ in range(MAX_RECV_BATCH):
+                try:
+                    data, _ = s.recvfrom(65535)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    break
+                if data:
+                    v.feed(data)
+            now = time.monotonic()
+            did_draw = v.tick(now=now)
+            if did_draw or now >= next_ui:
+                if not v.key(1):
+                    break
+                next_ui = time.monotonic() + ui_interval
     finally:
         s.close()
 
@@ -683,7 +838,8 @@ def run_file(v, path, fps=10.0):
     data = open(path, "rb").read()
     print("[viewer] 回放 %s（%d 字节）" % (path, len(data)))
     v.feed(data, replay=True)
-    while v.key(0) is not None:
+    v.draw(replay=True)
+    while True:
         if not v.key(30):
             break
 
@@ -700,7 +856,8 @@ def run_serial(v, port, baud):
         chunk = ser.read(4096)
         if chunk:
             v.feed(chunk)
-        if not v.key():
+        v.tick()
+        if not v.key(1):
             break
 
 
@@ -720,6 +877,8 @@ def main(argv=None):
                     help="运行多少秒后自动退出（0 = 一直运行；测试/定时录像用）")
     ap.add_argument("--max-sync-ms", type=float, default=DEFAULT_MAX_SYNC_MS,
                     help="数值帧与图像帧允许的最大时间差 ms（默认 150，超过则这一帧不画几何叠加）")
+    ap.add_argument("--render-hz", type=float, default=DEFAULT_RENDER_HZ,
+                    help="显示刷新上限 fps（默认 20；只在新数据到达时重绘，旧图自动跳过）")
     args = ap.parse_args(argv)
 
     prot = proto.load_protocol(args.protocol)
@@ -731,7 +890,7 @@ def main(argv=None):
             record_path = os.path.join(SAVE_DIR, "video_%s.mp4" % time.strftime("%Y%m%d_%H%M%S"))
         print("[viewer] 录像输出：%s（收到首帧画面后创建）" % record_path)
     v = Viewer(prot, scale=args.scale, record_path=record_path, record_fps=args.record_fps,
-               max_sync_ms=args.max_sync_ms)
+               max_sync_ms=args.max_sync_ms, render_hz=args.render_hz)
     print("[viewer] 协议：%s" % prot.path)
     try:
         if args.udp:
@@ -748,6 +907,7 @@ def main(argv=None):
         v.close()
         cv2.destroyAllWindows()
         print("[viewer] 图 %d 帧 / 数据 %d 帧" % (v.n_img, v.n_data))
+        print("[viewer] %s" % v.stats_line())
     return 0
 
 

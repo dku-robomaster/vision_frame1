@@ -610,7 +610,7 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"aimer.extrapolate_frames", "外推帧数", true},
       {"aimer.lead_ms", "提前量 ms", true},
       // ---- 操作手辅助提示 ----
-      {"assist.operator_reaction_ms", "操作手辅助显示额外提前量 ms（只加绿环/预测点；默认 0）", true},
+      {"assist.operator_reaction_ms", "操作手辅助显示额外提前量 ms（只加绿环/预测点；默认 150）", true},
       // ---- EKF ----
       {"ekf.q_pos", "位置过程噪声", true},
       {"ekf.q_vel", "速度过程噪声", true},

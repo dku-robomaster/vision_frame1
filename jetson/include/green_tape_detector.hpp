@@ -28,8 +28,6 @@
 #include <string>
 #include <vector>
 
-#include "subpixel_quad_fit.hpp"
-
 namespace rm {
 namespace green_tape {
 
@@ -180,37 +178,6 @@ inline bool gate(const Candidate& c, bool check_eps) {
   return true;
 }
 
-// 在连通域的凸包边界上做亚像素边线拟合（TLS + 离群点剔除 → 四线交点）。
-// 拟合后四边形必须仍为凸且面积在初值的 [0.85,1.25] 倍内，否则保留初值。
-inline std::array<cv::Point2f, 4> refine_quad_on_hull(const std::array<cv::Point2f, 4>& quad,
-                                                      const std::vector<cv::Point>& hull) {
-  if (hull.size() < 4) return quad;
-  cv::Rect bx = cv::boundingRect(hull);
-  const int pad = 4;
-  const int x0 = std::max(0, bx.x - pad);
-  const int y0 = std::max(0, bx.y - pad);
-  const int x1 = bx.x + bx.width + pad;
-  const int y1 = bx.y + bx.height + pad;
-  cv::Mat hm = cv::Mat::zeros(y1 - y0, x1 - x0, CV_8U);
-  std::vector<cv::Point> shifted;
-  shifted.reserve(hull.size());
-  for (const auto& p : hull) shifted.emplace_back(p.x - x0, p.y - y0);
-  cv::fillConvexPoly(hm, shifted, cv::Scalar(255));
-  std::array<cv::Point2f, 4> ql;
-  for (int i = 0; i < 4; ++i) ql[i] = cv::Point2f(quad[i].x - static_cast<float>(x0),
-                                                  quad[i].y - static_cast<float>(y0));
-  std::array<cv::Point2f, 4> ref = rm::quadfit::fit_quad_to_mask(
-      ql, hm, 0.25, 2.0, 96, 0.06, 0.94, 0.85, 1.25);
-  if (!rm::quadfit::is_convex_quad(ref)) return quad;
-  const double a0 = rm::quadfit::quad_area(ql), a1 = rm::quadfit::quad_area(ref);
-  if (!(a1 > 0.0 && a1 >= 0.85 * a0 && a1 <= 1.25 * a0)) return quad;
-  for (int i = 0; i < 4; ++i) {
-    ref[i].x += static_cast<float>(x0);
-    ref[i].y += static_cast<float>(y0);
-  }
-  return ref;
-}
-
 // 绿色电工胶带 mask：H/S/V + G-R / G-B 约束 → 5×5 椭圆闭 + 3×3 开。
 inline cv::Mat build_mask(const cv::Mat& frame_bgr) {
   cv::Mat hsv;
@@ -240,17 +207,6 @@ inline bool candidate_quad(const std::vector<cv::Point>& cnt, const cv::Mat& mas
                            Candidate* out) {
   Candidate info;
   if (first_quad(cnt, &info) && gate(info, true)) {
-    std::vector<cv::Point> hull;
-    cv::convexHull(cnt, hull);
-    const double ca = cv::contourArea(cnt);
-    const std::array<cv::Point2f, 4> refined = refine_quad_on_hull(info.quad, hull);
-    double asp = 0.0, qf = 0.0, qa = 0.0;
-    if (quad_metrics(refined, ca, &asp, &qf, &qa)) {
-      info.quad = refined;
-      info.aspect = asp;
-      info.qfill = qf;
-      info.qarea = qa;
-    }
     info.method = "green_quad+contour";
     *out = info;
     return true;
@@ -293,17 +249,6 @@ inline bool candidate_quad(const std::vector<cv::Point>& cnt, const cv::Mat& mas
     Candidate res;
     if (!first_quad(cnts[best], &res)) continue;
     if (!gate(res, false)) continue;
-    std::vector<cv::Point> hull;
-    cv::convexHull(cnts[best], hull);
-    const double ca = cv::contourArea(cnts[best]);
-    const std::array<cv::Point2f, 4> refined = refine_quad_on_hull(res.quad, hull);
-    double asp = 0.0, qf = 0.0, qa = 0.0;
-    if (quad_metrics(refined, ca, &asp, &qf, &qa)) {
-      res.quad = refined;
-      res.aspect = asp;
-      res.qfill = qf;
-      res.qarea = qa;
-    }
     for (int i = 0; i < 4; ++i) {
       res.quad[i].x += static_cast<float>(x0);
       res.quad[i].y += static_cast<float>(y0);

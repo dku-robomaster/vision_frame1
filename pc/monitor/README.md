@@ -19,15 +19,17 @@ UDP 要两边配合：`viewer.py` 启动后只在本机监听端口，不会主�
 python pc\monitor\viewer.py --udp 5600
 ```
 窗口显示 JPEG 底图 + PC 端重画的清晰矢量叠加和状态面板（云台角、距离、检测框数、`valid/ready/mode`、配对时间差和帧率）。收不到时检查三点：`--pc-ip` 是 PC 当前 IP，两边在同一网段，Windows 防火墙允许 Python 接收 UDP 5600。
+收包和显示已经解耦：`feed()` 只解析协议、更新最新数值缓存，并把最新一张 JPEG 放在 `pending_img`（旧图未显示就被新图覆盖，不排队）；UDP 主循环用非阻塞 `recvfrom` 一次排空当前到达的数据报，`SO_RCVBUF` 提到 16 MB（Windows 实际值启动日志会打印）。只有显示节拍到了且确实有新数据才 `draw()` 一次：正常 10 fps 图流下跟随新图重绘（图像优先），纯数值包不再触发整帧重绘；图像断流超过 120 ms 时数值更新才按上限 20 fps 刷新，避免 HUD 数字冻结。上限由 `--render-hz` 调（默认 20）。这样每包一次 `imshow`+`waitKey` 的旧瓶颈没有了，旧帧也不会在 socket 或队列里积成几秒延迟。
+退出时会打印一行统计：收包数/速率、收到图帧/数据帧数、实际显示新图帧数与 fps、跳过旧图数、feed 耗时、渲染+imshow 耗时、图像从入队到显示的排队延迟。正常应看到“显示新图 fps≈图像帧率、跳过旧图 0、排队延迟最大 < 一个显示节拍”。
 按键：空格暂停显示，S 把当前这一帧（带清晰矢量叠加）存成 `pc\out\viewer\viewer_000000.png`，`+`/`-` 缩放，Q 或 ESC 退出。S 只存单张图。
 要边看边自动录成视频，启动时加 `--record`：
 ```powershell
 python pc\monitor\viewer.py --udp 5600 --record
 python pc\monitor\viewer.py --udp 5600 --record D:\rm\live.mp4
 ```
-不写文件名时自动存成 `pc\out\viewer\video_年月日_时分秒.mp4`；写了路径就存到指定位置（`.avi` 用 MJPG，其余用 mp4）。程序收到每一帧画面就同时把**重绘后的清晰画面**写进视频（所以 Jetson 开 `clean_base: true` 录出来也带矢量叠加和状态面板），按 Q/ESC/Ctrl+C 退出时自动保存。视频默认 20 fps，按画面自带的帧时间戳补重复帧，所以回放速度和当时一致；要改帧率加 `--record-fps 30`。只有 Jetson 在发画面（`--mode stream` 且 `transport.debug.send_images: true`）时才有内容可录。
+不写文件名时自动存成 `pc\out\viewer\video_年月日_时分秒.mp4`；写了路径就存到指定位置（`.avi` 用 MJPG，其余用 mp4）。程序收到每一帧画面就同时把**重绘后的清晰画面**写进视频（所以 Jetson 开 `clean_base: true` 录出来也带矢量叠加和状态面板）；录像在 `feed()` 里对每张新图单独同步重绘，不受显示端跳旧图影响，按 Q/ESC/Ctrl+C 退出时自动保存。视频默认 20 fps，按画面自带的帧时间戳补重复帧，所以回放速度和当时一致；要改帧率加 `--record-fps 30`。只有 Jetson 在发画面（`--mode stream` 且 `transport.debug.send_images: true`）时才有内容可录。
 离线看已有字节流：`python pc\monitor\viewer.py --file pc\out\functional_test\dbg.bin`，显示文件里最后一帧画面和状态。`--serial COM7 --baud 460800` 从串口读；串口带宽不够，只适合看数值。
-离线自测（不需要 Jetson、不占 5600）：`python -m unittest pc.monitor.test_viewer_overlay -v`，覆盖新 VER 5 帧、旧 VER 4 兼容、缩放坐标与颜色、状态面板、数值/图像配对容差、录像带矢量叠加、本地 UDP 回环。
+离线自测（不需要 Jetson、不占 5600）：`python -m unittest pc.monitor.test_viewer_overlay -v`，覆盖新 VER 5 帧、旧 VER 4 兼容、缩放坐标与颜色、状态面板、数值/图像配对容差、录像带矢量叠加、本地 UDP 回环，以及收包不逐包 `imshow`、20Hz 显示节拍/最新图覆盖、10 秒 25Hz 数值 + 10Hz 约 22KB JPEG 压力测试（断言不跳图、不积压、排队延迟不累积、单次渲染耗时 <50ms）。
 ## 2. 功能验收和导出视频：functional_test.py
 ### 2.1 功能验收（默认）
 这是离线回放验收，不用相机：拿 Jetson 上一段提前录好的测试视频文件，用 `--source` 喂给 `rm_pipeline` 跑完整流程，把数据取回 PC 检查六项：四条流都有帧、数值合理、云台指令不瞬移、发送频率正确、cmd1 和 cmd3 一致、合成画面能解码并且画了检测框。只验功能，不验测距精度。

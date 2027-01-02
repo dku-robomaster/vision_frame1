@@ -1,17 +1,20 @@
-// owl_detector.cpp —— 默认检测器实现（类名/日志前缀保留 OWL 兼容）
+// owl_detector.cpp —— OWL-ViT TensorRT 提案 + OpenCV 框内精修（主循环默认检测器）
 //
-//   · armor      ：OWL-ViT TensorRT 提案 + OpenCV 框内精修：灯条配对 + B−R 颜色分类 →
-//                  6=BS（蓝）/ 13=RS（红），未知丢弃；led_square 通道留给 2027 方形 LED 装甲板；
-//   · dot_matrix ：纯 OpenCV（include/led_square_detector.hpp + include/plate_tracker.hpp）：
-//                  蓝/红颜色候选 → LED 结构拒真 → 凸包边线 TLS 亚像素拟合；按实测 LED 颜色输出
-//                  蓝屏 6=BS / 红屏 13=RS。OwlDetector::Impl 持有 PlateTracker：输出每色全部实测
-//                  通过候选（含同帧多块板），并对未实测的板假设/环槽位预测做 ROI 局部恢复
-//                  （conf≤0.48、state=恢复）；纯预测不输出（EKF 自己外推）。RM_DOT_TRACK=0 回退旧单帧 top1。
-//   · green_tape ：纯 OpenCV（include/green_tape_detector.hpp）：HSV 绿色 mask → 四边形门槛 →
-//                  粘连胶带卷剥离 → 凸包边线亚像素拟合；固定输出 6=BS，与红蓝无关；
-//   dot_matrix / green_tape 在 load() 跳过 TensorRT engine 与 CUDA 分配，同步 detect() 与异步
-//   submit/collect 均不跑 OWL 推理；prompt/阈值/embedding 仅保留启动配置校验与切行接口。
-//   conf=clamp(refine/几何 score)，四角 TL→BL→BR→TR。
+// Python 参考实现在 owl/（Jetson ~/owlvit/）：owl_rt.py（预处理/TRT/解码）、
+// target_refiner.py（框内精修路径）、owl_targets.py（proposal 过滤/NMS）。
+// 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR）：
+//   · armor      ：灯条配对 + 灯条 B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
+//   · dot_matrix ：按 LED 颜色分类 → 蓝屏 6=BS / 红屏 13=RS。暗底 LED 方屏走
+//                  led_square+contour（含断环兜底），颜色取方框内实测主导色；
+//                  旧的彩色高饱和面板路径（_find_panel_scaled）不带颜色，回退到当前
+//                  生效提示词行（row 0=Blue → BS，row 1=Red → RS）；
+//   · green_tape ：绿色电工胶带目标——全图绿色 mask → 连通域 → 凸包 4 点近似
+//                  （green_tape_detector.hpp 的 rm::green_tape::detect，不依赖 OWL 分数），
+//                  不做颜色分类，固定输出 6=BS（与红蓝无关）；
+//   conf=clamp(refine/几何 score)。
+// 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin；每帧只把当前生效的一行送 OWL。
+// 组大小：armor / green_tape 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
+// rm_pipeline 自动模式下由 detection 线程在提交新帧前同步切行；显式 --prompt-index 固定不切。
 //
 // 不依赖 contrib 模块，只用 OpenCV core/imgproc/imgcodecs/calib3d 的标准 API。
 #include "owl_detector.hpp"
@@ -41,8 +44,6 @@
 
 #include "config.hpp"
 #include "green_tape_detector.hpp"
-#include "led_square_detector.hpp"
-#include "plate_tracker.hpp"
 
 namespace rm {
 namespace {
@@ -2236,26 +2237,7 @@ struct OwlDetector::Impl {
   bool load(const std::string& path) {
     release();
     engine_path = path;
-    // dot_matrix / green_tape 已走纯 OpenCV 几何路径，不再需要 TensorRT engine：
-    // 先窥视配置/--target，命中纯几何目标时跳过 engine 反序列化与全部 CUDA 资源分配；
-    // 文本配置/元数据仍按原规则校验（OWL 文本维度固定 512，仅用于兼容旧 json/bin 校验）。
-    std::string pre_target;
-    {
-      const char* env_cfg = std::getenv("RM_OWL_CONFIG");
-      const std::string ypath =
-          (env_cfg && *env_cfg) ? std::string(env_cfg) : std::string("config/rm_config.yaml");
-      cfg::Config peek;
-      if (peek.load(ypath)) pre_target = peek.get_string("model.prompt_mode", "");
-      const char* env_target = std::getenv("RM_OWL_TARGET");
-      if (env_target && *env_target) pre_target = env_target;
-    }
-    const bool pure = (pre_target == "dot_matrix" || pre_target == "green_tape");
-    if (pure) {
-      embed_dim = 512;   // 文本 embedding 校验用；不创建 TensorRT/CUDA
-    } else if (!load_engine(path)) {
-      release();
-      return false;
-    }
+    if (!load_engine(path)) { release(); return false; }
     if (!load_text_meta()) { release(); return false; }
     ok = true;
     return true;
@@ -2613,113 +2595,6 @@ struct OwlDetector::Impl {
     return dets;
   }
 
-  // dot_matrix 时序层：跨帧持有板假设/环模型；只在 detection 线程的 detect_pure() 里调用。
-  rm::dm_track::PlateTracker dot_tracker;
-
-  bool pure_mode() const {
-    return prompt_mode == "dot_matrix" || prompt_mode == "green_tape";
-  }
-
-  // 纯 OpenCV 检测路径（不调用任何 TensorRT/CUDA）：
-  //   dot_matrix — led_square_detector.hpp：中阈值颜色候选 → LED 结构拒真 → 凸包边线亚像素拟合；
-  //                按实测 LED 颜色输出 BS(6)/RS(13)，每色最多 1 个；
-  //   green_tape — green_tape_detector.hpp：全图 HSV 绿色 mask → 四边形门槛 → 粘连胶带卷剥离
-  //                → 凸包边线亚像素拟合，固定输出 BS(6)。
-  std::vector<Detection> detect_pure(const cv::Mat& frame, const DetectOptions& opt) {
-    (void)opt;
-    std::vector<Detection> dets;
-    const int width = frame.cols, height = frame.rows;
-    const bool dbg = std::getenv("RM_OWL_DEBUG") != nullptr;
-    if (prompt_mode == "green_tape") {
-      auto cands = green_tape::detect(frame);
-      if (cands.empty()) return dets;
-      const auto& c = cands.front();
-      Detection d;
-      d.class_id = kClassBlueSmall;
-      d.conf = std::max(0.f, std::min(1.f, c.score));
-      float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
-      for (int k = 0; k < 4; ++k) {
-        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.quad[k].x));
-        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.quad[k].y));
-        xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
-        ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
-      }
-      d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[owl][dbg] cand type=green_tape score=%.3f method=%s area=%.0f aspect=%.3f qfill=%.3f "
-                     "quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) -> class=%d(BS)\n",
-                     c.score, c.method.c_str(), c.area, c.aspect, c.qfill,
-                     d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
-                     d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y, kClassBlueSmall);
-      }
-      dets.push_back(d);
-      return dets;
-    }
-    // dot_matrix：默认走时序跟踪 + 多板位假设 + 预测 ROI 局部恢复（plate_tracker.hpp）。
-    // RM_DOT_TRACK=0 时回退到旧版单帧、每色 top1 输出，便于现场对照/排障。
-    const bool track_enabled = [] {
-      const char* e = std::getenv("RM_DOT_TRACK");
-      return !(e != nullptr && std::strcmp(e, "0") == 0);
-    }();
-    if (track_enabled) {
-      auto tracked = dot_tracker.step(frame);
-      for (const auto& t : tracked) {
-        Detection d;
-        d.class_id = (t.color == 2) ? kClassRedSmall : kClassBlueSmall;
-        const bool recovered = (t.state == static_cast<int>(dm_track::PlateState::kRecovered));
-        d.conf = recovered ? std::max(0.05f, std::min(0.48f, t.conf))
-                           : std::max(0.05f, std::min(0.999f, t.conf));
-        float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
-        for (int k = 0; k < 4; ++k) {
-          d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), t.quad[k].x));
-          d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), t.quad[k].y));
-          xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
-          ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
-        }
-        d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
-        if (dbg) {
-          std::fprintf(stderr,
-                       "[owl][dbg] cand type=dot_matrix state=%s tracker_id=%d slot=%d score=%.3f -> class=%d(%s) "
-                       "quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)\n",
-                       recovered ? (t.recover_mode == 1 ? "recovered_cand" : "recovered_support") : "measured",
-                       t.track_id, t.slot, t.score, d.class_id, kClassNames[d.class_id],
-                       d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
-                       d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y);
-        }
-        dets.push_back(d);
-        if (static_cast<int>(dets.size()) >= max_targets) break;
-      }
-      return dets;
-    }
-    // 旧版单帧路径（RM_DOT_TRACK=0）
-    auto cands = led_square::detect(frame);
-    for (const auto& c : cands) {
-      Detection d;
-      d.class_id = (c.color == 2) ? kClassRedSmall : kClassBlueSmall;
-      d.conf = std::max(0.05f, std::min(0.999f, c.score));
-      float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
-      for (int k = 0; k < 4; ++k) {
-        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), c.quad[k].x));
-        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), c.quad[k].y));
-        xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
-        ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
-      }
-      d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
-      if (dbg) {
-        std::fprintf(stderr,
-                     "[owl][dbg] cand type=dot_matrix score=%.3f method=%s led_color=%d -> class=%d(%s) "
-                     "quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)\n",
-                     c.score, c.method.c_str(), c.color, d.class_id, kClassNames[d.class_id],
-                     c.quad[0].x, c.quad[0].y, c.quad[1].x, c.quad[1].y,
-                     c.quad[2].x, c.quad[2].y, c.quad[3].x, c.quad[3].y);
-      }
-      dets.push_back(d);
-      if (static_cast<int>(dets.size()) >= max_targets) break;
-    }
-    return dets;
-  }
-
   std::vector<Detection> detect(const unsigned char* bgr, int width, int height, int step,
                                 const DetectOptions& opt, DetectTiming* timing) {
     std::vector<Detection> empty;
@@ -2728,17 +2603,6 @@ struct OwlDetector::Impl {
     const double t0 = now_ms();
     const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
                         static_cast<size_t>(step));
-    if (pure_mode()) {
-      std::vector<Detection> dets = detect_pure(frame, opt);
-      const double t1 = now_ms();
-      if (timing) {
-        timing->pre_ms = static_cast<float>(t1 - t0);
-        timing->infer_ms = 0.f;
-        timing->post_ms = 0.f;
-      }
-      ++frames;
-      return dets;
-    }
     FocusRoi focus;
     if (led_square && (prompt_mode == "armor" || prompt_mode == "dot_matrix")) {
       focus = choose_led_focus(frame, find_led_square_candidates(frame));
@@ -2818,14 +2682,6 @@ struct OwlDetector::Impl {
     s.bgr = bgr;
     s.width = width; s.height = height; s.step = step;
     s.conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
-    if (pure_mode()) {
-      // 纯 OpenCV 路径：CPU 检测在 collect_async 里直接完成，不排队 GPU、不碰 CUDA event。
-      s.t_enq_ms = now_ms();
-      pipe_tail = (pipe_tail + 1) % kPipeSlots;
-      ++pipe_count;
-      ++submitted_frames;
-      return true;
-    }
     const double t0 = now_ms();
     const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
                         static_cast<size_t>(step));
@@ -2887,7 +2743,6 @@ struct OwlDetector::Impl {
 
   bool is_ready_async() const {
     if (!ok || pipe_count <= 0) return false;
-    if (pure_mode()) return true;
     return cudaEventQuery(ev_done[pipe_head]) == cudaSuccess;
   }
 
@@ -2896,25 +2751,6 @@ struct OwlDetector::Impl {
     if (!ok || pipe_count <= 0) return empty;
     const int slot = pipe_head;
     PipeSlot& s = pipe[slot];
-    if (pure_mode()) {
-      const double t0 = now_ms();
-      const cv::Mat frame(s.height, s.width, CV_8UC3, const_cast<unsigned char*>(s.bgr),
-                          static_cast<size_t>(s.step));
-      DetectOptions opt;
-      opt.conf_thres = s.conf_floor;
-      std::vector<Detection> dets = detect_pure(frame, opt);
-      const double t1 = now_ms();
-      if (timing) {
-        timing->pre_ms = static_cast<float>(t1 - t0);
-        timing->infer_ms = 0.f;
-        timing->post_ms = 0.f;
-      }
-      ++frames;
-      pipe_head = (pipe_head + 1) % kPipeSlots;
-      --pipe_count;
-      s = PipeSlot();
-      return dets;
-    }
     const cudaError_t es = cudaEventSynchronize(ev_done[slot]);
     float gpu_ms = -1.f;
     if (es == cudaSuccess) {
@@ -3026,7 +2862,7 @@ std::vector<float> OwlDetector::thresholds() const {
   return impl_->thresholds;
 }
 
-// 默认检测器工厂：armor 走 OWL-ViT + OpenCV；dot_matrix / green_tape 走纯 OpenCV 几何检测。
+// 默认检测器工厂：主循环（rm_pipeline / rm_infer）都走 OWL-ViT + OpenCV 装甲板检测。
 // 旧的 YOLO26-pose TrtModule 仍保留在 trt_module.cpp，供对照/回退时显式使用。
 std::unique_ptr<Detector> make_default_detector() {
   return std::make_unique<OwlDetector>();

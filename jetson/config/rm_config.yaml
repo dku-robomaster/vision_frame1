@@ -376,10 +376,10 @@ aimer:
 #  - 还需在“当前角→出膛”的 shoot_delay（15 ms）内按云台角速度转动枪管；
 #  - 操作手反应时间不进入 fire_ready / will_hit（机器判据），只作为下面的显示提前量。
 assist:
-  operator_reaction_ms: 0.0  # 仅给操作手看的绿环/预测目标点/PC 叠加额外提前量（毫秒）：
-                             # 按“火控命中时刻 + 本值”外推目标（AssistMsg.tgt_react_cam）。
-                             # 默认 0 = 与火控预测命中点相同（旧行为）；人工操作时可试 150~250
-                             # （人反应 + 图传/显示延迟）。不改自动瞄准角，不改 fire_ready/will_hit。
+  operator_reaction_ms: 150.0  # 仅给操作手看的绿环/预测目标点/PC 叠加额外提前量（毫秒）：
+                               # 按“火控命中时刻 + 本值”外推目标（AssistMsg.tgt_react_cam）。
+                               # 默认 150 = 操作手反应 + 图传/显示延迟的人工提前量，人工按 150 ms 填；
+                               # 填 0 = 与火控预测命中点相同（旧行为）。不改自动瞄准角，不改 fire_ready/will_hit。
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -574,9 +574,9 @@ transport:
                             #   总线两端各 120 Ω 终端电阻并共地。
                             # mode=serial：旧 UART 设备（如 /dev/ttyTHS1），保留兼容。
     baud: 115200          # 仅 mode=serial 用；mode=can 忽略（波特率在 ip link 里设 1 Mbps）
-    tx_hz: 100            # 控制帧 vision_to_ec 发送频率（Hz）。100 Hz → should_send 取整 period = round(1000/100) = 10 ms
+    tx_hz: 75             # 控制帧 vision_to_ec 发送频率（Hz）。75 Hz → should_send 取整 period = round(1000/75) = 13 ms
                           # 位置环目标角 + 角速度参考：每个节拍至多发一帧最新解算结果，不排队攒帧；
-                          # 解算未更新时零阶保持重发最新目标（ts 刷新为发送时刻），实际目标更新率取决于检测/解算 FPS。
+                          # 解算未更新时按 75 Hz 节拍零阶保持重发最新目标（ts 刷新为发送时刻），实际目标更新率取决于检测/解算 FPS。
                           # 超过 min(100 ms, timeout_ms) 无新解算：非 OFF 档发 valid=0 心跳（mode 回显当前档位、
                           # yaw/pitch 取最近电控回传云台角、distance/target_id/rates 清零）；mode=0 仍发安全心跳。
                           # C 板 10 ms 周期（100 Hz）可收；CAN 1 Mbps 负载见 08 文档。
@@ -587,9 +587,9 @@ transport:
     output_mode: position # 已固定为位置控制：始终发 yaw_deg/pitch_deg（电控自己闭环），同时把解算角速度
                           # 填进 yaw_rate_deg_s/pitch_rate_deg_s 一起发；保留此键只为旧配置兼容
     file_path: /tmp/rm_ec.bin   # 写文件路径（mode=file 时才用，离线复盘用）
-    assist_hz: 20         # 操作手提示帧（cmd 3）的发送频率（Hz）。20 Hz → 50 ms 一节拍。0 = 不发。
+    assist_hz: 25         # 操作手提示帧（cmd 3）的发送频率（Hz）。25 Hz → round(1000/25) = 40 ms 一节拍。0 = 不发。
                           # 这组数据给 C 板，由它包成官方 0x0310 帧走图传链路，
-                          # 操作手端在屏幕上画标记。官方 0x0310 上限 50 Hz，20 Hz 合规。
+                          # 操作手端在屏幕上画标记。官方 0x0310 上限 50 Hz，25 Hz 合规。
 
   # ── Jetson → PC（监看通道）──────────────────────────────────────────
   # 这条链路和 C 板那条**完全无关**：独立的后端、独立的帧（cmd 16/17），

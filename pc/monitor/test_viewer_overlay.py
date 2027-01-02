@@ -246,18 +246,23 @@ class ViewerOverlayTest(unittest.TestCase):
         v.feed(encode_debug(st_a, self.prot))
         self.assertEqual(v.n_data, 1)
         self.assertEqual(v.n_img, 0)
+        self.assertIsNone(v.last_rendered)      # feed 不再逐包渲染
         v.feed(encode_jpeg_frame(base, ts_ms=10040, seq=1, quality=70, prot=self.prot))
         self.assertEqual(v.n_img, 1)
+        self.assertIsNotNone(v.pending_img)      # 新图缓存待显示（不在此处 imshow）
+        v.draw()
         self.assertEqual(v.last_sync_dt, -40)
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX))     # 用 st_a 的框
         # 新数值帧到达后再来的图像帧按最近 ts 选 st_b，而不是永远用最新状态
         v.feed(encode_debug(st_b, self.prot))
         v.feed(encode_jpeg_frame(base, ts_ms=10380, seq=2, quality=70, prot=self.prot))
+        v.draw()
         self.assertEqual(v.last_sync_dt, 20)
         self.assertTrue(has_near(v.last_rendered, 425, 300, viewer.COL_BOX))     # st_b 的框 (800..900,600..700)*.5
         self.assertFalse(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=40, radius=3))
         # 超出容差：不把旧数值画到新图上
         v.feed(encode_jpeg_frame(base, ts_ms=10700, seq=3, quality=70, prot=self.prot))
+        v.draw()
         self.assertIsNone(v.state_for_image(10700)[0])
         out = v.last_rendered
         # 面板会占据左上角，看其余区域的框位置没有黄色
@@ -265,10 +270,12 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertFalse(has_near(out, 125, 100, viewer.COL_BOX, tol=40, radius=4))
         # 图像帧先到、数值帧后到：下一次 draw（由数值帧触发）应能配上并重绘
         v.feed(encode_jpeg_frame(base, ts_ms=20000, seq=4, quality=70, prot=self.prot))
+        v.draw()
         self.assertFalse(has_near(v.last_rendered, 425, 300, viewer.COL_BOX, tol=40, radius=4))
         st_c = copy.deepcopy(st_b)
         st_c["ts_ms"] = 20010
         v.feed(encode_debug(st_c, self.prot))
+        v.draw()
         self.assertEqual(v.last_sync_dt, 10)
         self.assertTrue(has_near(v.last_rendered, 425, 300, viewer.COL_BOX, tol=70, radius=4))
 
@@ -285,6 +292,7 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertEqual(v.status["n_dets"], 1)
         self.assertAlmostEqual(v.status["dets"][0]["x1"], 200.0)
         v.feed(encode_jpeg_frame(base, ts_ms=30000, seq=1, quality=70, prot=self.prot))
+        v.draw()
         self.assertEqual(v.last_sync_dt, 0)
         # 旧帧没有 img_w/h：720×540 4:3 推断为 1440×1080，比例 0.5 仍正确
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
@@ -349,6 +357,190 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertFalse(err, err)
         self.assertGreaterEqual(v.n_img, 2)
         self.assertGreaterEqual(v.n_data, 1)
+        self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
+
+    # ---------- 收包/显示解耦与显示节流 ----------
+    def test_feed_does_not_render_until_tick(self):
+        base = make_base(720, 540)
+        v = viewer.Viewer(self.prot, win="RM test no per-packet draw")
+        calls = []
+        orig_imshow = viewer.cv2.imshow
+        viewer.cv2.imshow = lambda win, img: calls.append((win, img.shape))
+        try:
+            st = make_state(ts_ms=60000)
+            for i in range(5):
+                v.feed(encode_debug(dict(st, ts_ms=60000 + i * 40), self.prot), now=60.0 + i * 0.04)
+            for i in range(2):
+                v.feed(encode_jpeg_frame(base, ts_ms=60000 + i * 40, seq=i + 1, quality=70,
+                                         prot=self.prot), now=60.0 + i * 0.04)
+            self.assertEqual(v.n_raw, 7)
+            self.assertEqual(len(calls), 0)             # 7 个数据报 0 次 imshow
+            self.assertEqual(v.n_img, 2)
+            self.assertEqual(v.n_img_drawn, 0)
+            self.assertEqual(v.n_img_skipped, 1)        # 第一张未显示就被第二张覆盖
+            self.assertTrue(v.tick(now=60.10))          # 首个显示节拍立即渲染最新图
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(v.n_img_drawn, 1)
+            self.assertEqual(v.last_img_meta["seq"], 2)
+            self.assertAlmostEqual(v.last_img_queue_ms, 60.0, delta=0.5)  # 60.04 到 60.10 才显示
+            # 渲染后 20ms 内即使有新数值也不重绘；满 50ms 才重绘
+            v.feed(encode_debug(dict(st, ts_ms=60100), self.prot), now=60.12)
+            self.assertFalse(v.tick(now=60.12))
+            self.assertEqual(len(calls), 1)
+            # 刚显示过图像时，纯数值刷新不抢在下一次图像前；图像断流 >120ms 才刷新
+            self.assertFalse(v.tick(now=60.151))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(v.tick(now=60.23))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(v.n_img_drawn, 1)           # 仅数值更新，未重复计图像帧
+        finally:
+            viewer.cv2.imshow = orig_imshow
+
+    def test_latest_image_wins_and_tick_caps_rate(self):
+        v = viewer.Viewer(self.prot, win="RM test latest image", render_hz=20.0)
+        calls = []
+        orig_imshow = viewer.cv2.imshow
+        viewer.cv2.imshow = lambda win, img: calls.append(img.shape)
+        try:
+            red = np.full((540, 720, 3), (0, 0, 255), np.uint8)
+            green = np.full((540, 720, 3), (0, 255, 0), np.uint8)
+            blue = np.full((540, 720, 3), (255, 0, 0), np.uint8)
+            v.feed(encode_jpeg_frame(red, ts_ms=10000, seq=1, quality=85, prot=self.prot), now=0.00)
+            v.feed(encode_jpeg_frame(green, ts_ms=10100, seq=2, quality=85, prot=self.prot), now=0.04)
+            v.feed(encode_jpeg_frame(blue, ts_ms=10200, seq=3, quality=85, prot=self.prot), now=0.08)
+            self.assertIsNone(v.last_img)
+            self.assertTrue(v.tick(now=0.20))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(v.n_img, 3)
+            self.assertEqual(v.n_img_drawn, 1)
+            self.assertEqual(v.n_img_skipped, 2)
+            self.assertEqual(v.last_img_meta["seq"], 3)
+            self.assertAlmostEqual(v.last_img_queue_ms, 120.0, delta=1.0)
+            # 底图是最后到的纯蓝图：右下角未被 HUD 覆盖的像素应是蓝色
+            px = v.last_rendered[500, 650].astype(int)
+            self.assertGreater(int(px[0]), 180)
+            self.assertLess(int(px[2]), 80)
+            # 新图 0.21 到，但要到 0.25 之后才允许下一次重绘
+            yellow = np.full((540, 720, 3), (0, 255, 255), np.uint8)
+            v.feed(encode_jpeg_frame(yellow, ts_ms=10300, seq=4, quality=85, prot=self.prot), now=0.21)
+            self.assertFalse(v.tick(now=0.24))
+            self.assertEqual(v.last_img_meta["seq"], 3)
+            self.assertTrue(v.tick(now=0.251))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(v.last_img_meta["seq"], 4)
+            self.assertEqual(v.n_img_drawn, 2)
+            px = v.last_rendered[500, 650].astype(int)
+            self.assertLess(int(px[0]), 80)
+            self.assertGreater(int(px[1]), 180)
+            self.assertGreater(int(px[2]), 180)
+        finally:
+            viewer.cv2.imshow = orig_imshow
+
+    def _jpeg_near(self, target_bytes=22000):
+        img = make_base(720, 540)
+        best = None
+        for q in range(95, 20, -2):
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])
+            self.assertTrue(ok)
+            n = len(buf)
+            if best is None or abs(n - target_bytes) < abs(best[1] - target_bytes):
+                best = (buf.tobytes(), n, q)
+            if n <= target_bytes:
+                break
+        return best
+
+    def test_stress_10s_25hz_numeric_10hz_22kb_image_no_backlog(self):
+        """10 秒模拟：25Hz cmd16 + 10Hz cmd17（~22KB JPEG），图像优先显示（上限 20Hz）。
+
+        使用注入的单调时钟精确模拟 10 秒，不真的 sleep。断言显示接近 10fps、
+        每张图都在下一拍显示、旧图不积压、单次渲染含 imshow < 50ms。
+        """
+        jpeg, jlen, q = self._jpeg_near(22000)
+        print("\n[stress] jpeg %d bytes (q=%d), 10s: 250 cmd16 + 100 cmd17" % (jlen, q))
+        self.assertGreater(jlen, 15000)
+        self.assertLess(jlen, 28000)
+        img_wires = []
+        img_ts = []
+        for i in range(100):
+            ts = 1000 + int(round((0.05 + i * 0.10) * 1000))
+            img_ts.append(ts)
+            img_wires.append(proto.encode_image_frame(jpeg, 720, 540, seq=i + 1, ts_ms=ts,
+                                                       protocol=self.prot))
+        num_wires = []
+        for i in range(250):
+            ts = 1000 + int(round(i * 0.04 * 1000))
+            num_wires.append(encode_debug(make_state(ts_ms=ts, seq=i), self.prot))
+
+        v = viewer.Viewer(self.prot, win="RM test stress 10s", render_hz=20.0)
+        calls = []
+        orig_imshow = viewer.cv2.imshow
+        viewer.cv2.imshow = lambda win, img: calls.append(img.shape)
+        try:
+            img_i = 0
+            num_i = 0
+            shown = []          # [(t, seq)]
+            last_drawn = 0
+            t0 = time.perf_counter()
+            for ms in range(0, 10001):
+                t = ms / 1000.0
+                while num_i < 250 and num_i * 0.04 <= t + 1e-9:
+                    v.feed(num_wires[num_i], now=t)
+                    num_i += 1
+                while img_i < 100 and 0.05 + img_i * 0.10 <= t + 1e-9:
+                    v.feed(img_wires[img_i], now=t)
+                    img_i += 1
+                v.tick(now=t)
+                if v.n_img_drawn != last_drawn:
+                    last_drawn = v.n_img_drawn
+                    shown.append((t, v.last_img_meta.get("seq")))
+            wall = time.perf_counter() - t0
+        finally:
+            viewer.cv2.imshow = orig_imshow
+
+        print("[stress] wall=%.2fs n_raw=%d imshow=%d img_drawn=%d skipped=%d render(max/avg)=%.2f/%.2fms "
+              "feed(max/avg)=%.2f/%.2fms queue(max/avg)=%.1f/%.1fms img_fps=%.2f draw_fps=%.2f" % (
+                  wall, v.n_raw, len(calls), v.n_img_drawn, v.n_img_skipped,
+                  v.render_ms_max, v.render_ms_total / v.n_frames_rendered,
+                  v.feed_ms_max, v.feed_ms_total / v.feed_calls,
+                  v.img_queue_ms_max, v.img_queue_ms_total / v.n_img_drawn,
+                  (len(shown) - 1) / (shown[-1][0] - shown[0][0]),
+                  (v.n_frames_rendered - 1) / (v.draw_times[-1] - v.draw_times[0])))
+        self.assertEqual(v.n_raw, 350)
+        self.assertEqual(v.n_data, 250)
+        self.assertEqual(v.n_img, 100)
+        self.assertEqual(len(calls), v.n_frames_rendered)
+        # 每张图都显示，没有积压/跳过；最后显示的就是最后收到的第 100 张
+        self.assertEqual(v.n_img_drawn, 100)
+        self.assertEqual(v.n_img_skipped, 0)
+        self.assertIsNone(v.pending_img)
+        self.assertEqual([s for _, s in shown], list(range(1, 101)))
+        self.assertEqual(v.last_img_meta["seq"], 100)
+        self.assertAlmostEqual(shown[-1][1], 100)
+        # 图像显示帧率 ≈ 10fps，相邻图像显示间隔 ≤ 2 个 50ms 显示节拍
+        img_fps = (len(shown) - 1) / (shown[-1][0] - shown[0][0])
+        self.assertGreater(img_fps, 9.5)
+        self.assertLess(img_fps, 10.5)
+        max_gap = max(shown[i + 1][0] - shown[i][0] for i in range(len(shown) - 1))
+        self.assertLessEqual(max_gap, 0.12)
+        # imshow 不是每包一次：350 个数据报只重绘约 100 次（跟随 10Hz 新图）
+        draw_fps = (v.n_frames_rendered - 1) / (v.draw_times[-1] - v.draw_times[0])
+        self.assertGreater(draw_fps, 9.5)
+        self.assertLessEqual(draw_fps, 10.6)
+        self.assertLessEqual(v.n_frames_rendered, 103)
+        self.assertGreater(v.n_frames_rendered, 99)
+        self.assertEqual(len(calls), v.n_frames_rendered)
+        # 单次渲染（含解 JPEG、矢量重绘、imshow 调用）与收包处理都远低于 50ms
+        self.assertLess(v.render_ms_max, 50.0)
+        self.assertLess(v.render_ms_total / v.n_frames_rendered, 25.0)
+        # feed 含协议 CRC16（纯 Python，22KB 图约 8ms）；偶发 GC/调度尖峰放宽到 100ms，
+        # 真正的“单帧显示逻辑 <50ms”由上面的 render_ms_max 断言。
+        self.assertLess(v.feed_ms_max, 100.0)
+        self.assertLess(v.feed_ms_total / v.feed_calls, 20.0)
+        # 图像从到达到显示的排队延迟不累积：最多等一个 50ms 显示节拍
+        self.assertLess(v.img_queue_ms_max, 60.0)
+        self.assertLess(v.img_queue_ms_total / v.n_img_drawn, 40.0)
+        # 最后一张图仍与数值帧配上并画出矢量框
+        self.assertIsNotNone(v.state_for_image(v.last_img_meta["ts_ms"])[0])
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
 
     def test_performance_render_720p(self):

@@ -166,11 +166,11 @@ struct LinkConfig {
   bool enabled = false;
   std::string device;        // 串口设备（serial）或 SocketCAN 接口名（can，如 can0）
   int baud = 460800;
-  double tx_hz = 100.0;      // 缺省发送频率上限 100 Hz（YAML transport.ec.tx_hz / debug.tx_hz 覆盖）
+  double tx_hz = 50.0;       // 缺省发送频率上限 50 Hz（YAML transport.ec.tx_hz / debug.tx_hz 覆盖）
   int heartbeat_ms = 100;
   int timeout_ms = 200;
   OutputMode output_mode = OutputMode::kPosition;   // 位置环 / 速度环
-  double assist_hz = 20.0;   // 操作手提示帧的频率 20 Hz（0 = 不发）
+  double assist_hz = 25.0;   // 操作手提示帧的频率 25 Hz（0 = 不发）
   // debug 专用
   std::string mode = "serial";   // serial | udp | file
   std::string udp_host = "127.0.0.1";

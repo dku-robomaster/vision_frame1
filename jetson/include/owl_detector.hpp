@@ -1,29 +1,34 @@
-// owl_detector.hpp —— 主循环默认检测器（类名与日志前缀保留兼容）
+// owl_detector.hpp —— 主循环默认检测器：OWL-ViT TensorRT 提案 + OpenCV 三目标框内精修
 //
-// 三目标检测路径：
-//   armor      — OWL-ViT TensorRT 提案 + OpenCV 框内精修：灯条配对 + 颜色分类（蓝 BS(6)/红 RS(13)/未知丢弃）；
-//                旧 led_square 聚焦通道仍保留给 armor；
-//   dot_matrix — 纯 OpenCV 几何（include/led_square_detector.hpp）：蓝/红颜色候选 → LED 结构拒真 →
-//                凸包边线 TLS 亚像素拟合；按候选实测光色输出蓝屏 BS(6)/红屏 RS(13)，每色最多 1 个；
-//                同步 detect() 与异步 submit/collect 都不加载 engine、不跑 TensorRT/CUDA、不读阈值；
-//   green_tape — 纯 OpenCV 几何（include/green_tape_detector.hpp）：HSV 绿色 mask → 四边形门槛 →
-//                粘连胶带卷剥离 → 凸包边线亚像素拟合；固定输出 BS(6)，不跑 TensorRT/CUDA。
-//   输出四角 TL→BL→BR→TR，bbox 为四角外接框；dot_matrix/green_tape 的 conf 为几何质量分（clamp 到 (0,1]）。
+// 流程：
+//   1) BGR 帧 letterbox 到 512×512（保持宽高比、RGB 归一化、0 填充）→ OWL encoder engine；
+//   2) 图像侧 256 个 proposal embedding 与缓存文本 embedding 做点积 + shift/scale → sigmoid；
+//      逐提示词阈值 + argmax → 反 letterbox 回原图 → 跨提示词 IoU 0.55 NMS，取前 4 个候选框；
+//   3) 每个候选框内按当前目标精修（移植 owl/target_refiner.py）：
+//        armor      — 灯条配对 + 灯条颜色分类：蓝 → 6（BS），红 → 13（RS），未知丢弃；
+//        dot_matrix — 按 LED 颜色分类：蓝屏 → 6（BS），红屏 → 13（RS）。暗底 LED 方屏走
+//                     led_square+contour（含断环兜底），颜色取方框内实测主导色；旧的彩色高饱和
+//                     面板（_find_panel_scaled）不带颜色时回退到当前生效提示词行
+//                     （row 0=Blue → BS，row 1=Red → RS）；
+//        green_tape — 绿色电工胶带目标：不走框内精修，也不依赖 OWL 分数；postprocess 直接调用
+//                     green_tape_detector.hpp 的全图绿色 mask → 连通域 → 凸包 4 点近似，取绿色
+//                     面积最大的 1 个候选，不做颜色分类，固定 → 6（BS）（与红蓝无关），
+//                     conf=clamp(几何 score 0.80~1.0)；
+//   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine score)。
 //
 // 检测目标 target ∈ {armor, green_tape, dot_matrix}：
 //   默认读 rm_config.yaml 的 model.prompt_mode，RM_OWL_TARGET（pipeline/rm_infer/test 的 --target）覆盖；
 //   提示词组取 model.prompts.<target>，阈值取 model.thresholds.<target>，索引取 model.prompt
-//   （RM_OWL_PROMPT_INDEX 覆盖）。仅 armor 每帧把当前生效的一行送 OWL（Q=1）；dot_matrix / green_tape
-//   的 prompt/阈值/embedding 仍按原规则启动校验，但不参与几何判定；set_active_prompt_row() 保留。
+//   （RM_OWL_PROMPT_INDEX 覆盖）。每帧只把当前生效的一行送 OWL（Q=1）。
 //   组大小固定：armor / green_tape 必须恰好 1 条（只有索引 0）；dot_matrix 必须恰好 2 条，
 //   约定 0 = Blue LED（我方红方时检测敌方蓝方），1 = Red LED（我方蓝方时检测敌方红方）。
 //   rm_pipeline 在自动模式下由 detection 线程按 g_our_color 同步调用 set_active_prompt_row() 切行；
 //   显式 --prompt-index / RM_OWL_PROMPT_INDEX 时固定该行，不随阵营切换。
-//   文本 embedding 与元数据按目标取 engine 同目录（或 RM_OWL_TEXT_META/EMBED 指定）的 owl_text_<target>.json + .bin；
+//   文本 embedding 与元数据按目标取 engine 同目录的 owl_text_<target>.json + .bin；
 //   json 提供 mode/embed_file/embed_dim/md5/nms/面积/框数等参数，其 mode 与 prompts 必须与所选目标/YAML 一致。
 // YAML 路径可用 RM_OWL_CONFIG 覆盖（默认 config/rm_config.yaml，相对启动 cwd）。改 YAML 后需重启程序生效，
 // 运行中不热加载 prompts/阈值（json/bin 变化也要重启后生效）。
-// 注意：green_tape（绿色电工胶带测试目标）只允许在 test 运行模式下启用——这条规则仍由 rm_pipeline 启动前校验。
+// 注意：green_tape（绿色电工胶带测试目标）只允许在 test 运行模式下启用——这条规则由 rm_pipeline 在打开相机/引擎前校验。
 #pragma once
 
 #include <memory>
