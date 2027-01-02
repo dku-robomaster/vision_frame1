@@ -6,15 +6,23 @@
 //      逐提示词阈值 + argmax → 反 letterbox 回原图 → 跨提示词 IoU 0.55 NMS，取前 4 个候选框；
 //   3) 每个候选框内按当前目标精修（移植 owl/target_refiner.py）：
 //        armor      — 灯条配对 + 灯条颜色分类：蓝 → 6（BS），红 → 13（RS），未知丢弃；
-//        dot_matrix — 按 LED 颜色分类：蓝屏 → 6（BS），红屏 → 13（RS）。暗底 LED 方屏走
-//                     led_square+contour（含断环兜底），颜色取方框内实测主导色；旧的彩色高饱和
-//                     面板（_find_panel_scaled）不带颜色时回退到当前生效提示词行
-//                     （row 0=Blue → BS，row 1=Red → RS）；
-//        green_tape — 绿色电工胶带目标：不走框内精修，也不依赖 OWL 分数；postprocess 直接调用
-//                     green_tape_detector.hpp 的全图绿色 mask → 连通域 → 凸包 4 点近似，取绿色
-//                     面积最大的 1 个候选，不做颜色分类，固定 → 6（BS）（与红蓝无关），
-//                     conf=clamp(几何 score 0.80~1.0)；
-//   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine score)。
+//        dot_matrix — OWL 主检测路线保留：颜色候选 → 4×ROI → OWL 评分框选 → 框内 LED 方屏精修
+//                     （亮环外沿，严格轮廓路径升级为 TLS 亚像素边线拟合，断环兜底保留），颜色取
+//                     实测主导色：蓝屏 → 6（BS），红屏 → 13（RS）；旧的彩色高饱和面板
+//                     （_find_panel_scaled）不带颜色时回退到当前生效提示词行（row 0=Blue → BS，
+//                     row 1=Red → RS）。每帧 OWL 实测再送入 plate_tracker.hpp 的 PlateTracker
+//                     （每色多板假设/四槽环/遮挡 ROI 局部搜索恢复，恢复解 conf≤0.48；恢复只用
+//                     led_square 局部候选 + 颜色支撑核实，不替换 OWL 全帧主检测；纯预测不输出）。
+//                     RM_DOT_TRACK=0 回退旧单帧 OWL 输出；
+//        green_tape — 绿色电工胶带目标：HSV 几何候选（green_tape_detector.hpp：绿色 mask → 连通域
+//                     → 四边形门槛 → 粘连胶带卷剥离 → 凸包边线 TLS 亚像素拟合）→ 以候选 bbox 中心裁
+//                     3.5× 正方形 ROI（≥64、≤min(W,H)、越界平移回图内）→ resize 512 送 OWL →
+//                     当前 prompt row0 "a green tape board" 在 256 proposal 上的最大 sigmoid ≥
+//                     max(thresholds.green_tape, DetectOptions.conf_thres) 才确认通过 → 输出该
+//                     候选；不做颜色分类，固定 → 6（BS），conf=clamp(几何质量分)。分数不足（胶带卷/
+//                     背景/非目标绿物）返回空。同步 detect() 与异步 submit/collect 均生效（异步在
+//                     submit 阶段算一次候选并缓存到双槽，collect 后处理复用）；
+//   4) 输出四角 TL→BL→BR→TR，bbox 为四角外接框，conf=clamp(refine/几何 score)。
 //
 // 检测目标 target ∈ {armor, green_tape, dot_matrix}：
 //   默认读 rm_config.yaml 的 model.prompt_mode，RM_OWL_TARGET（pipeline/rm_infer/test 的 --target）覆盖；
@@ -62,6 +70,10 @@ class OwlDetector : public Detector {
   // 且调用方应先收完在途帧（避免上一帧用新行解码）。越界/未加载返回 false。
   // dot_matrix 行约定：0=Blue（我方红→敌方蓝），1=Red（我方蓝→敌方红）。
   bool set_active_prompt_row(int row);
+
+  // dot_matrix 时序跟踪器清零：仅测试/批量互不相关图片时用来隔离历史假设与环模型；
+  // 主循环不调用（连续视频帧需要保留时序状态）。
+  void reset_tracking();
 
   // ---- 异步流水接口（主循环用）：CPU 预处理/后处理与 GPU 推理重叠，结果顺序不变 ----
   // submit_async：预处理后用当前 CUDA stream 入队 H2D → TensorRT → D2H，立刻返回。

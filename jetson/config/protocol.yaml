@@ -531,11 +531,11 @@ frames:
   # 变长区：一整张 JPEG 原样追在后面，长度就是 jpeg_len
   #
   # 为什么发 JPEG 不发原图：1440×1080 的 BGR 原图 4.6 MB/帧，网口也吃不住；
-  # 缩到 720 宽 + JPEG 质量 75，一帧约 40 KB，10 fps 就是 400 KB/s。
+  # 缩到 640 宽 + JPEG 质量 65，无叠加底图约 19 KB/帧，25 fps 约 0.47 MB/s。
   - name: debug_image
     cmd: 17
     ver: 1
-    desc: 视觉 → PC（监看通道）：叠加后的整幅合成画面，JPEG 压缩
+    desc: 视觉 → PC（监看通道）：整幅监看画面 JPEG（clean_base=true 时为无叠加底图，由 PC viewer 重画矢量叠加）
     fields:
       - name: seq
         type: u16

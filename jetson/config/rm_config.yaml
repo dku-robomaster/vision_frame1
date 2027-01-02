@@ -222,7 +222,7 @@ target_filter:
       branch_depth_ratio: 3.0       # PnP 两支深度差超过这个倍数 → 关键点退化
       max_reproj_px: 8.0            # 重投影 RMS 误差上限
       led_square: true              # 2027 新方形 LED 点阵装甲板快速通道（颜色候选→聚焦裁剪→LED 方框精修）
-    green_tape:                # 绿色电工胶带目标（贴旧装甲板；仅 test 模式；全图颜色几何检出，不依赖 OWL 分数）
+    green_tape:                # 绿色电工胶带目标（贴旧装甲板；仅 test 模式；HSV 几何候选→ROI→OWL prompt 评分确认→亚像素精修）
       aspect_min: 0.45         # 150 帧实测投影四边形 aspect 0.551~1.626（132×54 正面投影 2.444）
       aspect_max: 2.60         # 覆盖 132/54=2.444 的正面投影上限并留余量
       width_mm: 132.0          # PnP 物点：与旧装甲板一致 132×54 mm
@@ -422,16 +422,18 @@ model:
   # ⚠ engine 与芯片型号 + TensorRT 版本绑定；旧的 YOLO best_fp16.engine 仍保留供 TrtModule 对照。
   engine: models/encoder_512_fp16.engine
   input_size: 512           # OWL encoder 固定输入边长 512（engine 里烤死；DetectOptions.input_w 对 OWL 不生效）
-  conf_thres: 0.04          # OWL 全局最低分下限：armor/dot_matrix 实际阈值 = max(thresholds[target], conf_thres)，
-                            # 两者阈值（0.060/0.050）都高于 0.04；green_tape 走纯颜色几何检出，不受该阈值影响
-                            # （thresholds.green_tape=0.020 仅作 OWL 配置/元数据校验，不参与几何判定）
+  conf_thres: 0.02          # OWL 全局最低分下限：实际阈值 = max(thresholds[target], conf_thres)。
+                            # armor/dot_matrix 阈值（0.060/0.050）高于 0.02，实际阈值不变；
+                            # green_tape 用 OWL prompt "a green tape board" 分数确认，实际阈值 = max(0.020, 0.02)=0.020
+                            # （原 0.04 会把 green_tape 的 0.02~0.04 真实目标抬掉）
   nms_iou: 0.55             # 旧 YOLO 读取键；OWL 的 proposal NMS 阈值在 owl_text_<target>.json（默认 0.55）
   num_classes: 14           # 类别编号仍按 types.h：0..13；armor 蓝 BS(6)/红 RS(13)；dot_matrix 按 LED 颜色：蓝屏 BS(6)/红屏 RS(13)；green_tape 固定 BS(6)
   # ── OWL 检测目标与提示词（每帧只挂载当前生效的一行；改完 YAML 需重启程序生效，不热加载）──
   # 三个检测目标（每个目标只对应固定条数的 prompt，加载时严格校验行数）：
   #   armor      装甲板（灯条配对 / LED 方框兜底 + B−R 颜色分类：蓝 6=BS / 红 13=RS）：1 条，row 0
-  #   green_tape 绿色电工胶带目标（贴旧装甲板；全图绿色 mask 几何检出，不依赖 OWL 分数，不做颜色分类，
-  #              输出 6=BS；⚠ 只允许 --mode test）：1 条，row 0
+  #   green_tape 绿色电工胶带目标（贴旧装甲板；HSV 几何候选→候选 bbox 为中心的 3.5× 正方形 ROI 512×512
+  #              →OWL-ViT 对 row 0 prompt 取最大 sigmoid ≥ threshold 才确认通过→亚像素精修输出；
+  #              不做颜色分类，输出 6=BS，conf=几何质量分；⚠ 只允许 --mode test）：1 条，row 0
   #   dot_matrix 点阵屏/LED 面板（按 LED 颜色分类：蓝屏 6=BS / 红屏 13=RS；LED 方框路径取实测主导色，旧面板路径回退当前提示词行；完整管线按 class 颜色与所选阵营 is_enemy 过滤/映射）：恰好 2 条
   #              row 0 = 蓝方屏 Blue LED  prompt（我方红方时检测敌方蓝方用）
   #              row 1 = 红方屏 Red  LED  prompt（我方蓝方时检测敌方红方用）
@@ -444,15 +446,15 @@ model:
   # tools/gen_owl_text_embed.py 重新生成对应 owl_text_<target>.{bin,json}。
   prompt_mode: dot_matrix   # 默认检测目标：armor / green_tape / dot_matrix（默认 test 模式 + 点阵屏）
   prompt: 0                 # 启动初始行 / 显式固定时的索引（0 起）：armor、green_tape 只能 0；dot_matrix 0=Blue / 1=Red
-  thresholds:               # 各目标默认阈值，必须在 (0,1)；armor/dot_matrix 实际阈值 = max(thresholds[target], conf_thres)；
-                            # green_tape 纯颜色几何检出（conf≈0.80~1.00），本组阈值仅作 OWL 配置/元数据校验
+  thresholds:               # 各目标默认阈值，必须在 (0,1)；实际阈值 = max(thresholds[target], conf_thres)；
+                            # green_tape 用 ROI OWL prompt 分数门控（推荐 0.020；conf 仍输出几何质量分）
     armor: 0.060            # 装甲板（2026-12-30 保留词旧参考图实测 0.121~0.714，阈值 0.060）
-    green_tape: 0.020       # 绿色电工胶带目标（仅 test 模式；纯颜色几何 conf≈0.80~1.00，本阈值仅作 OWL 配置/元数据校验，不参与几何判定）
+    green_tape: 0.020       # 绿色电工胶带目标（仅 test 模式；ROI OWL prompt "a green tape board" 最大 sigmoid ≥0.020 才确认，conf 输出几何质量分）
     dot_matrix: 0.050       # 点阵屏 2027（蓝/红各 1 条实测词；官方 216 帧 PC 复现 refined 命中 蓝 106/106=100.00%、红 110/110=100.00%）
   prompts:                  # 每个目标一组；组内顺序与 models/owl_text_<target>.bin 的行一一对应
     armor:                  # 1 条（从旧 8 条中按实测最通用保留；row 0）
       - "a glowing robot vehicle in a competition"
-    green_tape:             # 1 条（row 0）；全图颜色几何检出，prompt/embedding 仅保留合法 OWL 配置；改文本后必须重新生成 owl_text_green_tape.bin/json
+    green_tape:             # 1 条（row 0）；用于 ROI OWL 评分确认（"a green tape board"，阈值 0.020）；改文本后必须重新生成 owl_text_green_tape.bin/json
       - "a green tape board"
     dot_matrix:             # 2 条；row 0 = Blue（我方红→敌方蓝），row 1 = Red（我方蓝→敌方红）
       # 2026-12-31 多子代理在 2027 官方 216 帧（蓝 106 / 红 110）上筛选，dotcheck-b 在 PC 512 C++ refine 真命中口径复测；阈值保持 0.050。
@@ -597,7 +599,7 @@ transport:
   # 收图：PC 上跑 `python pc\monitor\viewer.py --udp 5600`
   debug:
     enabled: true         # 要不要这条链路。比赛模式会强制关，不受这里影响
-    mode: udp             # 必须 udp：720 宽的 JPEG 约 40 KB，10 fps = 400 KB/s，
+    mode: udp             # 必须 udp：640 宽 JPEG 约 20 KB 左右，25 fps 约 0.5 MB/s，
                           # 串口（115200 = 11.5 KB/s）根本装不下
     udp_host: 10.203.1.81        # PC 的 IP（当前 WLAN 单播；广播 255.255.255.255 在这台 PC/路由器上收不到）——
                           # 只要是同一个网段，PC 那边就能收到。
@@ -606,10 +608,10 @@ transport:
     tx_hz: 25             # 数值帧（cmd 16）频率。画面帧另有 image_fps
     send_detections: true # 数值帧里要不要带逐框四角点
     send_images: true     # 要不要发画面（cmd 17）。关了就只能看数字
-    image_fps: 10         # 画面帧率。网线稳可以到 15；无线丢包就降到 5
-    image_max_width: 720  # 最长边缩到这个宽度再编码（1440→720 正好一半，最快）
-    image_quality: 75     # JPEG 质量 1-100。要看清装甲板上的数字就调到 85
-    image_max_bytes: 30000 # 单帧（帧头+JPEG+CRC）上限；WiFi 上 >36KB 会丢，超限自动降质量/缩图
+    image_fps: 25         # 画面帧率上限：累加节拍发最新帧，不再把到点前取到的帧丢掉；WiFi 丢包就降到 20
+    image_max_width: 640  # 最长边缩到这个宽度再编码（1440×1080 → 640×480）；底图干净压缩更省
+    image_quality: 65     # JPEG 质量 1-100；给 PC 的底图只负责画质底子，矢量标记由 viewer 重画
+    image_max_bytes: 26000 # 单帧（帧头+JPEG+CRC）上限，约 25.4 KB；WiFi 上 >36KB 会丢，超限自动降质量/缩图
     clean_base: true      # true = 发给 PC 的监看画面用无叠加底图，由 PC viewer 按 cmd16 数值坐标重画清晰矢量叠加（无旧叠加重影）；
                           # Jetson 本地显示/存图仍保留旧叠加；默认 false 保持旧 viewer 和 functional_test --make-video 兼容
     device: /dev/ttyUSB0  # mode=serial 时的串口（不推荐：带宽不够，画面要降到 1 fps）

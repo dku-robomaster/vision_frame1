@@ -3,14 +3,18 @@
 // Python 参考实现在 owl/（Jetson ~/owlvit/）：owl_rt.py（预处理/TRT/解码）、
 // target_refiner.py（框内精修路径）、owl_targets.py（proposal 过滤/NMS）。
 // 本文件逐项移植这些逻辑，输出 rm::Detection（pts TL→BL→BR→TR）：
-//   · armor      ：灯条配对 + 灯条 B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
-//   · dot_matrix ：按 LED 颜色分类 → 蓝屏 6=BS / 红屏 13=RS。暗底 LED 方屏走
-//                  led_square+contour（含断环兜底），颜色取方框内实测主导色；
-//                  旧的彩色高饱和面板路径（_find_panel_scaled）不带颜色，回退到当前
-//                  生效提示词行（row 0=Blue → BS，row 1=Red → RS）；
-//   · green_tape ：绿色电工胶带目标——全图绿色 mask → 连通域 → 凸包 4 点近似
-//                  （green_tape_detector.hpp 的 rm::green_tape::detect，不依赖 OWL 分数），
-//                  不做颜色分类，固定输出 6=BS（与红蓝无关）；
+//   · armor      ：OWL-ViT 提案 + 框内灯条配对 / B−R 颜色分类 → 6=BS（蓝）/ 13=RS（红），未知丢弃；
+//   · dot_matrix ：颜色候选 → 4×ROI → OWL 评分框选 → refine_led_square_in_box 亮环外沿精修
+//                  （严格轮廓路径为凸包边线 TLS 亚像素拟合 + 小目标凸包顶点拟合后备，断环兜底保留；
+//                  不调用 outer_quad_fit 外扩到灰壳）；按实测 LED 颜色输出蓝屏 6=BS / 红屏 13=RS；
+//                  每帧 OWL 实测再送入 plate_tracker.hpp 的 PlateTracker（每色多板假设/四槽环/
+//                  遮挡 ROI 局部搜索恢复，恢复 conf≤0.48、纯预测不输出；RM_DOT_TRACK=0 回退旧单帧 OWL）；
+//   · green_tape ：HSV 几何候选（green_tape_detector.hpp：HSV mask → 连通域 → 四边形门槛 → 胶带卷
+//                  剥离 → 凸包边线 TLS 亚像素拟合）→ 以候选 bbox 中心裁 3.5× 正方形 ROI
+//                  （≥64、≤min(W,H)、越界平移回图内）→ resize 512 送 OWL → 用当前 green_tape
+//                  prompt（row 0 "a green tape board"）在 256 proposal 上的最大 sigmoid 分数门控
+//                  （实际阈值 = max(thresholds.green_tape, conf_thres)，YAML 0.020/0.020）→
+//                  通过才输出该几何候选（class=6 BS，conf=几何质量分，不做颜色分类），分数不足返回空；
 //   conf=clamp(refine/几何 score)。
 // 文本 embedding/元数据按目标取 models/owl_text_<target>.json/.bin；每帧只把当前生效的一行送 OWL。
 // 组大小：armor / green_tape 恰好 1 条；dot_matrix 恰好 2 条（0=Blue 我方红时用，1=Red 我方蓝时用）。
@@ -44,6 +48,8 @@
 
 #include "config.hpp"
 #include "green_tape_detector.hpp"
+#include "plate_tracker.hpp"
+#include "subpixel_quad_fit.hpp"
 
 namespace rm {
 namespace {
@@ -755,7 +761,8 @@ std::vector<RefinedArmor> refine_in_box_armor(const cv::Mat& frame_bgr,
 //   · dot_matrix：先走 _find_panel_scaled 彩色高饱和面板路径（不带颜色信息，输出时回退
 //                 当前提示词行）；返回空时走 LED 方框路径（refine_led_square_in_box，含断环兜底，
 //                 带方框内实测主导色 led_color：蓝屏 BS(6)/红屏 RS(13)）；
-//   · green_tape：不走框内精修，postprocess 直接调用 green_tape_detector.hpp 的全图颜色几何检出。
+//   · green_tape：不走框内精修；postprocess 用 submit/detect 阶段缓存的 green_tape::detect 候选，
+//                 以 ROI OWL 当前 prompt 最大 sigmoid 分数门控后输出（见 postprocess 顶部）。
 // RM_OWL_SUBPIXEL=1 时同样可走可选亚像素精修（对应 Python subpixel=True 分支）。
 struct RefinedTarget {
   std::string type;                     // "dot_matrix"
@@ -1121,6 +1128,34 @@ FocusRoi choose_led_focus(const cv::Mat& frame_bgr, const std::vector<LedSquareC
   return f;
 }
 
+// green_tape 的 OWL 确认 ROI（greentape_eval 口径）：以 HSV 几何候选 quad 的 bbox 中心裁正方形，
+// side = max(bbox_w, bbox_h) × 3.5，夹到 [64, min(W,H)]，越界平移回图内；正方形 ROI 送 OWL
+// 时直接缩放 512×512（preprocess 的 letterbox 对正方形不产生填充）。OWL 只用当前 green_tape
+// prompt（row 0 "a green tape board"）的最大 sigmoid 分数做门控；候选由 green_tape_detector 给出。
+FocusRoi choose_green_focus(const cv::Mat& frame_bgr, const green_tape::Candidate& c) {
+  FocusRoi f;
+  const int W = frame_bgr.cols, H = frame_bgr.rows;
+  if (W < 8 || H < 8) return f;
+  float x0 = c.quad[0].x, x1 = c.quad[0].x, y0 = c.quad[0].y, y1 = c.quad[0].y;
+  for (int i = 1; i < 4; ++i) {
+    x0 = std::min(x0, c.quad[i].x); x1 = std::max(x1, c.quad[i].x);
+    y0 = std::min(y0, c.quad[i].y); y1 = std::max(y1, c.quad[i].y);
+  }
+  const float bw = x1 - x0, bh = y1 - y0;
+  int side = static_cast<int>(std::lround(static_cast<double>(std::max(bw, bh)) * 3.5));
+  const int max_side = std::min(W, H);
+  side = std::min(std::max(side, 64), max_side);
+  side &= ~1;   // 偶数：preprocess round_even 不引入填充
+  if (side < 32) return f;
+  const int cx = static_cast<int>(std::lround(0.5 * static_cast<double>(x0 + x1)));
+  const int cy = static_cast<int>(std::lround(0.5 * static_cast<double>(y0 + y1)));
+  f.active = true;
+  f.w = side; f.h = side;
+  f.x = std::max(0, std::min(W - side, cx - side / 2));
+  f.y = std::max(0, std::min(H - side, cy - side / 2));
+  return f;
+}
+
 // 在给定 bbox 内精修暗底 LED 方形屏（2027 新装甲板 / 点阵屏），输出 TL,BL,BR,TR 四角。
 // 与 find_panel_scaled（要求面板 ≥60% 面积高饱和，只适合全亮旧屏）互补：
 // 本函数找“亮 LED 边框 + 中央数字”的方形外轮廓（minAreaRect），并计算主导色。
@@ -1247,12 +1282,62 @@ bool refine_led_square_in_box(const cv::Mat& frame_bgr, const float bbox[4],
     const double sat_frac = static_cast<double>(bright_n) / static_cast<double>(std::max(1LL, inside_n));
     if (sat_frac < 0.06) continue;
     if (fill >= 0.55) {
-      // ---- 原有严格路径：逻辑与阈值完全不变 ----
+      // ---- 严格轮廓路径：评分公式与阈值不变；四角由 minAreaRect 升级为亮环 mask 边线
+      // TLS 亚像素拟合（口径仍是亮环外沿，不调用 outer_quad_fit 外扩到屏模块/灰壳）。
+      // 拟合失败或面积越界时回退旧 minAreaRect 四角。RM_OWL_QUAD_FIT=0 可旁路对照。 ----
+      static const bool use_quad_fit = [] {
+        const char* e = std::getenv("RM_OWL_QUAD_FIT");
+        return !(e != nullptr && std::strcmp(e, "0") == 0);
+      }();
+      std::array<cv::Point2f, 4> fitq = quad;
+      if (use_quad_fit) {
+        std::vector<cv::Point> nz;
+        cv::Mat filled = cv::Mat::zeros(rh, rw, CV_8U);
+        const std::vector<std::vector<cv::Point>> polys = {c};
+        cv::drawContours(filled, polys, 0, cv::Scalar(255), cv::FILLED);
+        cv::findNonZero(filled, nz);
+        if (nz.size() >= 8) {
+          std::vector<cv::Point> hull;
+          cv::convexHull(nz, hull);
+          cv::Mat hm = cv::Mat::zeros(rh, rw, CV_8U);
+          cv::fillConvexPoly(hm, hull, cv::Scalar(255));
+          const double qa0 = rm::quadfit::quad_area(quad);
+          auto hull_iou = [&](const std::array<cv::Point2f, 4>& q) -> float {
+            cv::Mat qm = cv::Mat::zeros(rh, rw, CV_8U);
+            std::vector<cv::Point> qp;
+            qp.reserve(4);
+            for (int i = 0; i < 4; ++i) qp.emplace_back(round_even(q[i].x), round_even(q[i].y));
+            cv::fillConvexPoly(qm, qp, cv::Scalar(255));
+            const int inter = cv::countNonZero(qm & hm);
+            const int uni = cv::countNonZero(qm | hm);
+            return uni > 0 ? static_cast<float>(inter) / static_cast<float>(uni) : 0.f;
+          };
+          float best_iou = hull_iou(quad);   // 旧 minAreaRect 基线：拟合必须严格更贴亮环 mask 才采用
+          auto consider = [&](std::array<cv::Point2f, 4> rq) {
+            if (!rm::quadfit::is_convex_quad(rq)) return;
+            // 边线取最外侧 mask 像素中心，实测略外扩 ~0.15~0.35px；向中心收缩 1% 校正。
+            cv::Point2f cen(0.f, 0.f);
+            for (int i = 0; i < 4; ++i) cen += rq[i];
+            cen *= 0.25f;
+            for (int i = 0; i < 4; ++i) rq[i] = cen + 0.99f * (rq[i] - cen);
+            const double qa1 = rm::quadfit::quad_area(rq);
+            if (!(qa1 > 1.0 && qa1 >= 0.55 * qa0 && qa1 <= 1.60 * qa0)) return;
+            const float iou = hull_iou(rq);
+            if (iou > best_iou + 1e-4f) {
+              best_iou = iou;
+              fitq = rq;
+            }
+          };
+          // 候选 1：法向扫描 + TLS（大中目标）；候选 2：凸包顶点分组 + TLS（24~60px 小目标/圆角）。
+          consider(rm::quadfit::fit_quad_to_mask(quad, hm, 0.16, 1.0, 64, 0.10, 0.90, 0.60, 1.50));
+          consider(rm::quadfit::fit_quad_to_convex_hull(hm, quad, 2));
+        }
+      }
       const float score = static_cast<float>(0.55 + 0.25 * std::min(1.0, sat_frac * 2.5) +
                                              0.10 * std::min(1.0, fill));
       for (int i = 0; i < 4; ++i) {
-        quad[i].x += static_cast<float>(ox);
-        quad[i].y += static_cast<float>(oy);
+        quad[i].x = fitq[i].x + static_cast<float>(ox);
+        quad[i].y = fitq[i].y + static_cast<float>(oy);
       }
       if (quad_out) *quad_out = quad;
       if (score_out) *score_out = score;
@@ -1704,6 +1789,8 @@ struct OwlDetector::Impl {
     int width = 0, height = 0, step = 0;
     int nw = 0, nh = 0, left = 0, top = 0;
     FocusRoi focus;          // 本帧送给 OWL 的聚焦 ROI（空 = 整图）
+    bool has_green = false;  // green_tape：submit 阶段缓存的 HSV 几何候选（postprocess 直接使用，
+    green_tape::Candidate green_cand;   // 不再重复跑一遍全图 green_tape::detect）
     float conf_floor = 0.f;
     float pre_ms = 0.f;
     double t_enq_ms = 0.0;
@@ -2210,11 +2297,7 @@ struct OwlDetector::Impl {
               << " prompt_total=" << prompt_total << " prompt_threshold=" << yaml_threshold
               << std::endl;
     std::cout << "  [owl] prompt_selected=\"" << prompts[0] << "\" threshold=" << thresholds[0];
-    if (target == "green_tape") {
-      std::cout << "（绿色几何路径不使用阈值，仅配置校验）";
-    } else {
-      std::cout << "（实际取 max(它, DetectOptions.conf_thres)）";
-    }
+    std::cout << "（实际取 max(它, DetectOptions.conf_thres)；green_tape 用 ROI OWL prompt 分数门控）";
     std::cout << std::endl;
     std::cout << "  [owl] text_embeds=" << embed_path << " [" << prompt_total << "," << embed_dim
               << "] active_row=" << active_prompt << " md5=" << active_md5 << " meta=" << meta_path
@@ -2236,6 +2319,7 @@ struct OwlDetector::Impl {
 
   bool load(const std::string& path) {
     release();
+    dot_tracker.reset();
     engine_path = path;
     if (!load_engine(path)) { release(); return false; }
     if (!load_text_meta()) { release(); return false; }
@@ -2392,20 +2476,118 @@ struct OwlDetector::Impl {
     return props;
   }
 
+  // ---- dot_matrix 时序层：OWL 实测 → PlateTracker（多板假设/四槽环/遮挡 ROI 恢复） ----
+  // 主检测仍是本文件的 OWL 路线（颜色候选 → 4×ROI → OWL 评分框选 → refine_led_square_in_box）；
+  // tracker 只接收每帧 OWL 实测，不回退到 led_square 全帧检测。RM_DOT_TRACK=0 时旁路。
+  rm::dm_track::PlateTracker dot_tracker;
+
+  static bool dot_track_enabled() {
+    const char* e = std::getenv("RM_DOT_TRACK");
+    return !(e != nullptr && std::strcmp(e, "0") == 0);
+  }
+
+  std::vector<Detection> track_dot(const cv::Mat& frame, const std::vector<Detection>& measured) {
+    const int width = frame.cols, height = frame.rows;
+    std::vector<rm::dm_track::TrackerObs> obs;
+    obs.reserve(measured.size());
+    for (const auto& d : measured) {
+      rm::dm_track::TrackerObs o;
+      for (int k = 0; k < 4; ++k) o.quad[k] = cv::Point2f(d.pts[k].x, d.pts[k].y);
+      o.color = (d.class_id == kClassRedSmall) ? 2 : 1;
+      o.score = d.conf;
+      obs.push_back(o);
+    }
+    auto tracked = dot_tracker.step(frame, obs);
+    const bool dbg = std::getenv("RM_OWL_DEBUG") != nullptr;
+    std::vector<Detection> out;
+    out.reserve(std::min<int>(static_cast<int>(tracked.size()), max_targets));
+    for (const auto& t : tracked) {
+      if (static_cast<int>(out.size()) >= max_targets) break;
+      const bool recovered = (t.state == static_cast<int>(rm::dm_track::PlateState::kRecovered));
+      Detection d;
+      d.class_id = (t.color == 2) ? kClassRedSmall : kClassBlueSmall;
+      d.conf = recovered ? std::max(0.05f, std::min(0.48f, t.conf))
+                         : std::max(0.f, std::min(1.f, t.conf));
+      float xmin = 1e9f, ymin = 1e9f, xmax = -1e9f, ymax = -1e9f;
+      for (int k = 0; k < 4; ++k) {
+        d.pts[k].x = std::max(0.f, std::min(static_cast<float>(width - 1), t.quad[k].x));
+        d.pts[k].y = std::max(0.f, std::min(static_cast<float>(height - 1), t.quad[k].y));
+        xmin = std::min(xmin, d.pts[k].x); xmax = std::max(xmax, d.pts[k].x);
+        ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
+      }
+      d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
+      out.push_back(d);
+      if (dbg) {
+        std::fprintf(stderr,
+                     "[owl][dbg] cand type=dot_matrix state=%s tracker_id=%d slot=%d score=%.3f "
+                     "recover_mode=%d -> class=%d(%s) quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)\n",
+                     recovered ? "recovered" : "measured", t.track_id, t.slot, t.score, t.recover_mode,
+                     d.class_id, kClassNames[d.class_id],
+                     d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
+                     d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y);
+      }
+    }
+    return out;
+  }
+
+  // 当前生效 prompt（green_tape 只有 row 0 "a green tape board"）在全部 proposal 上的最大
+  // sigmoid 分数：与 decode() 同口径 (dot(normalize(ce), te_norm) + shift) * scale → sigmoid。
+  // 只用于 green_tape 的 ROI OWL 确认门控，不改变 decode()/NMS 的框选逻辑。
+  float owl_prompt_max_score(const float* ce_h, const float* sh_h, const float* sc_h) const {
+    if (!ce_h || !sh_h || !sc_h || te_norm.empty() || embed_dim <= 0) return 0.f;
+    float best = -1.f;
+    for (int i = 0; i < num_boxes; ++i) {
+      const float* row = ce_h + static_cast<size_t>(i) * embed_dim;
+      double sum = 0.0;
+      for (int k = 0; k < embed_dim; ++k) {
+        const double v = row[k];
+        sum += v * v;
+      }
+      const float inv = 1.0f / (static_cast<float>(std::sqrt(sum)) + 1e-6f);
+      float dot = 0.f;
+      for (int k = 0; k < embed_dim; ++k) dot += (row[k] * inv) * te_norm[k];
+      const float s = sigmoid_clip((dot + sh_h[i]) * sc_h[i]);
+      if (s > best) best = s;
+    }
+    return std::max(0.f, best);
+  }
+
   // 后处理（CPU）：proposal 解码 + 按当前目标框内精修 + 去重（+ armor 颜色分类）。
   // 同步 detect() 与异步 collect_async() 共用；ce/sh/sc/bx 指向本次推理槽的 host 输出。
   std::vector<Detection> postprocess(const cv::Mat& frame, const FocusRoi& focus,
                                      const float conf_floor,
                                      const int nw, const int nh, const int left, const int top,
                                      const float* ce_h, const float* sh_h, const float* sc_h,
-                                     const float* bx_h) {
+                                     const float* bx_h,
+                                     const green_tape::Candidate* green_cand = nullptr) {
     const int width = frame.cols, height = frame.rows;
-    // green_tape：绿色电工胶带目标走独立颜色几何路径（不依赖 OWL proposal/分数，不做颜色分类）。
+    // green_tape：HSV 几何候选 → ROI（3.5× bbox 正方形，512×512）→ OWL-ViT 对当前 prompt
+    // （row 0 "a green tape board"）的最大 sigmoid 分数门控 → 通过才输出几何候选（亚像素精修
+    // quad，class=6 BS，conf=几何质量分，不做颜色分类）。阈值 = max(thresholds[0], conf_floor)。
+    // OWL 分数不足（胶带卷/背景/非目标绿物）直接返回空。
     if (prompt_mode == "green_tape") {
       std::vector<Detection> dets;
-      auto cands = green_tape::detect(frame);
-      if (cands.empty()) return dets;
-      const auto& c = cands.front();   // 目标唯一：只取绿色面积最大的通过候选
+      const bool dbg = std::getenv("RM_OWL_DEBUG") != nullptr;
+      const float gthr = std::max(thresholds.empty() ? 0.f : thresholds[0], conf_floor);
+      if (green_cand == nullptr) {
+        if (dbg) {
+          std::fprintf(stderr, "[owl][dbg] cand type=green_tape geom=none owl_score=0 thr=%.4f pass=0 -> reject\n",
+                       gthr);
+        }
+        return dets;
+      }
+      const float owl_score = owl_prompt_max_score(ce_h, sh_h, sc_h);
+      const bool pass = owl_score >= gthr;
+      if (dbg) {
+        std::fprintf(stderr,
+                     "[owl][dbg] cand type=green_tape owl_score=%.4f thr=%.4f pass=%d geom_score=%.3f method=%s "
+                     "roi=(%d,%d,%d,%d) area=%.0f aspect=%.3f qfill=%.3f -> class=%d(BS)\n",
+                     owl_score, gthr, pass ? 1 : 0, green_cand->score, green_cand->method.c_str(),
+                     focus.x, focus.y, focus.w, focus.h, green_cand->area, green_cand->aspect,
+                     green_cand->qfill, kClassBlueSmall);
+      }
+      if (!pass) return dets;
+      const auto& c = *green_cand;   // 目标唯一：HSV 几何规则选出的 top1 候选
       Detection d;
       d.class_id = kClassBlueSmall;
       d.conf = std::max(0.f, std::min(1.f, c.score));
@@ -2417,14 +2599,6 @@ struct OwlDetector::Impl {
         ymin = std::min(ymin, d.pts[k].y); ymax = std::max(ymax, d.pts[k].y);
       }
       d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
-      if (std::getenv("RM_OWL_DEBUG") != nullptr) {
-        std::fprintf(stderr,
-                     "[owl][dbg] cand type=green_tape score=%.3f method=%s area=%.0f aspect=%.3f qfill=%.3f "
-                     "quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) -> class=%d(BS)\n",
-                     c.score, c.method.c_str(), c.area, c.aspect, c.qfill,
-                     d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
-                     d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y, kClassBlueSmall);
-      }
       dets.push_back(d);
       return dets;
     }
@@ -2592,6 +2766,9 @@ struct OwlDetector::Impl {
       d.bbox[0] = xmin; d.bbox[1] = ymin; d.bbox[2] = xmax; d.bbox[3] = ymax;
       dets.push_back(d);
     }
+    if (prompt_mode == "dot_matrix" && dot_track_enabled()) {
+      return track_dot(frame, dets);
+    }
     return dets;
   }
 
@@ -2604,8 +2781,18 @@ struct OwlDetector::Impl {
     const cv::Mat frame(height, width, CV_8UC3, const_cast<unsigned char*>(bgr),
                         static_cast<size_t>(step));
     FocusRoi focus;
+    green_tape::Candidate green_cand;
+    bool has_green = false;
     if (led_square && (prompt_mode == "armor" || prompt_mode == "dot_matrix")) {
       focus = choose_led_focus(frame, find_led_square_candidates(frame));
+    } else if (prompt_mode == "green_tape") {
+      // HSV 几何候选（亚像素拟合）→ 以候选 bbox 为中心的 3.5× 正方形 ROI 送 OWL 评分确认。
+      auto gc = green_tape::detect(frame);
+      if (!gc.empty()) {
+        green_cand = gc.front();
+        has_green = true;
+        focus = choose_green_focus(frame, green_cand);
+      }
     }
     int nw = 0, nh = 0, left = 0, top = 0;
     if (focus.active) {
@@ -2660,7 +2847,8 @@ struct OwlDetector::Impl {
 
     const float conf_floor = (opt.conf_thres > 0.f && opt.conf_thres < 1.f) ? opt.conf_thres : 0.f;
     auto dets = postprocess(frame, focus, conf_floor, nw, nh, left, top,
-                            ce_host, shift_host, scale_host, boxes_host);
+                            ce_host, shift_host, scale_host, boxes_host,
+                            has_green ? &green_cand : nullptr);
     const double t3 = now_ms();
     if (timing) {
       timing->pre_ms = static_cast<float>(t1 - t0);
@@ -2687,6 +2875,15 @@ struct OwlDetector::Impl {
                         static_cast<size_t>(step));
     if (led_square && (prompt_mode == "armor" || prompt_mode == "dot_matrix")) {
       s.focus = choose_led_focus(frame, find_led_square_candidates(frame));
+    } else if (prompt_mode == "green_tape") {
+      // 异步主循环（rm_pipeline）：在此阶段跑一次 HSV 几何候选并缓存，collect 后处理直接复用，
+      // 避免 submit/postprocess 各算一遍；ROI 为该候选的 3.5× 正方形，OWL 在 ROI 内评分。
+      auto gc = green_tape::detect(frame);
+      if (!gc.empty()) {
+        s.green_cand = gc.front();
+        s.has_green = true;
+        s.focus = choose_green_focus(frame, s.green_cand);
+      }
     }
     float* hin = (slot == 0) ? host_in : host_in2;
     if (s.focus.active) {
@@ -2783,7 +2980,8 @@ struct OwlDetector::Impl {
       const cv::Mat frame(s.height, s.width, CV_8UC3, const_cast<unsigned char*>(s.bgr),
                           static_cast<size_t>(s.step));
       dets = postprocess(frame, s.focus, s.conf_floor, s.nw, s.nh, s.left, s.top,
-                         ce_h, sh_h, sc_h, bx_h);
+                         ce_h, sh_h, sc_h, bx_h,
+                         s.has_green ? &s.green_cand : nullptr);
     } else if (es != cudaSuccess) {
       static bool warned = false;
       if (!warned) {
@@ -2837,6 +3035,10 @@ std::vector<Detection> OwlDetector::collect_async(DetectTiming* timing) {
 bool OwlDetector::set_active_prompt_row(int row) {
   if (!impl_) return false;
   return impl_->switch_prompt_row(row);
+}
+
+void OwlDetector::reset_tracking() {
+  if (impl_) impl_->dot_tracker.reset();
 }
 
 const std::string& OwlDetector::engine_path() const { return impl_->engine_path; }

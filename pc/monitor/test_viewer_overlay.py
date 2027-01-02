@@ -124,6 +124,25 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertEqual(got[0]["class_id"], 6)
         self.assertAlmostEqual(got[0]["x3"], 300.0)
 
+    def test_fast_crc_matches_bitwise_and_installed(self):
+        # viewer 进程内把逐位 CRC 换成查表版以降低每包 feed 耗时；结果必须逐位一致。
+        self.assertTrue(viewer.FAST_CRC)
+        self.assertIs(proto.crc16_ccitt_false, viewer.crc16_ccitt_false_fast)
+        self.assertEqual(viewer.crc16_ccitt_false_fast(b"123456789"), 0x29B1)
+        self.assertEqual(viewer.crc16_ccitt_false_fast(b"123456789"), viewer._ORIG_CRC16(b"123456789"))
+        rng = np.random.default_rng(20270102)
+        for n in (0, 1, 2, 17, 255, 4096, 22000):
+            raw = rng.integers(0, 256, size=n, dtype=np.uint8).tobytes()
+            self.assertEqual(viewer.crc16_ccitt_false_fast(raw), viewer._ORIG_CRC16(raw), n)
+        # 真实 debug_image 帧（>20KB）经查表路径也通过 CRC 并解出
+        base = make_base(640, 480)
+        raw = encode_jpeg_frame(base, ts_ms=1000, seq=9, quality=65, prot=self.prot)
+        self.assertGreater(len(raw), 2000)
+        v = self._viewer()
+        v.feed(raw)
+        self.assertEqual(v.n_img, 1)
+        self.assertEqual(v.n_raw, 1)
+
     def test_legacy_v4_wire_still_decodes(self):
         old = legacy_protocol()
         self.assertEqual(old.schema("debug_frame").size, 75)
@@ -360,6 +379,33 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
 
     # ---------- 收包/显示解耦与显示节流 ----------
+    def test_key_uses_nonblocking_pollkey(self):
+        # Windows 上 waitKey(1) 每次实际阻塞约 9-15ms；显示循环必须走 pollKey()。
+        v = viewer.Viewer(self.prot, win="RM test pollkey")
+        calls = {"poll": 0, "wait": []}
+        orig_poll = viewer.cv2.pollKey
+        orig_wait = viewer.cv2.waitKey
+        try:
+            viewer.cv2.pollKey = lambda: (calls.__setitem__("poll", calls["poll"] + 1), 32)[1]  # 空格
+            viewer.cv2.waitKey = lambda _ms: (calls["wait"].append(_ms), -1)[1]
+            self.assertTrue(v.key(1))                 # 空格：暂停切换，不调用 waitKey
+            self.assertEqual(calls["poll"], 1)
+            self.assertEqual(calls["wait"], [])
+            self.assertTrue(v.paused)
+            self.assertTrue(v.poll())                 # 再按空格：取消暂停
+            self.assertEqual(calls["poll"], 2)
+            self.assertEqual(calls["wait"], [])
+            self.assertFalse(v.paused)
+            self.assertTrue(v.key(30))                # wait>1（--file 等按键）仍走 waitKey
+            self.assertEqual(calls["wait"], [30])
+            viewer.cv2.pollKey = lambda: 27
+            self.assertFalse(v.poll())                # Q/ESC 退出
+            viewer.cv2.pollKey = lambda: -1
+            self.assertTrue(v.poll())                 # 无按键
+        finally:
+            viewer.cv2.pollKey = orig_poll
+            viewer.cv2.waitKey = orig_wait
+
     def test_feed_does_not_render_until_tick(self):
         base = make_base(720, 540)
         v = viewer.Viewer(self.prot, win="RM test no per-packet draw")
@@ -452,8 +498,8 @@ class ViewerOverlayTest(unittest.TestCase):
     def test_stress_10s_25hz_numeric_10hz_22kb_image_no_backlog(self):
         """10 秒模拟：25Hz cmd16 + 10Hz cmd17（~22KB JPEG），图像优先显示（上限 20Hz）。
 
-        使用注入的单调时钟精确模拟 10 秒，不真的 sleep。断言显示接近 10fps、
-        每张图都在下一拍显示、旧图不积压、单次渲染含 imshow < 50ms。
+        使用注入的单调时钟精确模拟 10 秒，不真的 sleep。新图到达即显示（只受 render_hz
+        上限的最小间隔约束），断言每张图都显示、旧图不积压、单次渲染含 imshow < 50ms。
         """
         jpeg, jlen, q = self._jpeg_near(22000)
         print("\n[stress] jpeg %d bytes (q=%d), 10s: 250 cmd16 + 100 cmd17" % (jlen, q))
@@ -542,6 +588,75 @@ class ViewerOverlayTest(unittest.TestCase):
         # 最后一张图仍与数值帧配上并画出矢量框
         self.assertIsNotNone(v.state_for_image(v.last_img_meta["ts_ms"])[0])
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
+
+    def test_25hz_jittered_stream_displays_every_image_no_skip(self):
+        """25Hz 图源（到达间隔 21-58ms 抖动，实测同量级）+ 25Hz 数值：一张都不跳。
+
+        旧逻辑用固定 25Hz 节拍对相位：图在节拍后到达就错过整拍，被下一张覆盖。
+        新逻辑在新图到达后 1ms 内（tick 精度）就显示，只受 35Hz（28.57ms）最小间隔约束；
+        只有到达间隔小于最小间隔时才会把显示推迟到最小间隔，但不会丢图。
+        """
+        base = make_base(640, 480)
+        jpeg = encode_jpeg_frame(base, ts_ms=0, seq=0, quality=65, prot=self.prot)
+        # 从真实编码帧里剥出 JPEG 负载，复用同一张图构造不同 seq/ts 的帧
+        pic = viewer.proto.Decoder(self.prot)
+        pic.feed(jpeg)
+        _cmd, payload, _raw = pic.next_frame()
+        schema = self.prot.frame_by_cmd(_cmd)
+        jpeg_bytes = bytes(payload.buf[schema.size:])
+        n_jpeg = int(payload.get("jpeg_len") or 0)
+        if 0 < n_jpeg <= len(jpeg_bytes):
+            jpeg_bytes = jpeg_bytes[:n_jpeg]
+
+        v = viewer.Viewer(self.prot, win="RM test 25hz jitter", render_hz=viewer.DEFAULT_RENDER_HZ)
+        self.assertEqual(v.render_hz, 35.0)
+        v.gui_ok = False       # 不弹窗，只测调度与统计
+        # 抖动间隔模式（ms）：合计 4000ms 左右，跨越 28.57ms 最小间隔两侧与 >50ms 的迟到帧
+        pattern = [40, 31, 51, 21, 49, 45, 34, 40, 58, 30, 26, 44, 38, 42, 40, 53,
+                   27, 47, 33, 41, 39, 40, 36, 44, 29, 52, 40, 40, 41, 39]
+        arr_img = []
+        t_ms = 100.0
+        for k in range(100):
+            t_ms += pattern[k % len(pattern)]
+            arr_img.append(int(round(t_ms)))
+        arr_num = list(range(60, 100 + arr_img[-1], 40))
+        img_i = num_i = 0
+        last_drawn = 0
+        shown = []
+        wait_draws = 0
+        # 最后一张图后只再多跑 100ms（< 120ms 断流阈值），不让断流后的纯数值刷新混进来
+        for ms in range(0, arr_img[-1] + 100):
+            while num_i < len(arr_num) and arr_num[num_i] <= ms:
+                v.feed(encode_debug(make_state(ts_ms=arr_num[num_i], seq=num_i), self.prot), now=ms / 1000.0)
+                num_i += 1
+            while img_i < len(arr_img) and arr_img[img_i] <= ms:
+                if img_i == 0:
+                    wait_draws = v.n_frames_rendered   # 首图到达前只画过等待画面
+                frame = proto.encode_image_frame(jpeg_bytes, 640, 480, seq=img_i + 1,
+                                                 ts_ms=arr_img[img_i], protocol=self.prot)
+                v.feed(frame, now=ms / 1000.0)
+                img_i += 1
+            v.tick(now=ms / 1000.0)
+            if v.n_img_drawn != last_drawn:
+                last_drawn = v.n_img_drawn
+                shown.append((ms, v.last_img_meta.get("seq")))
+        self.assertEqual(v.n_img, 100)
+        self.assertEqual(v.n_img_drawn, 100)
+        self.assertEqual(v.n_img_skipped, 0)
+        self.assertIsNone(v.pending_img)
+        self.assertEqual([s for _, s in shown], list(range(1, 101)))
+        self.assertLess(v.img_queue_ms_max, 35.0)
+        # 每张图从到达到显示的延迟分布：中位应远低于旧逻辑的 27ms
+        self.assertLess(v.img_queue_ms_total / v.n_img_drawn, 12.0)
+        # 首图到达后每次渲染都对应一张新图（100 次）；图像显示期间纯数值包不额外触发重绘
+        self.assertEqual(v.n_frames_rendered, wait_draws + 100)
+        # 状态面板带实时 显示fps/收图fps/延迟
+        lines = v._status_lines(v.status, 0.0, 640, 480)
+        self.assertTrue(lines[0][0].startswith("disp "), lines[0])
+        self.assertIn("fps", lines[0][0])
+        self.assertIn("recv ", lines[0][0])
+        self.assertIn("lag ", lines[0][0])
+        self.assertIn("skip 0", lines[0][0])
 
     def test_performance_render_720p(self):
         img = make_base(720, 540)

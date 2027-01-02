@@ -184,6 +184,9 @@ int main(int argc, char** argv) {
     for (const auto& path : files) {
       cv::Mat img = cv::imread(path, cv::IMREAD_COLOR);
       if (img.empty()) continue;
+      // 逐图评测口径：每个文件都是独立场景，检测前清零 dot_matrix 时序状态，
+      // 避免把上一张不相关图片的板假设/环模型带进来经 ROI 恢复虚增命中。
+      if (owl) owl->reset_tracking();
       rm::DetectTiming tm;
       std::vector<rm::Detection> dets =
           detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
@@ -192,8 +195,11 @@ int main(int argc, char** argv) {
       std::printf("BATCH %s dets=%zu", base.c_str(), dets.size());
       for (size_t i = 0; i < dets.size() && i < 2; ++i) {
         const auto& d = dets[i];
-        std::printf(" det%zu=class%d/conf%.3f/bbox[%.1f,%.1f,%.1f,%.1f]", i, d.class_id, d.conf,
-                    d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3]);
+        std::printf(" det%zu=class%d/conf%.3f/bbox[%.1f,%.1f,%.1f,%.1f]"
+                    " pts=[%.2f,%.2f;%.2f,%.2f;%.2f,%.2f;%.2f,%.2f]",
+                    i, d.class_id, d.conf, d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3],
+                    d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y, d.pts[2].x, d.pts[2].y,
+                    d.pts[3].x, d.pts[3].y);
       }
       std::printf("\n");
       std::fflush(stdout);
@@ -210,12 +216,15 @@ int main(int argc, char** argv) {
   rm::DetectTiming tm;
   std::vector<rm::Detection> dets;
   for (int i = 0; i < 3; ++i) {
+    if (owl) owl->reset_tracking();
     dets = detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
   }
   double sum_pre = 0, sum_inf = 0, sum_post = 0;
   const int n = std::max(1, iters);
   const double t_wall0 = now_ms();
   for (int i = 0; i < n; ++i) {
+    // 单图重复计时：每轮从空跟踪状态开始（评测的是该帧 OWL 实测 + tracker 首帧行为）。
+    if (owl) owl->reset_tracking();
     dets = detector->detect(img.data, img.cols, img.rows, static_cast<int>(img.step), opt, &tm);
     sum_pre += tm.pre_ms; sum_inf += tm.infer_ms; sum_post += tm.post_ms;
   }

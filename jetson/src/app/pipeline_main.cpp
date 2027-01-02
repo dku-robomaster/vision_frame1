@@ -635,7 +635,7 @@ int main(int argc, char** argv) {
                   db_lc.udp_host.c_str(), db_lc.udp_port,
                   db_lc.image_fps, db_lc.image_max_width, db_lc.image_quality,
                   db_lc.image_max_bytes,
-                  db_lc.image_fps * 40.0,
+                  db_lc.image_fps * (db_lc.image_max_bytes > 0 ? db_lc.image_max_bytes : 40000) / 1024.0,
                   dbg_clean_base ? "无叠加以供PC矢量重画" : "Jetson已叠加");
     } else {
       std::printf("[dbg] 合成画面 → %s（不是 UDP）\n", db_lc.mode.c_str());
@@ -792,7 +792,11 @@ int main(int argc, char** argv) {
     double gpu_est_ms = 15.0;
     double last_enq_ms = -1.0;
     double next_done_ms = -1.0;
-    constexpr double kPreReserveMs = 7.5;
+    // green_tape 的预处理 ≈14 ms（HSV 几何候选 + ROI 512 预处理）> OWL GPU 推理 11.6 ms；
+    // 若仍按 7.5 ms 窗口才预取下一帧，GPU 会等 CPU，实测整管线只有 37 fps。对 green_tape
+    // 提前预取（窗口=完成前 25 ms，覆盖整段预处理），让下一帧预处理与当前帧推理重叠；
+    // dot_matrix/armor 预处理仅 ~5 ms，保持原 7.5 ms 延迟优化不变。
+    const double kPreReserveMs = (effective_target == "green_tape") ? 25.0 : 7.5;
     auto collect_and_publish = [&]() {
       Inflight cur = std::move(inflight.front());
       inflight.pop_front();
@@ -1648,21 +1652,45 @@ int main(int argc, char** argv) {
     if (!db_ch || !send_images_now) return;
     const rm::tx::Schema* dbi = schemas.count("debug_image") ? &schemas["debug_image"] : nullptr;
     if (!dbi) return;
+    // 队列容量 1 = latest-only：新 canvas 会顶掉还没取走的旧帧。
+    // 取到的最新帧先放进 pending，到发送节拍才编码发送；节拍没到就留着，
+    // 绝不再像旧实现那样 pop 出来又整帧丢掉（30fps 源 / 10fps 节拍只剩 ~7.6fps）。
     umt::Subscriber<rm::CanvasMsg> sub("canvas", 1);
     const double period_ms = (db_lc.image_fps > 0.1) ? 1000.0 / db_lc.image_fps : 200.0;
-    double last_ms = 0.0;
+    double next_send_ms = 0.0;
+    bool have_pending = false;
+    rm::CanvasMsg pending;
     uint16_t seq = 0;
+    uint64_t n_sent = 0, n_superseded = 0, n_skipped = 0;
     while (g_running) {
-      rm::CanvasMsg cm;
-      try {
-        cm = sub.pop_for(200);
-      } catch (const std::exception&) {
-        continue;
+      // 等到新帧或下一个发送节拍，取小值，避免到点后还睡过头。
+      double wait_ms = 20.0;
+      if (have_pending) {
+        const double tnow = now_ms();
+        wait_ms = std::min(20.0, std::max(1.0, next_send_ms - tnow));
       }
-      if (!cm.img || cm.img->empty()) continue;
+      try {
+        rm::CanvasMsg cm = sub.pop_for(static_cast<size_t>(wait_ms));
+        if (cm.img && !cm.img->empty()) {
+          if (have_pending) ++n_superseded;   // 被更新的一帧顶掉，不是白取后丢弃
+          pending = std::move(cm);
+          have_pending = true;
+        }
+      } catch (const umt::MessageError_Stopped&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        continue;
+      } catch (const std::exception&) {
+        // 超时是正常的：到点后检查 pending 是否该发。
+      }
+      if (!have_pending) continue;
       const double tnow = now_ms();
-      if (tnow - last_ms < period_ms) continue;    // 限速
-      last_ms = tnow;
+      if (tnow < next_send_ms) continue;    // 节拍未到，新帧留在 pending 里等下一次
+      rm::CanvasMsg cm = std::move(pending);
+      have_pending = false;
+      if (!cm.img || cm.img->empty()) continue;
+      // 累加节拍（长期平均 = image_fps）；落后超过一个周期就重排，不连续补发一串。
+      next_send_ms += period_ms;
+      if (next_send_ms <= tnow) next_send_ms = tnow + period_ms;
 
       cv::Mat out = *cm.img;
       // 太宽就等比缩，省带宽（1440 → 720 刚好一半）
@@ -1703,15 +1731,17 @@ int main(int argc, char** argv) {
         }
       }
       if (!fits) {
-        static int skipped = 0;
-        if (skipped++ % 30 == 0) {
-          std::fprintf(stderr, "[dbg] 合成画面压缩后仍超过 image_max_bytes=%d，跳过该帧\n",
+        if (n_skipped++ % 30 == 0) {
+          std::fprintf(stderr, "[img] 合成画面压缩后仍超过 image_max_bytes=%d，跳过该帧\n",
                        max_bytes);
         }
         continue;
       }
-      db_ch->send(dbi->cmd(), rm::tx::encode_image(*dbi, di));
+      if (db_ch->send(dbi->cmd(), rm::tx::encode_image(*dbi, di))) ++n_sent;
     }
+    std::printf("[img] 合成画面发送 %llu 帧；未到节拍被新帧顶掉 %llu 帧；超限/编码失败跳过 %llu 帧\n",
+                (unsigned long long)n_sent, (unsigned long long)n_superseded,
+                (unsigned long long)n_skipped);
   });
 
   if (seconds > 0.0) {
