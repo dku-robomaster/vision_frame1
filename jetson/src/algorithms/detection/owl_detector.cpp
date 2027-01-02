@@ -2345,12 +2345,22 @@ struct OwlDetector::Impl {
     cv::cvtColor(resized, rgb, cv::COLOR_BGR2RGB);
     cv::split(rgb, ch);
     const int plane = in_w * in_h;
-    std::fill(dst, dst + static_cast<size_t>(3) * plane, 0.f);
+    // 无填充满幅（green_tape 的 512×512 正方形 ROI 恒走这里）：3 个平面会被完整覆盖，
+    // 跳过 3 MB 清零、也不经临时 float Mat 再逐行 memcpy，convertTo 直接写入 dst 平面。
+    // 数值与“临时 Mat + memcpy”路径逐元素一致（板端实测差异 0 行）。
+    const bool full_plane = (nw == in_w && nh == in_h && left == 0 && top == 0);
+    if (!full_plane) std::fill(dst, dst + static_cast<size_t>(3) * plane, 0.f);
     for (int c = 0; c < 3; ++c) {
+      float* base = dst + static_cast<size_t>(c) * plane + static_cast<size_t>(top) * in_w + left;
+      if (full_plane) {
+        cv::Mat out(in_h, in_w, CV_32F, base);
+        ch[c].convertTo(out, CV_32F, static_cast<double>(kInvStdRgb[c]),
+                        -static_cast<double>(kMeanRgb[c]) * static_cast<double>(kInvStdRgb[c]));
+        continue;
+      }
       cv::Mat f;
       ch[c].convertTo(f, CV_32F, static_cast<double>(kInvStdRgb[c]),
                       -static_cast<double>(kMeanRgb[c]) * static_cast<double>(kInvStdRgb[c]));
-      float* base = dst + static_cast<size_t>(c) * plane + static_cast<size_t>(top) * in_w + left;
       for (int y = 0; y < nh; ++y) {
         std::memcpy(base + static_cast<size_t>(y) * in_w, f.ptr<float>(y),
                     sizeof(float) * static_cast<size_t>(nw));

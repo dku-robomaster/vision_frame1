@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "aimer.hpp"
+#include "armor_filter.hpp"
 #include "angle_solver.hpp"
 #include "assist.hpp"
 #include "config.hpp"
@@ -360,9 +361,9 @@ int main(int argc, char** argv) {
                       : ((effective_target == "dot_matrix") ? "auto(按我方阵营切敌方颜色)"
                                                              : "single-row");
   if (effective_target == "green_tape") {
-    // green_tape 走颜色几何路径，阈值不参与判定；这里只如实打印配置值，不套 max(阈值, conf)。
+    // green_tape：HSV 几何候选 → ROI → OWL prompt 评分确认（阈值 0.020），通过才亚像素精修输出 BS(6)。
     std::printf("[target] 检测目标=%s  提示词=%d（第 %d/%zu 条）  阈值=%.3f"
-                "（绿色几何路径不使用阈值，仅配置校验）  运行模式=%s  提示词模式=%s\n",
+                "（green_tape HSV 候选→ROI→OWL prompt 评分确认，阈值 0.020，通过才亚像素精修输出 BS(6)）  运行模式=%s  提示词模式=%s\n",
                 effective_target.c_str(), effective_prompt, effective_prompt + 1, group_size,
                 target_thr, rm::run_mode_name(rt.mode), prompt_mode_note);
   } else {
@@ -792,9 +793,10 @@ int main(int argc, char** argv) {
     double gpu_est_ms = 15.0;
     double last_enq_ms = -1.0;
     double next_done_ms = -1.0;
-    // green_tape 的预处理 ≈14 ms（HSV 几何候选 + ROI 512 预处理）> OWL GPU 推理 11.6 ms；
-    // 若仍按 7.5 ms 窗口才预取下一帧，GPU 会等 CPU，实测整管线只有 37 fps。对 green_tape
-    // 提前预取（窗口=完成前 25 ms，覆盖整段预处理），让下一帧预处理与当前帧推理重叠；
+    // green_tape 的预处理约 12 ms（HSV 几何候选 + ROI 512 预处理；优化前 ~14.5 ms）≈
+    // OWL GPU 推理 11.6 ms；若仍按 7.5 ms 窗口才预取下一帧，GPU 会等 CPU，实测整管线只有
+    // 37 fps。对 green_tape 提前预取（窗口=完成前 25 ms，覆盖整段预处理），让下一帧预处理
+    // 与当前帧推理重叠；
     // dot_matrix/armor 预处理仅 ~5 ms，保持原 7.5 ms 延迟优化不变。
     const double kPreReserveMs = (effective_target == "green_tape") ? 25.0 : 7.5;
     auto collect_and_publish = [&]() {
@@ -919,6 +921,9 @@ int main(int argc, char** argv) {
     umt::Subscriber<rm::TargetCmd> sub_cmd("cmd", 2);         // P8：当前云台姿态
     const char* win = "rm_pipeline";
     int enemy_total = 0;
+    // overlay 的 PnP 前几何过滤计数：raw=颜色/阵营筛后进入几何检查的检测数，
+    // pass=通过 target_filter_quad 并画出，drop=被几何门限剔除（畸形/超范围）。
+    long long ovl_filter_raw = 0, ovl_filter_pass = 0, ovl_filter_drop = 0;
     if (do_save) {
       std::error_code ec;
       std::filesystem::create_directories(save_dir, ec);
@@ -985,9 +990,33 @@ int main(int argc, char** argv) {
       // 当前我方阵营（每帧读一次原子量，本帧内保持一致）
       const rm::TeamColor cur_ours =
           static_cast<rm::TeamColor>(g_our_color.load());
+      // overlay 只画通过 target_filter 检测级几何门限（与 Aimer::step 的 PnP 前过滤同一套
+      // target_filter_quad / 当前目标 rule：凸性、最短边、面积、面积占比、aspect）的检测；
+      // 不合格的畸形框不进 canvas / viewer / 保存帧。Aimer 内部自己的完整 PnP 过滤不变。
+      const rm::TargetFilterConfig& ovl_tfc = aimer.config().target_filter;
+      const rm::TargetFilterRule& ovl_rule = rm::target_filter_rule_for(ovl_tfc, effective_target);
+      const float ovl_img_area = static_cast<float>(dm.img.cols) * static_cast<float>(dm.img.rows);
+      size_t ovl_pass = 0;
       for (const auto& d : dm.dets) {
         // armor / dot_matrix 只画敌方（按 class 颜色与阵营）；只有 green_tape 颜色无关，全部画框 + 四红角点 + 类别名
         if (!color_agnostic_target && !d.is_enemy(cur_ours)) continue;
+        ++ovl_filter_raw;
+        const float qpts[8] = {d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
+                               d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y};
+        rm::ArmorQuadMetrics qm;
+        rm::TargetQuadReject why = rm::TargetQuadReject::kOk;
+        if (!rm::target_filter_quad(qpts, ovl_rule, ovl_tfc, &qm, &why, ovl_img_area)) {
+          ++ovl_filter_drop;
+          if (ovl_filter_drop <= 5 || (ovl_filter_drop % 500) == 0) {
+            std::fprintf(stderr,
+                         "[ovl][filter] drop target=%s why=%s aspect=%.3f min_side=%.1f area=%.1f convex=%d\n",
+                         effective_target.c_str(), rm::target_quad_reject_name(why), qm.aspect,
+                         qm.min_side, qm.area, qm.convex ? 1 : 0);
+          }
+          continue;
+        }
+        ++ovl_filter_pass;
+        ++ovl_pass;
         ++enemy_total;
         cv::rectangle(canvas, cv::Point(static_cast<int>(d.bbox[0]), static_cast<int>(d.bbox[1])),
                       cv::Point(static_cast<int>(d.bbox[2]), static_cast<int>(d.bbox[3])),
@@ -1057,7 +1086,7 @@ int main(int argc, char** argv) {
         std::cerr << "[ovl] 标记绘制异常：" << e.what() << std::endl;
       }
       cv::putText(canvas, cv::format("%s  %.1f fps  %zu det", "pipeline", st_ovl.fps(),
-                                     dm.dets.size()),
+                                     ovl_pass),
                   cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
       // 发布给图像线程（共享指针，不拷贝；只在需要发图时才发布）
       if (send_images_now) {
@@ -1084,6 +1113,10 @@ int main(int argc, char** argv) {
       }
     }
     if (display) cv::destroyWindow(win);
+    if (ovl_filter_raw > 0 || ovl_filter_drop > 0) {
+      std::fprintf(stderr, "[ovl][filter] target=%s raw=%lld pass=%lld drop=%lld\n",
+                   effective_target.c_str(), ovl_filter_raw, ovl_filter_pass, ovl_filter_drop);
+    }
     std::printf("  敌方装甲板累计检出 %d 次\n", enemy_total);
   });
 
@@ -1552,6 +1585,9 @@ int main(int argc, char** argv) {
     rm::TargetCmd cur;
     bool have_assist = false, have_cmd = false;
     uint16_t seq = 0;
+    // cmd16 det 记录同样只发通过 target_filter 检测级几何门限的检测（与 overlay/Aimer 同口径）。
+    long long dbg_filter_raw = 0, dbg_filter_pass = 0, dbg_filter_drop = 0;
+    long long dbg_filter_logged = 0;
     // ⚠ 内参每帧现拿（第一帧可能因为输入尺寸不一致被缩放，见 overlay 线程的注释）
     // 投影用的小工具：内参每帧现拿（见上面的注释）
     auto dbg_proj = [&](const double pc[3], double* px, double* py) {
@@ -1626,7 +1662,26 @@ int main(int argc, char** argv) {
         }
       }
       if (db_lc.send_detections) {
+        const rm::TargetFilterConfig& dbg_tfc = aimer.config().target_filter;
+        const rm::TargetFilterRule& dbg_rule = rm::target_filter_rule_for(dbg_tfc, effective_target);
+        const float dbg_img_area = static_cast<float>(dm.img.cols) * static_cast<float>(dm.img.rows);
         for (const auto& d : dm.dets) {
+          ++dbg_filter_raw;
+          const float qpts[8] = {d.pts[0].x, d.pts[0].y, d.pts[1].x, d.pts[1].y,
+                                 d.pts[2].x, d.pts[2].y, d.pts[3].x, d.pts[3].y};
+          rm::ArmorQuadMetrics qm;
+          rm::TargetQuadReject why = rm::TargetQuadReject::kOk;
+          if (!rm::target_filter_quad(qpts, dbg_rule, dbg_tfc, &qm, &why, dbg_img_area)) {
+            ++dbg_filter_drop;
+            if (dbg_filter_drop <= 5 || (dbg_filter_drop % 500) == 0) {
+              std::fprintf(stderr,
+                           "[dbg][filter] drop target=%s why=%s aspect=%.3f min_side=%.1f area=%.1f convex=%d\n",
+                           effective_target.c_str(), rm::target_quad_reject_name(why), qm.aspect,
+                           qm.min_side, qm.area, qm.convex ? 1 : 0);
+            }
+            continue;
+          }
+          ++dbg_filter_pass;
           rm::tx::DebugDet det;
           det.x1 = d.pts[0].x; det.y1 = d.pts[0].y;
           det.x2 = d.pts[1].x; det.y2 = d.pts[1].y;
@@ -1637,6 +1692,11 @@ int main(int argc, char** argv) {
           f.dets.push_back(det);
         }
         f.n_det = static_cast<uint16_t>(f.dets.size());
+        if (dbg_filter_raw - dbg_filter_logged >= 150) {
+          dbg_filter_logged = dbg_filter_raw;
+          std::fprintf(stderr, "[dbg][filter] target=%s raw=%lld pass=%lld drop=%lld\n",
+                       effective_target.c_str(), dbg_filter_raw, dbg_filter_pass, dbg_filter_drop);
+        }
       }
       db_ch->send(dbs->cmd(), rm::tx::encode_debug(*dbs, *rec, f));
     }

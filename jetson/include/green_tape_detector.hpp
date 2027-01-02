@@ -10,10 +10,16 @@
 //      ∈ [0.40, 2.80]、且直接路径要求首次成四边形时 eps ≤ 0.035（粘连胶带卷/圆卷首次
 //      4 点近似 eps 大或 fill 高，被挡掉）；
 //   5) 近距大目标（bbox 最长边 ≥320 px 且最短边 ≥120 px）首次四边形不过门槛时，对单个
-//      连通域做 r=12..96 椭圆开运算剥掉粘连的胶带卷，再取剩余主体的 4 点四边形（r=12 实测
-//      即可分离 3 帧粘连帧，见 greentape_code 报告）；
-//   6) 多个候选按绿色面积降序，由调用方只取第 1 个（目标唯一，同色胶带卷/前景绿胶带片
+//      连通域依次做 r=12/16/20/24 椭圆开运算剥掉粘连的胶带卷，取首次通过门槛的剩余主体
+//      4 点四边形（150 帧实测首次通过半径：r=12 三帧、r=16 一帧、r=24 两帧，见
+//      greentape_code 报告与 green_fps_50/REPORT.md）；
+//   6) 候选按绿色面积降序，只保留第 1 个作为唯一输出（目标唯一，同色胶带卷/前景绿胶带片
 //      面积更小，不进入结果）。conf = 0.55 + 0.25·min(1,fill) + 0.20·min(1,area/(5% 整图))。
+//   7) 四角复验：凸包边线 TLS 拟合/亚像素精修会改写四角，改写后的四角必须重新通过
+//      凸性 + 最短边 ≥4 px + 四边形面积 ≥80 px² + aspect∈[0.45,2.60]（与
+//      target_filter.targets.green_tape 的 PnP 前几何规则同口径）+ fill∈[0.86,1.10]；
+//      不过就回退到未拟合的粗四角（它已通过 gate），粗四角也不满足则丢弃该候选。
+//      防止拟合把合法粗四角拉成极瘦长/畸形四边形（2027-01-02 真机出现过 aspect≈0.2 的框）。
 //
 // 纯 OpenCV core/imgproc，不依赖 TensorRT/OWL 分数，便于 PC 切片编译（greentape_code）与
 // Jetson 共用同一份实现。150 张照片实测 150/150 命中、0 漏检/0 误选（含 46 张远景 ~70px
@@ -51,8 +57,12 @@ constexpr double kAspectMax = 2.80;
 constexpr double kDirectEpsMax = 0.035;   // 直接路径首次 4 点近似的 eps 上限
 
 // ---- 粘连胶带卷剥离（仅近距大目标：bbox 最长边 ≥320 px 且最短边 ≥120 px）----
+// 半径表上限 24：再大的 r（28..96）在 150 帧里从未让任何轮廓首次通过，只会让胶带卷等
+// 干扰轮廓穷举大椭圆核（photo_012/014 单帧 171/661 ms）。收到的半径集合在这 150 帧上
+// 产生与旧表完全相同的候选与四角。
 constexpr int kOpenMinLongSide = 320;
 constexpr int kOpenMinShortSide = 120;
+constexpr int kOpenRadii[] = {12, 16, 20, 24};
 
 struct Candidate {
   double area = 0.0;                        // 绿色连通域面积（px²）
@@ -180,6 +190,32 @@ inline bool gate(const Candidate& c, bool check_eps) {
   return true;
 }
 
+// 最终输出四角的几何复验（与 target_filter.targets.green_tape 的检测级规则一致）：
+// 凸性、最短边 ≥4 px、四边形面积 ≥80 px²、aspect∈[0.45,2.60]、fill∈[0.86,1.10]，
+// 直接路径另外要求首次四边形近似 eps ≤0.035。
+inline bool validate_final_quad(const std::array<cv::Point2f, 4>& q, double contour_area,
+                                double eps, bool check_eps, double* aspect_out,
+                                double* qfill_out, double* qarea_out) {
+  if (!is_convex_quad(q)) return false;
+  for (int i = 0; i < 4; ++i) {
+    const cv::Point2f& a = q[i];
+    const cv::Point2f& b = q[(i + 1) % 4];
+    const double dx = static_cast<double>(b.x) - a.x;
+    const double dy = static_cast<double>(b.y) - a.y;
+    if (std::sqrt(dx * dx + dy * dy) < 4.0) return false;
+  }
+  double asp = 0.0, qf = 0.0, qa = 0.0;
+  if (!quad_metrics(q, contour_area, &asp, &qf, &qa)) return false;
+  if (qa < 80.0) return false;
+  if (!(asp >= 0.45 && asp <= 2.60)) return false;
+  if (!(qf >= kQuadFillMin && qf <= kQuadFillMax)) return false;
+  if (check_eps && eps > kDirectEpsMax) return false;
+  if (aspect_out) *aspect_out = asp;
+  if (qfill_out) *qfill_out = qf;
+  if (qarea_out) *qarea_out = qa;
+  return true;
+}
+
 // 在连通域的凸包边界上做亚像素边线拟合（TLS + 离群点剔除 → 四线交点）。
 // 拟合后四边形必须仍为凸且面积在初值的 [0.85,1.25] 倍内，否则保留初值。
 inline std::array<cv::Point2f, 4> refine_quad_on_hull(const std::array<cv::Point2f, 4>& quad,
@@ -209,6 +245,29 @@ inline std::array<cv::Point2f, 4> refine_quad_on_hull(const std::array<cv::Point
     ref[i].y += static_cast<float>(y0);
   }
   return ref;
+}
+
+// 已通过 gate 的粗四角 → 尝试 TLS 精修；精修结果必须重新通过 validate_final_quad 才采用，
+// 否则回退到未拟合的 info.quad（再用 validate_final_quad 确认一次）；两者都不过返回 false。
+inline bool refine_or_fallback(const Candidate& info, double contour_area,
+                               const std::vector<cv::Point>& hull, bool check_eps,
+                               Candidate* out) {
+  const std::array<cv::Point2f, 4> refined = refine_quad_on_hull(info.quad, hull);
+  double asp = 0.0, qf = 0.0, qa = 0.0;
+  if (validate_final_quad(refined, contour_area, info.eps, check_eps, &asp, &qf, &qa)) {
+    Candidate res = info;
+    res.quad = refined;
+    res.aspect = asp;
+    res.qfill = qf;
+    res.qarea = qa;
+    *out = res;
+    return true;
+  }
+  if (!validate_final_quad(info.quad, contour_area, info.eps, check_eps, nullptr, nullptr, nullptr)) {
+    return false;
+  }
+  *out = info;   // 回退：保留未拟合的粗四角及其已通过的 gate 指标
+  return true;
 }
 
 // 绿色电工胶带 mask：H/S/V + G-R / G-B 约束 → 5×5 椭圆闭 + 3×3 开。
@@ -243,16 +302,11 @@ inline bool candidate_quad(const std::vector<cv::Point>& cnt, const cv::Mat& mas
     std::vector<cv::Point> hull;
     cv::convexHull(cnt, hull);
     const double ca = cv::contourArea(cnt);
-    const std::array<cv::Point2f, 4> refined = refine_quad_on_hull(info.quad, hull);
-    double asp = 0.0, qf = 0.0, qa = 0.0;
-    if (quad_metrics(refined, ca, &asp, &qf, &qa)) {
-      info.quad = refined;
-      info.aspect = asp;
-      info.qfill = qf;
-      info.qarea = qa;
-    }
-    info.method = "green_quad+contour";
-    *out = info;
+    Candidate fin;
+    // 精修后的四角必须重新通过几何复验；不过则回退粗四角，粗四角也不过则丢弃。
+    if (!refine_or_fallback(info, ca, hull, true, &fin)) return false;
+    fin.method = "green_quad+contour";
+    *out = fin;
     return true;
   }
   const cv::Rect bx = cv::boundingRect(cnt);
@@ -274,8 +328,7 @@ inline bool candidate_quad(const std::vector<cv::Point>& cnt, const cv::Mat& mas
   cv::fillPoly(comp, polys, cv::Scalar(255));
   cv::bitwise_and(comp, mask(cv::Rect(x0, y0, x1 - x0, y1 - y0)), comp);
 
-  static const int kRadii[] = {12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96};
-  for (int r : kRadii) {
+  for (int r : kOpenRadii) {
     if (2 * r + 1 > std::min(bx.width, bx.height)) break;
     cv::Mat opened;
     cv::morphologyEx(comp, opened, cv::MORPH_OPEN,
@@ -296,20 +349,15 @@ inline bool candidate_quad(const std::vector<cv::Point>& cnt, const cv::Mat& mas
     std::vector<cv::Point> hull;
     cv::convexHull(cnts[best], hull);
     const double ca = cv::contourArea(cnts[best]);
-    const std::array<cv::Point2f, 4> refined = refine_quad_on_hull(res.quad, hull);
-    double asp = 0.0, qf = 0.0, qa = 0.0;
-    if (quad_metrics(refined, ca, &asp, &qf, &qa)) {
-      res.quad = refined;
-      res.aspect = asp;
-      res.qfill = qf;
-      res.qarea = qa;
-    }
+    Candidate fin;
+    // open 路径本身允许 eps > 0.035；精修后同样复验 aspect/fill/最短边/面积，不过回退粗四角。
+    if (!refine_or_fallback(res, ca, hull, false, &fin)) continue;
     for (int i = 0; i < 4; ++i) {
-      res.quad[i].x += static_cast<float>(x0);
-      res.quad[i].y += static_cast<float>(y0);
+      fin.quad[i].x += static_cast<float>(x0);
+      fin.quad[i].y += static_cast<float>(y0);
     }
-    res.method = "green_quad+open" + std::to_string(r);
-    *out = res;
+    fin.method = "green_quad+open" + std::to_string(r);
+    *out = fin;
     return true;
   }
   return false;
@@ -338,6 +386,9 @@ inline std::vector<Candidate> detect(const cv::Mat& frame_bgr) {
     if (a.area != b.area) return a.area > b.area;
     return a.score > b.score;
   });
+  // 目标唯一：只保留几何综合最优（绿色面积降序）的 top-1，调用方只会对它做 OWL prompt
+  // 评分门控（通过输出这 1 个 Detection，不通过返回空），同一帧不允许多个候选流出。
+  if (out.size() > 1) out.resize(1);
   return out;
 }
 
