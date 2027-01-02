@@ -101,6 +101,23 @@ class ViewerOverlayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.prot = proto.load_protocol()
 
+    def setUp(self):
+        # 单测不弹真实窗口：imshow/namedWindow/resizeWindow 全部录下来供断言。
+        self.win_calls = []
+        self._orig_cv2 = (viewer.cv2.namedWindow, viewer.cv2.resizeWindow, viewer.cv2.imshow)
+        viewer.cv2.namedWindow = lambda name, *args: self.win_calls.append(
+            ("namedWindow", name) + tuple(args))
+        viewer.cv2.resizeWindow = lambda name, w, h: self.win_calls.append(
+            ("resizeWindow", name, w, h))
+        viewer.cv2.imshow = lambda name, img: self.win_calls.append(
+            ("imshow", name, tuple(img.shape)))
+
+    def tearDown(self):
+        (viewer.cv2.namedWindow, viewer.cv2.resizeWindow, viewer.cv2.imshow) = self._orig_cv2
+
+    def _calls(self, kind):
+        return [c for c in self.win_calls if c[0] == kind]
+
     # ---------- 协议 ----------
     def test_protocol_v5_layout_and_roundtrip(self):
         s = self.prot.schema("debug_frame")
@@ -377,6 +394,125 @@ class ViewerOverlayTest(unittest.TestCase):
         self.assertGreaterEqual(v.n_img, 2)
         self.assertGreaterEqual(v.n_data, 1)
         self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
+
+    # ---------- 固定窗口尺寸（不随帧尺寸忽大忽小） ----------
+    def test_waiting_canvas_is_640x480(self):
+        v = viewer.Viewer(self.prot, win="RM test waiting canvas")
+        canvas = v._waiting_canvas()
+        self.assertEqual(canvas.shape, (480, 640, 3))
+        self.assertGreater(count_near(canvas, viewer.COL_HIT, tol=90), 80)
+        self.assertGreater(count_near(canvas, viewer.COL_WARN, tol=90), 30)
+
+    def test_window_fixed_across_frame_sizes(self):
+        name = "RM test fixed window"
+        v = viewer.Viewer(self.prot, win=name)
+        # 等待画面：首次显示才建窗，WINDOW_NORMAL + 一次 resizeWindow 固定 640×480
+        v.draw(now=0.0)
+        self.assertEqual(self._calls("namedWindow"),
+                         [("namedWindow", name, viewer.cv2.WINDOW_NORMAL)])
+        self.assertEqual(self._calls("resizeWindow"), [("resizeWindow", name, 640, 480)])
+        self.assertEqual([c[2] for c in self._calls("imshow")], [(480, 640, 3)])
+
+        # 640×480 流帧
+        base = make_base(640, 480)
+        v.feed(encode_jpeg_frame(base, ts_ms=1000, seq=1, quality=65, prot=self.prot))
+        v.draw(now=0.04)
+        # 512×384 回退帧：数值坐标按 640×480 原图给出，叠加仍按比例画在 512×384 画布上
+        small = make_base(512, 384)
+        st = make_state(ts_ms=1200, img_w=640, img_h=480, marks_valid=0, dets=[{
+            "x1": 400.0, "y1": 200.0, "x2": 400.0, "y2": 300.0,
+            "x3": 500.0, "y3": 300.0, "x4": 500.0, "y4": 200.0,
+            "conf": 0.8, "class_id": 6,
+        }])
+        v.feed(encode_debug(st, self.prot))
+        v.feed(encode_jpeg_frame(small, ts_ms=1200, seq=2, quality=65, prot=self.prot))
+        v.draw(now=0.08)
+        self.assertEqual(v.last_rendered.shape, (384, 512, 3))   # 画布仍是原始 512×384
+        # 原图框 (400..500, 200..300) × 0.8 → 画布 (320..400, 160..240)
+        self.assertTrue(has_near(v.last_rendered, 360, 160, viewer.COL_BOX, tol=80, radius=4))
+        self.assertTrue(has_near(v.last_rendered, 320, 200, viewer.COL_BOX, tol=80, radius=4))
+        self.assertTrue(has_near(v.last_rendered, 400, 200, viewer.COL_BOX, tol=80, radius=4))
+        self.assertFalse(has_near(v.last_rendered, 450, 250, viewer.COL_BOX, tol=60, radius=4))
+        # 再切回 640×480，窗口尺寸仍不动
+        v.feed(encode_jpeg_frame(base, ts_ms=1400, seq=3, quality=65, prot=self.prot))
+        v.draw(now=0.12)
+        v.feed(encode_jpeg_frame(base, ts_ms=1600, seq=4, quality=65, prot=self.prot))
+        v.draw(now=0.16)
+
+        self.assertEqual(len(self._calls("namedWindow")), 1)
+        self.assertEqual(self._calls("resizeWindow"), [("resizeWindow", name, 640, 480)])
+        self.assertEqual([c[2] for c in self._calls("imshow")],
+                         [(480, 640, 3), (480, 640, 3), (384, 512, 3), (480, 640, 3), (480, 640, 3)])
+
+    def test_initial_scale_sets_window_size(self):
+        name = "RM test scale 0.5"
+        v = viewer.Viewer(self.prot, win=name, scale=0.5)
+        self.assertEqual(v._window_logical_size(), (320, 240))
+        v.draw(now=0.0)
+        self.assertEqual(self._calls("resizeWindow"), [("resizeWindow", name, 320, 240)])
+        self.assertEqual([c[2] for c in self._calls("imshow")], [(240, 320, 3)])
+        v.draw(now=0.04)
+        self.assertEqual(len(self._calls("resizeWindow")), 1)
+        self.assertEqual(len(self._calls("namedWindow")), 1)
+
+    def test_plus_minus_resize_window(self):
+        name = "RM test zoom keys"
+        v = viewer.Viewer(self.prot, win=name)
+        v.draw(now=0.0)
+        self.assertEqual(self._calls("resizeWindow"), [("resizeWindow", name, 640, 480)])
+
+        keys = [ord("+"), ord("+"), ord("-"), ord("-")]
+        orig_poll = viewer.cv2.pollKey
+        viewer.cv2.pollKey = lambda: keys.pop(0) if keys else -1
+        try:
+            self.assertTrue(v.key(1))                  # 1.0 → 1.25
+            self.assertAlmostEqual(v.scale, 1.25)
+            self.assertEqual(self._calls("resizeWindow")[-1], ("resizeWindow", name, 800, 600))
+            self.assertTrue(v._dirty)
+            v.draw(now=0.04)                           # 随后的重绘不重复 resize
+            self.assertEqual(len(self._calls("resizeWindow")), 2)
+            self.assertEqual([c[2] for c in self._calls("imshow")][-1], (600, 800, 3))
+
+            self.assertTrue(v.key(1))                  # 1.25 → 1.5625
+            self.assertAlmostEqual(v.scale, 1.5625)
+            self.assertEqual(self._calls("resizeWindow")[-1], ("resizeWindow", name, 1000, 750))
+            v.draw(now=0.08)
+            self.assertEqual(len(self._calls("resizeWindow")), 3)
+
+            self.assertTrue(v.key(1))                  # 1.5625 → 1.25
+            self.assertAlmostEqual(v.scale, 1.25)
+            self.assertEqual(self._calls("resizeWindow")[-1], ("resizeWindow", name, 800, 600))
+            self.assertTrue(v.key(1))                  # 1.25 → 1.0
+            self.assertAlmostEqual(v.scale, 1.0)
+            self.assertEqual(self._calls("resizeWindow")[-1], ("resizeWindow", name, 640, 480))
+            self.assertTrue(v.key(1))                  # 无按键
+            v.draw(now=0.12)
+            self.assertEqual(len(self._calls("resizeWindow")), 5)
+            self.assertEqual([c[2] for c in self._calls("imshow")][-1], (480, 640, 3))
+            self.assertEqual(len(self._calls("namedWindow")), 1)
+        finally:
+            viewer.cv2.pollKey = orig_poll
+
+    def test_gui_error_degrades_cleanly(self):
+        name = "RM test no gui"
+        v = viewer.Viewer(self.prot, win=name)
+        orig_named = viewer.cv2.namedWindow
+
+        def broken(*args, **kwargs):
+            raise cv2.error("simulated: no GUI")
+
+        viewer.cv2.namedWindow = broken
+        try:
+            v.draw(now=0.0)                 # 不抛异常，自动降级
+        finally:
+            viewer.cv2.namedWindow = orig_named
+        self.assertFalse(v.gui_ok)
+        self.assertEqual(self._calls("namedWindow"), [])
+        self.assertEqual(self._calls("imshow"), [])
+        self.assertEqual(v.n_frames_rendered, 1)
+        v.draw(now=0.04)                    # 降级后不再尝试打开窗口
+        self.assertEqual(self._calls("imshow"), [])
+        self.assertEqual(v.n_frames_rendered, 2)
 
     # ---------- 收包/显示解耦与显示节流 ----------
     def test_key_uses_nonblocking_pollkey(self):

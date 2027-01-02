@@ -103,6 +103,11 @@ DEFAULT_MAX_SYNC_MS = 150.0
 # 显示上限（最小显示间隔 = 1/render_hz）。新图到达就画，只受这个上限约束；
 # 不再用固定节拍去和 25fps 图流对相位，避免"晚到一点就错过整拍、旧图被覆盖"。
 DEFAULT_RENDER_HZ = 35.0
+# 窗口固定逻辑尺寸（scale=1.0）。OpenCV 默认 WINDOW_AUTOSIZE 会在 640×480 与
+# 512×384（Jetson 压缩回退帧）之间自动改窗口大小；首次显示显式建 WINDOW_NORMAL
+# 并 resizeWindow 一次，之后只在用户 +/- 缩放时再调整。
+WINDOW_BASE_W = 640
+WINDOW_BASE_H = 480
 IDLE_NUM_REFRESH_S = 0.12
 UDP_RCVBUF_BYTES = 16 * 1024 * 1024
 MAX_RECV_BATCH = 64
@@ -512,6 +517,8 @@ class Viewer:
         self.prot = prot
         self.win = win
         self.scale = scale
+        self._win_created = False
+        self._win_resize_pending = True
         self.recorder = VideoRecorder(record_path, record_fps) if record_path else None
         self.decoder = proto.Decoder(prot)
         self.paused = False
@@ -708,7 +715,7 @@ class Viewer:
         return True, p.get("arrival")
 
     def _waiting_canvas(self):
-        canvas = np.zeros((360, 640, 3), np.uint8)
+        canvas = np.zeros((WINDOW_BASE_H, WINDOW_BASE_W, 3), np.uint8)
         cv2.putText(canvas, "waiting for debug stream ...", (14, 38),
                     FONT, 0.8, COL_HIT, 2, cv2.LINE_AA)
         cv2.putText(canvas,
@@ -720,6 +727,26 @@ class Viewer:
         cv2.putText(canvas, "need cmd 16 (numbers) + cmd 17 (JPEG) on the same UDP port",
                     (14, 154), FONT, 0.5, (180, 180, 180), 1, cv2.LINE_AA)
         return canvas
+
+    def _window_logical_size(self):
+        """窗口固定逻辑尺寸：640×480 按当前 scale 缩放，不跟随来帧尺寸。"""
+        return (max(1, int(round(WINDOW_BASE_W * self.scale))),
+                max(1, int(round(WINDOW_BASE_H * self.scale))))
+
+    def _resize_window_to_scale(self):
+        w, h = self._window_logical_size()
+        cv2.resizeWindow(self.win, w, h)
+        self._win_resize_pending = False
+
+    def _resize_window_if_ready(self):
+        """窗口已建好时，按键改 scale 后立即调整到新的固定逻辑尺寸。"""
+        if not (self.gui_ok and self._win_created and self._win_resize_pending):
+            return
+        try:
+            self._resize_window_to_scale()
+        except cv2.error as e:
+            self.gui_ok = False
+            print("[viewer] 打不开显示窗口（当前环境没有 GUI）：%s" % str(e).splitlines()[-1])
 
     def draw(self, *, replay=False, now=None):
         """按当前最新图/状态完整重绘一次并 imshow（不做帧率节拍判断）。"""
@@ -752,6 +779,12 @@ class Viewer:
                                 interpolation=cv2.INTER_AREA)
         if self.gui_ok:
             try:
+                if not self._win_created:
+                    cv2.namedWindow(self.win, cv2.WINDOW_NORMAL)
+                    self._win_created = True
+                    self._win_resize_pending = True
+                if self._win_resize_pending:
+                    self._resize_window_to_scale()
                 cv2.imshow(self.win, canvas)
             except cv2.error as e:
                 self.gui_ok = False
@@ -831,10 +864,18 @@ class Viewer:
                 cv2.imencode(".png", canvas)[1].tofile(fn)
                 print("[viewer] 存到 %s" % fn)
         elif k in (ord("+"), ord("=")):
-            self.scale = min(2.0, self.scale * 1.25)
+            new_scale = min(2.0, self.scale * 1.25)
+            if new_scale != self.scale:
+                self.scale = new_scale
+                self._win_resize_pending = True
+                self._resize_window_if_ready()
             self._dirty = True
         elif k in (ord("-"), ord("_")):
-            self.scale = max(0.25, self.scale / 1.25)
+            new_scale = max(0.25, self.scale / 1.25)
+            if new_scale != self.scale:
+                self.scale = new_scale
+                self._win_resize_pending = True
+                self._resize_window_if_ready()
             self._dirty = True
         return True
 
