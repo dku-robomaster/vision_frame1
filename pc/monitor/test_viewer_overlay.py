@@ -1,0 +1,374 @@
+# -*- coding: utf-8 -*-
+"""viewer.py 矢量叠加的离线单测（不需要 Jetson / GUI / UDP 5600）。
+
+运行（仓库根目录）：
+    python -m unittest pc.monitor.test_viewer_overlay -v
+或：
+    python pc\\monitor\\test_viewer_overlay.py
+"""
+import copy
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+import cv2
+import numpy as np
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(REPO, "pc", "protocol"))
+sys.path.insert(0, HERE)
+import proto  # noqa: E402
+import viewer  # noqa: E402
+
+
+def make_base(w=720, h=540, color=(40, 40, 40)):
+    """带轻微噪声的深色底图，避免纯色 JPEG 出现太多块效应。"""
+    rng = np.random.default_rng(7)
+    img = np.full((h, w, 3), color, np.uint8)
+    noise = rng.integers(-4, 5, size=(h, w, 1), dtype=np.int16)
+    img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    return img
+
+
+def encode_jpeg_frame(img, ts_ms, seq=1, quality=60, prot=None):
+    prot = prot or proto.load_protocol()
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    assert ok
+    jpeg = buf.tobytes()
+    return proto.encode_image_frame(jpeg, img.shape[1], img.shape[0], seq=seq, ts_ms=ts_ms, protocol=prot)
+
+
+def make_state(**kw):
+    st = {
+        "seq": 7, "ts_ms": 10000, "mode": 2, "valid": 1, "fire_ready": 1,
+        "yaw_deg": 12.5, "pitch_deg": -3.25, "distance": 3.75, "flight_ms": 35.5,
+        "omega_deg_s": 1.5, "yaw_rate_deg_s": 0.0, "pitch_rate_deg_s": 0.0,
+        "aim_px_x": 500.0, "aim_px_y": 400.0,
+        "drop_px_x": 404.0, "drop_px_y": 600.0,
+        "target_px_x": 900.0, "target_px_y": 400.0,
+        "drop_m": 0.17,
+        "img_w": 1440, "img_h": 1080,
+        "marks_valid": 0x0F,
+        "dets": [{
+            "x1": 200.0, "y1": 200.0, "x2": 200.0, "y2": 300.0,
+            "x3": 300.0, "y3": 300.0, "x4": 300.0, "y4": 200.0,
+            "conf": 0.87, "class_id": 6,     # BS
+        }],
+    }
+    st.update(kw)
+    return st
+
+
+def encode_debug(st, prot=None):
+    """把带 dets 的 state 字典编码成 wire frame（dets 走变长区，不进固定区字段表）。"""
+    vals = {k: v for k, v in st.items() if k not in ("dets", "n_dets")}
+    return proto.encode_debug_frame(vals, st.get("dets") or [], prot or proto.load_protocol())
+
+
+def count_near(img, bgr, tol=70):
+    diff = np.abs(img.astype(np.int16) - np.array(bgr, np.int16)[None, None, :])
+    return int(np.all(diff <= tol, axis=2).sum())
+
+
+def has_near(img, x, y, bgr, tol=90, radius=3):
+    h, w = img.shape[:2]
+    x0, x1 = max(0, int(x) - radius), min(w, int(x) + radius + 1)
+    y0, y1 = max(0, int(y) - radius), min(h, int(y) + radius + 1)
+    patch = img[y0:y1, x0:x1]
+    diff = np.abs(patch.astype(np.int16) - np.array(bgr, np.int16)[None, None, :])
+    return bool(np.all(diff <= tol, axis=2).any())
+
+
+def legacy_protocol():
+    """模拟 VER 4 旧协议（debug_frame 固定区 75 字节，没有 VER 5 的尾巴字段）。"""
+    with open(proto.default_protocol_path(), encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+    for fr in doc["frames"]:
+        if fr["name"] == "debug_frame":
+            fr["ver"] = 4
+            fr["fields"] = [f for f in fr["fields"] if f["name"] not in proto.DEBUG_V5_TAIL_FIELDS]
+    return proto.Protocol(doc, "legacy-v4")
+
+
+class ViewerOverlayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.prot = proto.load_protocol()
+
+    # ---------- 协议 ----------
+    def test_protocol_v5_layout_and_roundtrip(self):
+        s = self.prot.schema("debug_frame")
+        self.assertEqual(s.ver, 5)
+        self.assertEqual(s.size, 84)
+        self.assertEqual([f.name for f in s.fields[-4:]], ["img_w", "img_h", "marks_valid", "drop_m"])
+        self.assertEqual([f.offset for f in s.fields[-4:]], [75, 77, 79, 80])
+        # 旧字段偏移不能动（C 板/旧复盘用到的固定区）
+        self.assertEqual(s.field("fire_ready").offset, 74)
+        self.assertEqual(s.field("seq").offset, 0)
+
+        dets = make_state()["dets"]
+        raw = encode_debug(make_state(), self.prot)
+        vals, got, end = proto.decode_debug_frame(raw, 0, self.prot)
+        self.assertEqual(end, len(raw))
+        self.assertEqual(vals["img_w"], 1440)
+        self.assertEqual(vals["img_h"], 1080)
+        self.assertEqual(vals["marks_valid"], 0x0F)
+        self.assertAlmostEqual(vals["drop_m"], 0.17, places=5)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["class_id"], 6)
+        self.assertAlmostEqual(got[0]["x3"], 300.0)
+
+    def test_legacy_v4_wire_still_decodes(self):
+        old = legacy_protocol()
+        self.assertEqual(old.schema("debug_frame").size, 75)
+        st = make_state()
+        for k in proto.DEBUG_V5_TAIL_FIELDS:
+            st.pop(k, None)
+        raw = encode_debug(st, old)
+        self.assertEqual(raw[2], 4)                       # 帧头 VER=4
+        self.assertEqual(len(raw), 5 + 75 + 40 + 2)
+        vals, dets, end = proto.decode_debug_frame(raw, 0, self.prot)   # 用新 schema 解旧帧
+        self.assertEqual(end, len(raw))
+        self.assertEqual(len(dets), 1)
+        self.assertAlmostEqual(dets[0]["x4"], 300.0)
+        self.assertNotIn("img_w", vals)
+        old_payload = proto.Payload(self.prot.schema("debug_frame"), raw[5:-2])
+        old_payload.wire_ver = 4
+        self.assertEqual(proto.debug_fixed_size(self.prot, old_payload), 75)
+
+    # ---------- 渲染 ----------
+    def test_render_vector_positions_colors_and_clear_scaling(self):
+        img = make_base(720, 540)
+        st = make_state()
+        out = viewer.render_overlay(img, st)
+        # 框 (200..300,200..300) 在 1440 原图 → 720 底图 (100..150,100..150)
+        self.assertTrue(has_near(out, 125, 100, viewer.COL_BOX))       # 上边
+        self.assertTrue(has_near(out, 100, 125, viewer.COL_BOX))       # 左边
+        self.assertTrue(has_near(out, 150, 125, viewer.COL_BOX))       # 右边
+        self.assertTrue(has_near(out, 100, 100, viewer.COL_CORNER))    # 四角红点
+        self.assertTrue(has_near(out, 150, 150, viewer.COL_CORNER))
+        # 绿环 / 红十字 / 预测点：原图 (500,400)/(404,600)/(900,400) → 底图 (250,200)/(202,300)/(450,200)
+        self.assertTrue(has_near(out, 250, 200 - 12, viewer.COL_HIT))  # 环顶
+        self.assertTrue(has_near(out, 250 - 12, 200, viewer.COL_HIT))  # 环左
+        self.assertTrue(has_near(out, 202 - 8, 300, viewer.COL_DROP))  # 红十字横臂
+        self.assertTrue(has_near(out, 202, 300 - 8, viewer.COL_DROP))  # 红十字竖臂
+        self.assertTrue(has_near(out, 450, 200, viewer.COL_TARGET))    # 青菱形中心
+        # 底图别的区域不动
+        self.assertTrue(np.array_equal(out[400:500, 500:650], img[400:500, 500:650]))
+        # 矢量线中心是饱和纯色（不是被缩放/JPEG 糊开的灰边）
+        self.assertTrue(np.array_equal(out[100, 125], np.array(viewer.COL_BOX, np.uint8)) or
+                        np.abs(out[100, 125].astype(int) - np.array(viewer.COL_BOX)).max() <= 5)
+        # 纯色像素数量：清晰矢量叠加应该产生足够多的饱和色像素
+        self.assertGreater(count_near(out, viewer.COL_BOX, 25), 150)
+        self.assertGreater(count_near(out, viewer.COL_HIT, 25), 50)
+
+    def test_render_scale_uses_source_size_not_image_size(self):
+        # 原始画面 640x480，底图 320x240（既非 1440 也非 720 宽）→ 比例必须是 0.5
+        img = make_base(320, 240)
+        st = make_state(img_w=640, img_h=480, marks_valid=0, dets=[{
+            "x1": 100.0, "y1": 100.0, "x2": 100.0, "y2": 200.0,
+            "x3": 200.0, "y3": 200.0, "x4": 200.0, "y4": 100.0, "conf": 0.5, "class_id": 7,
+        }])
+        out = viewer.render_overlay(img, st)
+        self.assertTrue(has_near(out, 75, 50, viewer.COL_BOX))    # (150,100)*0.5 = (75,50)
+        self.assertTrue(has_near(out, 50, 75, viewer.COL_BOX))    # (100,150)*0.5 = (50,75)
+        self.assertFalse(has_near(out, 150, 100, viewer.COL_BOX))
+
+    def test_marks_bits_are_honoured(self):
+        img = make_base(720, 540)
+        # 只给绿环保留有效位：落点字段即使非零也不能画红十字
+        st = make_state(marks_valid=viewer.MARK_AIM)
+        out = viewer.render_overlay(img, st)
+        self.assertTrue(has_near(out, 250, 200 - 12, viewer.COL_HIT))
+        self.assertFalse(has_near(out, 190, 300, viewer.COL_DROP, tol=60, radius=4))
+        # valid=0 / mode=0 时三个几何标记全部不画（旧帧的推断路径也要遵守）
+        for extra in ({"valid": 0}, {"mode": 0}):
+            st2 = make_state(**extra)
+            out2 = viewer.render_overlay(img, st2)
+            self.assertFalse(has_near(out2, 250, 200 - 12, viewer.COL_HIT, tol=60, radius=4), extra)
+            self.assertFalse(has_near(out2, 202, 300, viewer.COL_DROP, tol=60, radius=4), extra)
+        # 旧帧没有 marks_valid：valid=1 且坐标非零时推断为有效
+        legacy = make_state()
+        legacy.pop("marks_valid")
+        legacy.pop("img_w")
+        legacy.pop("img_h")
+        legacy.pop("drop_m")
+        out3 = viewer.render_overlay(img, legacy)
+        self.assertTrue(has_near(out3, 250, 200 - 12, viewer.COL_HIT))
+        self.assertTrue(has_near(out3, 202 - 8, 300, viewer.COL_DROP))
+        # 旧帧 valid=0：即使残留非零坐标也不能画
+        legacy["valid"] = 0
+        out4 = viewer.render_overlay(img, legacy)
+        self.assertFalse(has_near(out4, 250, 200 - 12, viewer.COL_HIT, tol=60, radius=4))
+
+    def test_status_panel_and_paused(self):
+        img = make_base(720, 540)
+        lines = [("yaw +12.34  pitch -3.21  d 3.75m  fly 35.5ms  om +1.5", viewer.COL_TEXT),
+                 ("valid 1  ready 1  mode 2  det 1  seq 7  sync -20ms", viewer.COL_TEXT),
+                 ("720x540 <- 1440x1080  img 9.9fps  num 24.8fps  base clean", viewer.COL_TEXT)]
+        out = viewer.render_overlay(img, make_state(), status_lines=lines, paused=True)
+        self.assertGreater(count_near(out, viewer.COL_TEXT, tol=70), 100)
+        self.assertTrue(has_near(out, 690, 20, (0, 200, 255), tol=70, radius=30))    # PAUSED 在右上角
+        # 状态面板区域被深色底覆盖（左上角原底图是 (44,44,44)，面板内底色更暗）
+        geom = viewer._panel_geom(720, 540, lines)
+        px, py = geom[2] - 4, geom[1] + 4
+        self.assertLess(int(out[py, px].sum()), 90, (px, py, out[py, px]))
+        # 面板在上层，但检测标签会避让面板：BS 标签挪到框下方而不是被面板盖住
+        self.assertGreater(count_near(out[150:190, 94:175], viewer.COL_BOX, tol=80), 20)
+
+    def test_render_none_state_only_panel(self):
+        img = make_base(720, 540)
+        out = viewer.render_overlay(img, None, status_lines=[("NO SYNC", viewer.COL_WARN)])
+        self.assertGreater(count_near(out, viewer.COL_WARN, tol=70), 20)
+        self.assertTrue(np.array_equal(out[300:, :], img[300:, :]))
+
+    # ---------- Viewer 收包 / 配对 ----------
+    def _viewer(self, **kw):
+        v = viewer.Viewer(self.prot, **kw)
+        v.gui_ok = False
+        return v
+
+    def test_feed_sync_nearest_and_stale_no_geometry(self):
+        base = make_base(720, 540)
+        v = self._viewer(max_sync_ms=150)
+        st_a = make_state(ts_ms=10000, dets=[{"x1": 200.0, "y1": 200.0, "x2": 200.0, "y2": 300.0,
+                                              "x3": 300.0, "y3": 300.0, "x4": 300.0, "y4": 200.0,
+                                              "conf": 0.87, "class_id": 6}], marks_valid=0x0F)
+        st_b = make_state(ts_ms=10400, dets=[{"x1": 800.0, "y1": 600.0, "x2": 800.0, "y2": 700.0,
+                                              "x3": 900.0, "y3": 700.0, "x4": 900.0, "y4": 600.0,
+                                              "conf": 0.75, "class_id": 13}], marks_valid=0x0F)
+        v.feed(encode_debug(st_a, self.prot))
+        self.assertEqual(v.n_data, 1)
+        self.assertEqual(v.n_img, 0)
+        v.feed(encode_jpeg_frame(base, ts_ms=10040, seq=1, quality=70, prot=self.prot))
+        self.assertEqual(v.n_img, 1)
+        self.assertEqual(v.last_sync_dt, -40)
+        self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX))     # 用 st_a 的框
+        # 新数值帧到达后再来的图像帧按最近 ts 选 st_b，而不是永远用最新状态
+        v.feed(encode_debug(st_b, self.prot))
+        v.feed(encode_jpeg_frame(base, ts_ms=10380, seq=2, quality=70, prot=self.prot))
+        self.assertEqual(v.last_sync_dt, 20)
+        self.assertTrue(has_near(v.last_rendered, 425, 300, viewer.COL_BOX))     # st_b 的框 (800..900,600..700)*.5
+        self.assertFalse(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=40, radius=3))
+        # 超出容差：不把旧数值画到新图上
+        v.feed(encode_jpeg_frame(base, ts_ms=10700, seq=3, quality=70, prot=self.prot))
+        self.assertIsNone(v.state_for_image(10700)[0])
+        out = v.last_rendered
+        # 面板会占据左上角，看其余区域的框位置没有黄色
+        self.assertFalse(has_near(out, 425, 300, viewer.COL_BOX, tol=40, radius=4))
+        self.assertFalse(has_near(out, 125, 100, viewer.COL_BOX, tol=40, radius=4))
+        # 图像帧先到、数值帧后到：下一次 draw（由数值帧触发）应能配上并重绘
+        v.feed(encode_jpeg_frame(base, ts_ms=20000, seq=4, quality=70, prot=self.prot))
+        self.assertFalse(has_near(v.last_rendered, 425, 300, viewer.COL_BOX, tol=40, radius=4))
+        st_c = copy.deepcopy(st_b)
+        st_c["ts_ms"] = 20010
+        v.feed(encode_debug(st_c, self.prot))
+        self.assertEqual(v.last_sync_dt, 10)
+        self.assertTrue(has_near(v.last_rendered, 425, 300, viewer.COL_BOX, tol=70, radius=4))
+
+    def test_feed_accepts_legacy_v4_wire_via_new_viewer(self):
+        old = legacy_protocol()
+        base = make_base(720, 540)
+        st = make_state(ts_ms=30000)
+        for k in proto.DEBUG_V5_TAIL_FIELDS:
+            st.pop(k, None)
+        raw = encode_debug(st, old)
+        v = self._viewer()
+        v.feed(raw)
+        self.assertEqual(v.n_data, 1)
+        self.assertEqual(v.status["n_dets"], 1)
+        self.assertAlmostEqual(v.status["dets"][0]["x1"], 200.0)
+        v.feed(encode_jpeg_frame(base, ts_ms=30000, seq=1, quality=70, prot=self.prot))
+        self.assertEqual(v.last_sync_dt, 0)
+        # 旧帧没有 img_w/h：720×540 4:3 推断为 1440×1080，比例 0.5 仍正确
+        self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
+        self.assertTrue(has_near(v.last_rendered, 250, 200 - 12, viewer.COL_HIT, tol=70, radius=4))
+        self.assertTrue(has_near(v.last_rendered, 202 - 8, 300, viewer.COL_DROP, tol=70, radius=4))
+        self.assertTrue(has_near(v.last_rendered, 450, 200, viewer.COL_TARGET, tol=70, radius=4))
+
+    def test_record_contains_vector_overlay_even_on_clean_base(self):
+        base = make_base(720, 540)          # 纯暗底图（相当于 clean_base 无旧叠加）
+        st = make_state(ts_ms=50000)
+        with tempfile.TemporaryDirectory() as td:
+            vid = os.path.join(td, "out.avi")   # MJPG，避免依赖本机 mp4 编码器
+            v = self._viewer(record_path=vid, record_fps=10.0)
+            v.feed(encode_debug(st, self.prot))
+            for i, ts in enumerate((50000, 50100, 50200)):
+                st_i = dict(st, ts_ms=ts)
+                v.feed(encode_debug(st_i, self.prot))
+                v.feed(encode_jpeg_frame(base, ts_ms=ts, seq=i + 1, quality=70, prot=self.prot))
+            v.close()
+            self.assertTrue(os.path.exists(vid) and os.path.getsize(vid) > 1000)
+            cap = cv2.VideoCapture(vid)
+            ok, frame = cap.read()
+            cap.release()
+            self.assertTrue(ok)
+            self.assertEqual(frame.shape[:2], (540, 720))
+            # 底图暗、没有叠加；录像帧里必须有清晰的黄框/绿环（说明录的是重绘后的画面）
+            self.assertGreater(count_near(frame, viewer.COL_BOX, 60), 60)
+            self.assertGreater(count_near(frame, viewer.COL_HIT, 60), 15)
+            self.assertGreater(count_near(frame, viewer.COL_TEXT, 70), 80)
+            self.assertFalse(v.recorder.failed)
+
+    def test_run_udp_end_to_end_on_free_local_port(self):
+        # 用临时空闲端口（不碰舰长正在用的 5600）；Viewer.gui_ok=False 不弹窗口
+        base = make_base(720, 540)
+        st = make_state(ts_ms=70000)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        v = self._viewer()
+        err = []
+
+        def server():
+            try:
+                viewer.run_udp(v, port, bind="127.0.0.1", seconds=0.7)
+            except Exception as e:      # pragma: no cover
+                err.append(e)
+
+        th = threading.Thread(target=server, daemon=True)
+        th.start()
+        time.sleep(0.12)
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.sendto(encode_debug(st, self.prot), ("127.0.0.1", port))
+        tx.sendto(encode_jpeg_frame(base, ts_ms=70000, seq=1, quality=70, prot=self.prot),
+                  ("127.0.0.1", port))
+        time.sleep(0.15)
+        tx.sendto(encode_jpeg_frame(base, ts_ms=70100, seq=2, quality=70, prot=self.prot),
+                  ("127.0.0.1", port))
+        tx.close()
+        th.join(timeout=3.0)
+        self.assertFalse(th.is_alive())
+        self.assertFalse(err, err)
+        self.assertGreaterEqual(v.n_img, 2)
+        self.assertGreaterEqual(v.n_data, 1)
+        self.assertTrue(has_near(v.last_rendered, 125, 100, viewer.COL_BOX, tol=70, radius=4))
+
+    def test_performance_render_720p(self):
+        img = make_base(720, 540)
+        st = make_state(dets=[{
+            "x1": 100.0 + i * 40, "y1": 150.0 + i * 20, "x2": 100.0 + i * 40, "y2": 250.0 + i * 20,
+            "x3": 180.0 + i * 40, "y3": 250.0 + i * 20, "x4": 180.0 + i * 40, "y4": 150.0 + i * 20,
+            "conf": 0.8, "class_id": i % 14,
+        } for i in range(10)])
+        lines = [("yaw +12.34  pitch -3.21  d 3.75m  fly 35.5ms  om +1.5", viewer.COL_TEXT),
+                 ("valid 1  ready 1  mode 2  det 10  seq 7  sync -20ms", viewer.COL_TEXT),
+                 ("720x540 <- 1440x1080  img 9.9fps  num 24.8fps  base clean", viewer.COL_TEXT)]
+        n = 100
+        t0 = time.perf_counter()
+        for _ in range(n):
+            viewer.render_overlay(img, st, status_lines=lines)
+        ms = (time.perf_counter() - t0) * 1000.0 / n
+        print("\n[perf] render_overlay 720x540 + 10 dets + 3 marks + status: %.2f ms/frame" % ms)
+        self.assertLess(ms, 25.0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

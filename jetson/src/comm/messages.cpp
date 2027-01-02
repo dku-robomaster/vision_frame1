@@ -119,6 +119,11 @@ Payload encode_debug(const Schema& s, const Schema& det_rec, const DebugFrame& v
   p.set("armor_cam_z", v.armor_cam[2]);
   // VER 4 追加：视觉认为现在能不能打（给 PC 复盘用，不是开火命令）
   p.set("fire_ready", v.fire_ready);
+  // VER 5 追加：原图尺寸、逐项标记有效位、红十字下沉量
+  p.set("img_w", v.img_w);
+  p.set("img_h", v.img_h);
+  p.set("marks_valid", v.marks_valid);
+  p.set("drop_m", v.drop_m);
   // 变长区：每条检测一条记录
   for (const DebugDet& d : v.dets) {
     Payload rec(&det_rec);
@@ -163,6 +168,12 @@ bool decode_debug(const Schema& s, const Schema& det_rec, const Payload& p, Debu
   p.get("armor_cam_z", &d); v->armor_cam[2] = static_cast<float>(d);
   // VER 4 追加
   p.get("fire_ready", &d); v->fire_ready = static_cast<uint8_t>(d);
+  // VER 5 追加（旧帧没有这些字段时保持默认 0）
+  v->img_w = 0; v->img_h = 0; v->marks_valid = 0; v->drop_m = 0.f;
+  if (p.get("img_w", &d)) v->img_w = static_cast<uint16_t>(d);
+  if (p.get("img_h", &d)) v->img_h = static_cast<uint16_t>(d);
+  if (p.get("marks_valid", &d)) v->marks_valid = static_cast<uint8_t>(d);
+  if (p.get("drop_m", &d)) v->drop_m = static_cast<float>(d);
   // 变长区
   v->dets.clear();
   const size_t rec_size = det_rec.size();
@@ -325,6 +336,7 @@ LinkConfig load_link_config(const cfg::Config& c, const std::string& section) {
     lc.image_max_width = c.get_int(p + ".image_max_width", lc.image_max_width);
     lc.image_quality = c.get_int(p + ".image_quality", lc.image_quality);
     lc.image_max_bytes = c.get_int(p + ".image_max_bytes", lc.image_max_bytes);
+    lc.clean_base = c.get_bool(p + ".clean_base", lc.clean_base);
   }
   return lc;
 }

@@ -211,6 +211,11 @@ int main(int argc, char** argv) {
     f.distance = 2.25f;
     f.target_px[0] = 100.5f;
     f.target_px[1] = 200.25f;
+    // VER 5：PC 矢量重画用的原图尺寸 / 标记有效位 / 红十字下沉量
+    f.img_w = 1440;
+    f.img_h = 1080;
+    f.marks_valid = 0x0D;   // drop + target + clean_base
+    f.drop_m = 0.17f;
     for (int i = 0; i < 3; ++i) {
       rm::tx::DebugDet d;
       d.x1 = static_cast<float>(i) * 10.f;
@@ -247,6 +252,10 @@ int main(int argc, char** argv) {
     }
     check(same, "检测框内容往返一致");
     check(near(f2.target_px[0], 100.5) && near(f2.target_px[1], 200.25), "像素坐标往返一致");
+    check(s.ver() == 5 && s.size() == 84, "debug_frame VER 5 固定区 84 字节");
+    check(f2.img_w == 1440 && f2.img_h == 1080 && f2.marks_valid == 0x0D &&
+              near(f2.drop_m, 0.17f),
+          "VER 5 img_w/img_h/marks_valid/drop_m 往返一致");
   }  // 变长区测试（protocol.yaml 里有 debug_frame/det 才跑）
 
   // ⑧ 通道层收帧（用 feed 模拟串口收到的东西）

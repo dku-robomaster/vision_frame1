@@ -59,8 +59,13 @@ def print_frame(cmd, payload, prot, save_img=""):
 
     print("  %s  cmd=%d  ver=%d  载荷=%d 字节" % (schema.name, cmd, schema.ver, payload.size()))
     values = payload.as_dict()
+    if schema.name == "debug_frame" and "det" in prot.schemas:
+        # 兼容 VER 4 旧帧（固定区 75 字节）和 VER 5（84 字节，带 img_w/img_h/marks_valid/drop_m）
+        values, _ = proto.debug_parts(prot, payload)
     for f in schema.fields:
         v = values.get(f.name)
+        if v is None:
+            continue          # 旧帧没有的新追加字段不打印
         shown = ("%.6g" % v) if isinstance(v, float) else str(v)
         unit = (" " + f.unit) if f.unit else ""
         desc = ("   # " + f.desc) if f.desc else ""
@@ -69,9 +74,10 @@ def print_frame(cmd, payload, prot, save_img=""):
     # 变长区（目前只有 debug_frame 有）
     rec = prot.schemas.get("det")
     if rec is not None and schema.name == "debug_frame":
-        dets = payload.records(rec, schema.size)
+        fixed = proto.debug_fixed_size(prot, payload)
+        dets = payload.records(rec, fixed)
         print("    变长区 %d 字节 → %d 条 det 记录（每条 %d 字节）" % (
-            payload.size() - schema.size, len(dets), rec.size))
+            payload.size() - fixed, len(dets), rec.size))
         for i, rp in enumerate(dets):
             rv = rp.as_dict()
             print("      det%-2d  (%.1f,%.1f) (%.1f,%.1f) (%.1f,%.1f) (%.1f,%.1f)  "

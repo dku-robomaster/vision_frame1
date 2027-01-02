@@ -130,18 +130,18 @@
 #  ③ 加字段一定加在末尾。插中间会让后面所有字段的偏移整体后移，
 #     而接收端是按顺序读的，插中间等于把后面所有字段都改错了。
 #
-#  最后更新：2026-12-30（ec_to_vision 末尾加 self_color，升到 VER 8）
+#  最后更新：2027-01-02（debug_frame 末尾加 img_w/img_h/marks_valid/drop_m，升到 VER 5）
 # ═══════════════════════════════════════════════════════════════════════════
 
 
 # ─────────────────────────────────────────────────────────── 元信息
 # 给人看 + 给工具判断版本，编解码逻辑不读这些值。
 meta:
-  version: 8              # 整份文件的版本（跟单帧的 ver 不是一回事：
+  version: 9              # 整份文件的版本（跟单帧的 ver 不是一回事：
                           # 这个是"这份定义"的版本，改结构时 +1 便于追溯）
   crc: CCITT-FALSE        # 校验算法名。具体参数见上面文件头的 CRC 参数
   endian: little          # 字节序：全小端
-  updated: '2026-12-30'   # 最后修改日期（v8：ec_to_vision 末尾加 self_color，升 VER 8）
+  updated: '2027-01-02'   # 最后修改日期（v9：debug_frame 末尾加 img_w/img_h/marks_valid/drop_m，升 VER 5）
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -219,7 +219,7 @@ frames:
       - name: fire_ready
         type: u8
         unit: ''
-        desc: 1 = 视觉这边的几何条件现在满足（有目标、距离在 1.2~7 m、目标转速已收敛到可预测、不是纯外推帧）。 0 = 视觉觉得这一枪没把握。 ⚠ **这是给操作手看的提示，不是许可、更不是命令**：2026-11-20 起 C 板不再用它裁决开火（实际上从来没接过），扳机/拨弹/热量/瞄准误差全在 C 板自己手里。 它的用途是让 C 板经图传链路（0x0310）转给操作手端，让操作手知道"视觉认为现在能打"
+        desc: 1 = 视觉此刻的几何开火提示：有目标、距离在 1.2~7 m、目标转速已收敛到可预测、不是纯外推帧，并且按当前实际云台角（电控回传 gun_yaw_deg/gun_pitch_deg，过期退回指令角）、相机→枪口外参（extrinsics）和 ballistics.delays_ms.shoot 内云台角速度（camera_motion 估计）外推到出膛时刻的枪管方向，算出的红十字弹道落点在目标深度平面上落在预测命中点 tgt_cam（已按 vision+solve+comm+shoot+flight 提前量外推）的装甲板半宽/半高（armor.half_w/half_h）以内。不是“红十字与绿环两点重合”，而是红十字落点与目标预测点比较。 0 = 任一条件不满足。 不含操作手反应时间（assist.operator_reaction_ms 只加操作手显示提前量）。 ⚠ 这是给操作手/PC 看的提示，不是许可、更不是命令：C 板不拿它裁决开火，扳机/拨弹/热量/瞄准误差全在 C 板自己手里
 
   # ───────────────────────────────────────────── C 板（电控）→ 视觉
   # 用途：把电控知道的真实情况告诉视觉（弹速/拨弹/档位/真实云台角/相机平动速度……）
@@ -393,7 +393,7 @@ frames:
       - name: will_hit
         type: u8
         unit: ''
-        desc: 1 = Jetson 判定“按当前实际云台姿态（电控回传的 gun_yaw_deg/gun_pitch_deg），此刻开火会命中”；0 = 不会命中 / 无目标 / 数据过期无法判断。判据（assist.cpp::will_hit_now）：用当前云台角算出弹道在目标深度平面的落点，落点与目标预测命中位置 tgt_cam 的横向、纵向偏差都在装甲板半宽/半高（armor.half_w / armor.half_h）以内，并且目标有效、非外推帧、距离/转速满足开火条件。它是给电控/操作手判断“现在扣扳机能不能中”的提示，不代替电控的开火许可与扳机逻辑。
+        desc: 1 = Jetson 判定“按当前实际云台姿态（电控回传的 gun_yaw_deg/gun_pitch_deg，超过 300 ms 退回指令角）、带枪口外参（extrinsics），此刻开火会命中”；与 vision_to_ec.fire_ready 同一份 geo_hit（io 线程同轮计算）。判据（assist.cpp::will_hit_now）：仅用当前炮口方向（含 extrinsics 枪口偏移/枪管偏角）在出膛时刻（ballistics.delays_ms.shoot=15 ms 内按云台角速度转动，角速度来自 camera_motion 估计）发射，弹道在目标深度平面的红十字落点与目标预测命中位置 tgt_cam（已含 vision+solve+comm+shoot+flight 提前量）的横向、纵向偏差都在装甲板半宽/半高（armor.half_w / armor.half_h）以内；同时 AssistMsg 新鲜有效、cmd.shoot_flag=1（非外推帧、距离/转速满足）。0 = 其它。不含操作手反应时间（assist.operator_reaction_ms 只加操作手绿环/预测点）。只是给电控/操作手的提示，不代替电控的开火许可与扳机逻辑。
 
   # ───────────────────────────────────────────── 监看通道：视觉 → PC
   #
@@ -409,12 +409,15 @@ frames:
   #
   # 只在 `runtime.mode: stream`（或 test）且 transport.debug.send_images 打开时才发。
   # 比赛模式（competition）强制关，不受配置影响。
-  # 固定区 75 字节 → 整帧 82 字节（不含变长区）
+  # 固定区 84 字节 → 整帧 91 字节（不含变长区）
   # 变长区：N 条 det 记录（见文件末尾的 records），N = n_det
   # ⚠ VER 3 → 4：末尾追加 `fire_ready`，让 PC 端也能看到"视觉认为这一枪能不能打"。
+  # ⚠ VER 4 → 5（2027-01-02）：末尾追加 `img_w` / `img_h` / `marks_valid` / `drop_m`。
+  #   PC 端按原图尺寸把四角点和辅助标记坐标缩放后，在解压的 JPEG 上重画矢量叠加，
+  #   不再直接把 Jetson 压缩前的像素叠加放大糊图。追加字段不改变旧字段偏移。
   - name: debug_frame
     cmd: 16
-    ver: 4
+    ver: 5
     desc: 视觉 → PC（监看通道）：数值状态 + 逐检测框四角点，给 viewer 叠字和复盘用
     fields:
       - name: seq
@@ -505,7 +508,24 @@ frames:
       - name: fire_ready
         type: u8
         unit: ''
-        desc: 视觉认为现在这一枪能不能打（1/0）。和 vision_to_ec 里那个是同一个值 —— PC 端用它判断"当时视觉有没有把握"，复盘时对着一枪看很有用。 ⚠ 它不是开火命令，C 板也不拿它裁决
+        desc: 视觉认为现在这一枪能不能打（1/0）。与同一时刻 vision_to_ec.fire_ready 同源（io 线程算出的几何命中 gate：距离/转速/非外推 + 当前实际云台角/枪口外参/出膛前转动补偿后的红十字落点在预测点装甲板半宽高内）；PC 端用它判断"当时视觉有没有把握"，复盘时对着一枪看很有用。 ⚠ 它不是开火命令，C 板也不拿它裁决
+      # ── VER 5 追加（加在末尾，给 PC 端矢量重画用）────────────────
+      - name: img_w
+        type: u16
+        unit: px
+        desc: 本帧数值坐标对应的原始输入画面宽度。四角点与 target/drop/aim_px 都以这个尺寸的像素为单位（离线视频源可能是 640×480 等，不一定 1440）。（VER 5 新增，旧帧无此字段）
+      - name: img_h
+        type: u16
+        unit: px
+        desc: 本帧数值坐标对应的原始输入画面高度。（VER 5 新增）
+      - name: marks_valid
+        type: u8
+        unit: ''
+        desc: 逐项有效位（VER 5 新增，旧帧无此字段按 0 处理，PC 端对旧帧自行推断）。 bit0 = drop_px（红十字）有效； bit1 = aim_px（绿环）有效； bit2 = target_px（预测命中点）有效； bit3 = debug_image 发的是无叠加底图（transport.debug.clean_base 开启且画面链路开着），PC 端可直接画清晰矢量而不会重影。 无效项对应的 px 字段为 0。
+      - name: drop_m
+        type: f32
+        unit: m
+        desc: 红十字落点的下沉量（米，相机系 y，向下为正；默认同轴外参下即相对光轴的下沉量）。对应 Jetson 画布上的 "drop xx m" 标签，仅 drop 有效时有效。（VER 5 新增）
 
   # 固定区 14 字节 → 整帧 21 + JPEG 字节数
   # 变长区：一整张 JPEG 原样追在后面，长度就是 jpeg_len

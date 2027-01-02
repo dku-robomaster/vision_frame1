@@ -117,6 +117,10 @@ std::atomic<float> g_ref_aim[2] = {{-1.f}, {-1.f}};
 std::atomic<float> g_ref_drop[2] = {{-1.f}, {-1.f}};
 std::atomic<float> g_ref_tgt[2] = {{-1.f}, {-1.f}};
 std::atomic<float> g_last_flight_ms{0.f};
+// 视觉此刻的几何开火提示（1/0）：io 线程用最新 AssistMsg + 云台角算出的 geo_hit 与
+// cmd.shoot_flag 取与，和 vision_to_ec.fire_ready 同一个值；debug_frame.fire_ready 读它，
+// 保证 PC 复盘看到的值与发给 C 板的一致。mode 0 / 无目标 / cmd 过期时为 0。
+std::atomic<uint8_t> g_fire_ready{0};
 // 标记是否算出来了（没有目标/还没算过时为 false）。
 // io 线程发 assist 帧时用它：valid=1 但坐标还是 0 的话，
 // 操作手端会往画面左上角画一个假标记。
@@ -408,6 +412,11 @@ int main(int argc, char** argv) {
   const double gun_rate_max_deg_s = rcfg.get_double("camera_motion.gun_rate_max_deg_s", 720.0);
   const double gun_rate_ec_timeout_ms = rcfg.get_double("camera_motion.ec_timeout_ms", 250.0);
   const double gun_rate_angle_jump_deg = rcfg.get_double("camera_motion.angle_jump_deg", 45.0);
+  // 操作手辅助显示的额外提前量（ms）：只加到操作手看到的绿环/预测目标点
+  // （AssistMsg::tgt_react_cam），默认 0 = 与火控预测命中点相同；不改自动瞄准角，
+  // 也不进 fire_ready / will_hit（那两个是机器按“此刻开火、出膛命中”算的几何判定）。
+  const double operator_reaction_ms =
+      std::max(0.0, rcfg.get_double("assist.operator_reaction_ms", 0.0));
 
   // ---- 共享资源（推理器只有一份，detection 线程独占使用）----
   // 检测器（OWL-ViT）也读统一配置：把当前 --config 路径经 RM_OWL_CONFIG 交给它，
@@ -515,6 +524,8 @@ int main(int argc, char** argv) {
   std::printf("[solver] v0=%.1f m/s  k1=%.2e /m  延迟 视觉%.0f+通信%.0f+发射%.0f ms\n",
               scfg.ball.v0, scfg.ball.k1, scfg.ball.vision_delay_ms,
               scfg.ball.comm_delay_ms, scfg.ball.shoot_delay_ms);
+  std::printf("[assist] operator_reaction_ms=%.1f ms（只加到操作手绿环/预测点，fire_ready/will_hit 不加）\n",
+              operator_reaction_ms);
   std::printf("[aimer] 物点 %.1f×%.1f mm，我方=%s，切板迟滞 %.0f°，外推 %d 帧\n",
               acfg.armor_half_w * 2000, acfg.armor_half_h * 2000,
               (acfg.ours == rm::TeamColor::kRed ? "红" : "蓝"),
@@ -607,6 +618,9 @@ int main(int argc, char** argv) {
   // 是否把合成画面发给 PC：监看模式一定要发，test 模式按配置。
   // 比赛模式传不到这里（image_stream 被强制关），台架模式也不发。
   const bool send_images_now = rt.image_stream && db_lc.send_images;
+  // 发给 PC 的监看画面是否用无叠加底图（PC viewer 按 debug_frame 数值坐标重画矢量）。
+  // 本地 display / do_save 仍然用带 Jetson 叠加的 canvas，不受这个开关影响。
+  const bool dbg_clean_base = db_lc.clean_base;
   // 监看模式是"我明确要看画面"，这时候没通道就得说出来，不能默默开着不发。
   // test 模式不抱怨：它本来就是"按配置走"，配置里没开调试通道是正常的。
   if (rt.mode == rm::RunMode::kStream && !db_ch) {
@@ -617,11 +631,12 @@ int main(int argc, char** argv) {
   if (send_images_now) {
     if (db_lc.mode == "udp") {
       std::printf("[dbg] 合成画面 → UDP %s:%d，%.1f fps，最长边缩到 %d 宽，"
-                  "JPEG 质量 %d，单帧≤%d B（约 %.0f KB/s）\n",
+                  "JPEG 质量 %d，单帧≤%d B（约 %.0f KB/s），底图=%s\n",
                   db_lc.udp_host.c_str(), db_lc.udp_port,
                   db_lc.image_fps, db_lc.image_max_width, db_lc.image_quality,
                   db_lc.image_max_bytes,
-                  db_lc.image_fps * 40.0);
+                  db_lc.image_fps * 40.0,
+                  dbg_clean_base ? "无叠加以供PC矢量重画" : "Jetson已叠加");
     } else {
       std::printf("[dbg] 合成画面 → %s（不是 UDP）\n", db_lc.mode.c_str());
       std::printf("       画面请走 UDP：%s 带不动，image_fps 要降到 1 以下才能勉强看\n",
@@ -988,14 +1003,17 @@ int main(int argc, char** argv) {
       if (have_assist && have_cmd && am.valid) {
         const double cur_yaw = cur_cmd.yaw * 0.01745329;
         const double cur_pitch = cur_cmd.pitch * 0.01745329;
+        // 给操作手看的标记用 tgt_react_cam（= 火控命中点 + operator_reaction_ms，
+        // 默认 0 与 tgt_cam 相同）；io 的 fire_ready / will_hit 仍用 am.tgt_cam。
+        const double* disp_tgt = am.tgt_react_cam;
         const auto marks = rm::compute_marks(cur_yaw, cur_pitch, am.sol_yaw,
-                                             am.sol_pitch, am.tgt_cam, scfg.ball, muzzle_extr);
+                                             am.sol_pitch, disp_tgt, scfg.ball, muzzle_extr);
         cv::Point pc;
         // 目标（预测命中位置）投到画面的像素——给操作手提示用
-        project(am.tgt_cam, pc);
+        project(disp_tgt, pc);
         g_mark_tgt[0].store(static_cast<float>(pc.x));
         g_mark_tgt[1].store(static_cast<float>(pc.y));
-        project_ref(am.tgt_cam, g_ref_tgt);   // 裁判相机画面里的目标像素
+        project_ref(disp_tgt, g_ref_tgt);   // 裁判相机画面里的目标像素
         g_last_flight_ms.store(static_cast<float>(marks.flight_s * 1000.0));
         // 三个标记算出来了（下面逐项投影，至少有一个能用）
         g_marks_valid.store(marks.has_cross || marks.has_ring);
@@ -1040,7 +1058,13 @@ int main(int argc, char** argv) {
       // 发布给图像线程（共享指针，不拷贝；只在需要发图时才发布）
       if (send_images_now) {
         auto msg = std::make_shared<rm::CanvasMsg>();
-        msg->img = std::make_shared<cv::Mat>(canvas.clone());
+        if (dbg_clean_base) {
+          // 无叠加底图：dm.img 在采集线程已 clone，overlay 只 clone 出 canvas 再画，
+          // 从不修改 dm.img，所以这里浅拷贝 Mat（只增引用计数）即可，不再多拷 4.6 MB。
+          msg->img = std::make_shared<cv::Mat>(dm.img);
+        } else {
+          msg->img = std::make_shared<cv::Mat>(canvas.clone());
+        }
         msg->ts_ms = dm.ts_ms;
         pub_canvas.push(*msg);
       }
@@ -1185,6 +1209,22 @@ int main(int argc, char** argv) {
         am.sol_yaw = sol.yaw_rad;
         am.sol_pitch = sol.pitch_rad;
         am.tgt_cam[0] = lead_pos[0]; am.tgt_cam[1] = lead_pos[1]; am.tgt_cam[2] = lead_pos[2];
+        // 操作手辅助显示点：在火控命中时刻（hit_time_ms）上再加 operator_reaction_ms 外推。
+        // 默认 0 → 与 tgt_cam 逐位相同（旧行为）；>0 只影响操作手看到的绿环/预测目标点。
+        float react_pos[3] = {static_cast<float>(lead_pos[0]),
+                              static_cast<float>(lead_pos[1]),
+                              static_cast<float>(lead_pos[2])};
+        if (operator_reaction_ms > 0.0) {
+          float tmp[3] = {react_pos[0], react_pos[1], react_pos[2]};
+          if (aimer.predict_armor_at(sol.hit_time_ms + operator_reaction_ms, tmp)) {
+            react_pos[0] = tmp[0];
+            react_pos[1] = tmp[1];
+            react_pos[2] = tmp[2];
+          }
+        }
+        am.tgt_react_cam[0] = react_pos[0];
+        am.tgt_react_cam[1] = react_pos[1];
+        am.tgt_react_cam[2] = react_pos[2];
         am.ts_ms = dm.ts_ms;
         pub_assist.push(am);
       }
@@ -1356,6 +1396,42 @@ int main(int argc, char** argv) {
       ++st_io.count;
       // 刷新最近一次解算结果（不阻塞；没有新结果就沿用上一帧）
       try { am = sub_assist.pop_for(1); have_am = true; } catch (const std::exception&) {}
+      // ---- 几何命中判定：vision_to_ec.fire_ready 与 assist_to_ec.will_hit 共用同一份结果 ----
+      // 条件：AssistMsg 新鲜（≤300 ms）且有效 + cmd.shoot_flag（非外推帧、距离带、转速收敛）
+      //       + will_hit_now 几何命中（按当前实际云台角、枪口外参算出的红十字落点，落在
+      //         tgt_cam 的装甲板半宽/半高内；云台角速度按 shoot_delay 外推到出膛时刻）。
+      // 当前姿态优先用电控回传的真实云台角（300 ms 内新鲜），没有就退回视觉下发的指令角。
+      // 目标提前量（vision+solve+comm+shoot+flight）已在 predict 线程写进 am.tgt_cam。
+      const double t_geo = now_ms();
+      bool geo_hit = false;
+      {
+        const bool assist_fresh =
+            have_am && am.valid && (t_geo - static_cast<double>(am.ts_ms) <= 300.0);
+        if (assist_fresh && (cmd.distance > 0.1f) && (cmd.shoot_flag != 0)) {
+          const bool gun_fresh = (last_ec_rx_ms >= 0.0) && (t_geo - last_ec_rx_ms <= 300.0);
+          const double cur_yaw =
+              (gun_fresh ? gun_yaw_deg : cmd.yaw) * 0.017453292519943295;
+          const double cur_pitch =
+              (gun_fresh ? gun_pitch_deg : cmd.pitch) * 0.017453292519943295;
+          rm::BallisticsConfig ball_now = scfg.ball;
+          const float v0_now = g_v0_override.load();
+          if (v0_now > 1.0f) ball_now.v0 = v0_now;
+          // 出膛前云台转动：角速度只在 EC 角新鲜且估计器未断档/跳变时使用；
+          // 否则按 0（普通“当前姿态立即发射”判定）。
+          rm::GimbalLead lead;
+          if (gun_fresh && gun_rate.fresh(t_geo)) {
+            lead.pitch_rate_rad_s = g_gun_rate_x.load();
+            lead.yaw_rate_rad_s = g_gun_rate_y.load();
+            lead.delay_s = std::max(0.0, ball_now.shoot_delay_ms) * 0.001;
+          }
+          geo_hit = rm::will_hit_now(cur_yaw, cur_pitch, am.sol_yaw, am.sol_pitch,
+                                     am.tgt_cam, ball_now,
+                                     acfg.armor_half_w, acfg.armor_half_h,
+                                     muzzle_extr, lead);
+        }
+      }
+      // debug_frame 读同一个值（与 vision_to_ec.fire_ready 同源）；mode 0 / 无目标 / cmd 过期 → 0
+      g_fire_ready.store((cur_mode != 0 && cmd.shoot_flag != 0 && geo_hit) ? 1 : 0);
       // 3) 组帧发送：每个循环都按 tx_hz 节拍尝试发一次，不再只在收到新 cmd 时发。
       //    有新 cmd 用最新值；没有新 cmd（pop 超时）零阶保持重发最新 cmd；
       //    OFF 发原安全心跳；非 OFF 且 cmd 已过期发 valid=0 心跳（回显当前档位、
@@ -1379,10 +1455,13 @@ int main(int argc, char** argv) {
           v.distance = cmd.distance;
           v.omega_deg_s = cmd.omega_deg;
           v.valid = (cmd.distance > 0.1f) ? 1 : 0;
-          // fire_ready = 几何上现在能不能打（距离带 / 转速收敛 / 非外推帧）。
-          // ⚠ 这是**许可**不是命令：最终开火由 C 板裁决（它还要看扳机、热量、拨弹、
-          //   以及它自己算的瞄准误差）。视觉不知道热量和卡弹，别替人扣扳机。
-          v.fire_ready = cmd.shoot_flag ? 1 : 0;
+          // fire_ready = 此刻几何上能不能打：距离带/转速收敛/非外推帧（cmd.shoot_flag）
+          //   AND geo_hit（will_hit_now：当前实际云台角→出膛时刻的枪管方向，弹道落点与
+          //   目标预测点 tgt_cam 的 |dx|≤半宽、|dy|≤半高；与 assist_to_ec.will_hit 同一份）。
+          //   不是“红十字与绿环两个点相不相等”，是红十字落点与目标预测点比。
+          // ⚠ 只是视觉几何提示（协议注释：C 板不拿它裁决开火）：最终开火由 C 板裁决
+          //   （扳机、热量、拨弹等电控状态视觉不知道），别替人扣扳机。
+          v.fire_ready = (cmd.shoot_flag && geo_hit) ? 1 : 0;
           v.mode = static_cast<uint8_t>(cur_mode);   // 回显 C 板当前实际档位（0=OFF 1=ASSIST 2=AUTO）
           v.target_id = cmd.target_id;
           v.flags = cmd.gray_flag ? 1 : 0;
@@ -1433,27 +1512,12 @@ int main(int argc, char** argv) {
           // 1 = 坐标在裁判/图传相机画面坐标系里（按 referee_camera.* 投影）。
           // 未标定时也是 1：发的是占位外参/内参算出来的坐标，标定后只换数值。
           a.px_frame = 1;
-          // will_hit：按当前实际云台姿态，此刻开火会不会命中。
-          //   当前角优先用电控回传的真实云台角（300 ms 内新鲜），没有就退回到
-          //   视觉当前下发的指令角；目标解算结果同样要新鲜（≤300 ms）。
-          //   只有目标有效、非外推且距离/转速满足开火条件（cmd.shoot_flag）时才可能为 1。
-          bool will_hit = false;
-          const bool assist_fresh =
-              have_am && am.valid && (tnow - static_cast<double>(am.ts_ms) <= 300.0);
-          if (assist_fresh && (cmd.distance > 0.1f) && (cmd.shoot_flag != 0)) {
-            const bool gun_fresh = (last_ec_rx_ms >= 0.0) && (tnow - last_ec_rx_ms <= 300.0);
-            const double cur_yaw =
-                (gun_fresh ? gun_yaw_deg : cmd.yaw) * 0.017453292519943295;
-            const double cur_pitch =
-                (gun_fresh ? gun_pitch_deg : cmd.pitch) * 0.017453292519943295;
-            rm::BallisticsConfig ball_now = scfg.ball;
-            const float v0_now = g_v0_override.load();
-            if (v0_now > 1.0f) ball_now.v0 = v0_now;
-            will_hit = rm::will_hit_now(cur_yaw, cur_pitch, am.sol_yaw, am.sol_pitch,
-                                        am.tgt_cam, ball_now,
-                                        acfg.armor_half_w, acfg.armor_half_h);
-          }
-          a.will_hit = will_hit ? 1 : 0;
+          // will_hit：与 vision_to_ec.fire_ready 同一个几何判据（本轮循环开头算的 geo_hit）。
+          //   1 = 最近一次解算新鲜有效、cmd.shoot_flag=1，并且按当前实际云台角（EC 角过期
+          //   时退回 cmd 角）、带枪口外参与 shoot_delay 内云台转动补偿算出的红十字落点，
+          //   落在 am.tgt_cam（已含 vision+solve+comm+shoot+flight 提前量）的
+          //   装甲板半宽/半高内。0 = 其它。不含操作手反应时间。
+          a.will_hit = geo_hit ? 1 : 0;
           const bool ok = ec_ch->send(ast->cmd(), rm::tx::encode_assist(*ast, a));
           if (ok) ++tx_assist_ok;
           note_can_send(ok);
@@ -1505,6 +1569,11 @@ int main(int argc, char** argv) {
       rm::tx::DebugFrame f;
       f.seq = ++seq;
       f.ts_ms = static_cast<uint32_t>(dm.ts_ms);
+      // VER 5：四角点与标记坐标所在的原始画面尺寸（不是压缩后的 JPEG 尺寸）。
+      f.img_w = static_cast<uint16_t>(dm.img.cols);
+      f.img_h = static_cast<uint16_t>(dm.img.rows);
+      // bit3：图像帧确实是无叠加底图时置位（send_images 关着时不算）。
+      if (dbg_clean_base && send_images_now) f.marks_valid |= 0x08;
       const int dbg_mode = g_ec_mode.load();
       f.mode = static_cast<uint8_t>(dbg_mode);
       if (dbg_mode == 0) {
@@ -1513,35 +1582,43 @@ int main(int argc, char** argv) {
         f.fire_ready = 0;
       } else {
         f.valid = (cur.distance > 0.1f) ? 1 : 0;
-        // 视觉认为现在能不能打。⚠ 只是给操作手/PC 看的提示，C 板不拿它裁决开火。
-        f.fire_ready = cur.shoot_flag ? 1 : 0;
+        // 和 vision_to_ec.fire_ready 同一个值（io 线程算好的 geo_hit gate，g_fire_ready）。
+        // ⚠ 只是给操作手/PC 看的视觉几何提示，C 板不拿它裁决开火。
+        f.fire_ready = g_fire_ready.load();
         f.yaw_deg = cur.yaw;
         f.pitch_deg = cur.pitch;
         f.distance = cur.distance;
         f.omega_deg_s = cur.omega_deg;
       }
       if (dbg_mode != 0 && have_assist && have_cmd && am.valid) {
+        // armor_cam 是火控预测命中点（tgt_cam）；像素标记跟 PC 叠加一致，用操作手显示点
+        // tgt_react_cam（默认 0 时与 tgt_cam 相同）。
         f.armor_cam[0] = am.tgt_cam[0];
         f.armor_cam[1] = am.tgt_cam[1];
         f.armor_cam[2] = am.tgt_cam[2];
+        const double* disp_tgt = am.tgt_react_cam;
         const auto marks = rm::compute_marks(cur.yaw * 0.01745329, cur.pitch * 0.01745329,
-                                             am.sol_yaw, am.sol_pitch, am.tgt_cam, scfg.ball,
+                                             am.sol_yaw, am.sol_pitch, disp_tgt, scfg.ball,
                                              muzzle_extr);
         double px = 0, py = 0;
         if (marks.has_cross &&
             dbg_proj(marks.cross_p, &px, &py)) {
           f.drop_px[0] = static_cast<float>(px);
           f.drop_px[1] = static_cast<float>(py);
+          f.drop_m = static_cast<float>(marks.drop_m);
+          f.marks_valid |= 0x01;
         }
         if (marks.has_ring &&
             dbg_proj(marks.ring_p, &px, &py)) {
           f.aim_px[0] = static_cast<float>(px);
           f.aim_px[1] = static_cast<float>(py);
+          f.marks_valid |= 0x02;
         }
         f.flight_ms = static_cast<float>(marks.flight_s * 1000.0);
-        if (dbg_proj(am.tgt_cam, &px, &py)) {
+        if (dbg_proj(disp_tgt, &px, &py)) {
           f.target_px[0] = static_cast<float>(px);
           f.target_px[1] = static_cast<float>(py);
+          f.marks_valid |= 0x04;
         }
       }
       if (db_lc.send_detections) {

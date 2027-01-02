@@ -364,6 +364,25 @@ aimer:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+#  六点五、操作手辅助提示（assist）
+# ═══════════════════════════════════════════════════════════════════════════
+#  assist_to_ec / PC 叠加上的红十字、绿环、目标预测点。红十字 = 当前炮口方向
+#  （含 extrinsics 枪口偏移/枪管偏角）的弹道落点；绿环 = 建议发射方向的命中点，
+#  落在目标预测点 tgt_cam 上。fire_ready / will_hit 的几何判据是：
+#  当前实际云台角（EC 回传，含 shoot_delay 内按云台角速度的外推）的落点是否落在
+#  tgt_cam 的装甲板半宽/半高内，不是“红十字与绿环两点相等”。
+#  fire_ready 的时间模型（见 ballistics.delays_ms）：
+#  - 目标提前量 = vision+solve+comm+shoot+flight（hit_time_ms）外推目标到命中时刻；
+#  - 还需在“当前角→出膛”的 shoot_delay（15 ms）内按云台角速度转动枪管；
+#  - 操作手反应时间不进入 fire_ready / will_hit（机器判据），只作为下面的显示提前量。
+assist:
+  operator_reaction_ms: 0.0  # 仅给操作手看的绿环/预测目标点/PC 叠加额外提前量（毫秒）：
+                             # 按“火控命中时刻 + 本值”外推目标（AssistMsg.tgt_react_cam）。
+                             # 默认 0 = 与火控预测命中点相同（旧行为）；人工操作时可试 150~250
+                             # （人反应 + 图传/显示延迟）。不改自动瞄准角，不改 fire_ready/will_hit。
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 #  七、EKF 噪声（P5 自旋目标状态估计）
 # ═══════════════════════════════════════════════════════════════════════════
 #  状态 x = [px, py, pz, vx, vy, vz, ω, φ]
@@ -591,6 +610,8 @@ transport:
     image_max_width: 720  # 最长边缩到这个宽度再编码（1440→720 正好一半，最快）
     image_quality: 75     # JPEG 质量 1-100。要看清装甲板上的数字就调到 85
     image_max_bytes: 30000 # 单帧（帧头+JPEG+CRC）上限；WiFi 上 >36KB 会丢，超限自动降质量/缩图
+    clean_base: true      # true = 发给 PC 的监看画面用无叠加底图，由 PC viewer 按 cmd16 数值坐标重画清晰矢量叠加（无旧叠加重影）；
+                          # Jetson 本地显示/存图仍保留旧叠加；默认 false 保持旧 viewer 和 functional_test --make-video 兼容
     device: /dev/ttyUSB0  # mode=serial 时的串口（不推荐：带宽不够，画面要降到 1 fps）
     baud: 460800          # mode=serial 时的波特率
     file_path: /tmp/rm_debug.bin   # mode=file 时写这里（离线复盘用）

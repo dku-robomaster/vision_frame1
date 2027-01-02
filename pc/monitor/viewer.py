@@ -1,8 +1,17 @@
-"""viewer.py —— PC 端看图：接收 Jetson 发来的合成画面（带标记）+ 状态数据
+"""viewer.py —— PC 端监看：解压 Jetson 的压缩画面，用 cmd 16 的数值坐标重画清晰矢量叠加
 
-配合 Jetson 的 **`--mode test` / `--mode stream`（调试画面开启时）** 用：把叠加了检测框/车心/
-红十字/绿环的整幅画面编码成 JPEG 发过来（cmd 17），同时另有 cmd 16 的数值帧。
-这个程序把两者画在一起。**给 C 板发帧那条链路不受影响**，所以可以边打边看。
+配合 Jetson 的 **`--mode test` / `--mode stream`（监看画面开启时）** 用：
+  · cmd 17 `debug_image`：JPEG 底图（720 宽左右，压缩后细节会糊）；
+  · cmd 16 `debug_frame`：数值状态 + 逐检测四角点 + 绿环/红十字/预测点像素坐标 + 原图尺寸。
+本程序把 JPEG 只当底图：检测框、四角点、类别标签（BS/RS…）、红十字、绿环、HIT/DROP 文字
+全部按数值坐标乘 `底图宽高 / 原图宽高` 后用 OpenCV 矢量重画（LINE_AA 抗锯齿），
+所以底图再糊，辅助标记和文字依然清晰，坐标仍来自 Jetson 的解算结果而不是 PC 端重新识别。
+
+数值帧和图像帧按 Jetson 的 `ts_ms` 配对（取时间差最近的一帧，默认容差 150 ms），
+不会把晚到的数值硬画到旧图上。Jetson 打开 `transport.debug.clean_base: true` 时
+（cmd16.marks_valid bit3）图像帧是无叠加底图，PC 重画后没有旧叠加重影；开关关闭或旧固件
+（VER 4 帧）也能用，只是底图上会残留一份 Jetson 画好又压糊的旧标记。旧 VER 4 数值帧
+没有 img_w/img_h，会按 720 宽 4:3 → 1440×1080 推断并继续解析变长 det 记录。
 
 用法：
     # ① UDP 直连（推荐：带宽够，不像串口那样堵）
@@ -14,9 +23,11 @@
     # ③ 串口
     python pc/monitor/viewer.py --serial COM7 --baud 460800
 
-按键：ESC/Q 退出　空格 暂停/继续　S 存当前画面到 pc/out/viewer/　+/- 缩放
+按键：ESC/Q 退出　空格 暂停/继续　S 存当前画面（清晰矢量版）到 pc/out/viewer/　+/- 缩放
 """
 import argparse
+from collections import deque
+import math
 import os
 import socket
 import sys
@@ -30,9 +41,349 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import proto  # noqa: E402
 
+# 与 jetson/include/types.h 的 kClassNames 保持一致（0..6 蓝方，7..13 红方）
+CLASS_NAMES = ["B1", "B2", "B3", "B4", "B5", "BO", "BS",
+               "R1", "R2", "R3", "R4", "R5", "RO", "RS"]
+
+# debug_frame.marks_valid 位定义（protocol.yaml VER 5）
+MARK_DROP = 0x01
+MARK_AIM = 0x02
+MARK_TARGET = 0x04
+MARK_CLEAN_BASE = 0x08
+
+DEFAULT_MAX_SYNC_MS = 150.0
+
+# BGR
+COL_BOX = (0, 255, 255)        # 黄框
+COL_CORNER = (0, 0, 255)       # 四角红点
+COL_HIT = (60, 255, 60)        # 绿环 / HIT
+COL_DROP = (70, 70, 255)       # 红十字 / DROP
+COL_TARGET = (255, 255, 0)     # 预测点 TGT（青）
+COL_TEXT = (120, 255, 120)     # 状态面板正文
+COL_WARN = (0, 200, 255)       # 状态面板告警
+COL_PANEL_BG = (14, 18, 14)
+COL_PANEL_EDGE = (55, 105, 55)
+COL_PILL_BG = (16, 16, 16)
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+# ================================================================ 小工具
+
+def _finite(v, default=None):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _ts_diff_ms(a, b):
+    """u32 毫秒时钟的带符号差 a - b（处理 49 天回绕）。"""
+    return ((int(a) - int(b) + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+
+
+def _rate(times):
+    """从一段时间戳（ms）估算帧率；样本不足或时间不前进返回 None。"""
+    ts = [float(t) for t in times if t is not None]
+    if len(ts) < 2:
+        return None
+    span = ts[-1] - ts[0]
+    if span <= 0:
+        return None
+    return (len(ts) - 1) * 1000.0 / span
+
+
+def infer_source_size(state, out_w, out_h):
+    """数值坐标所在的原始画面尺寸。
+
+    返回 (src_w, src_h, guessed)。新固件（VER 5）直接读 img_w/img_h；
+    旧固件没有这两个字段时按部署默认推断：720×540 的 4:3 底图来自 1440×1080 原图，
+    其余按底图尺寸 1:1。guessed=True 仅用于状态栏提示。
+    """
+    iw = _finite(state.get("img_w") if state else None, 0.0) or 0.0
+    ih = _finite(state.get("img_h") if state else None, 0.0) or 0.0
+    if iw >= 16 and ih >= 16:
+        return int(round(iw)), int(round(ih)), False
+    if out_w >= 700 and out_h > 0 and abs(out_w / float(out_h) - 4.0 / 3.0) < 0.03:
+        return 1440, 1080, True
+    return out_w, out_h, True
+
+
+def mark_flags_for(state, src_w, src_h):
+    """返回有效的 marks_valid 位（旧 VER 4 帧没有该字段，按坐标是否非零推断）。"""
+    if not state:
+        return 0
+    mode = int(_finite(state.get("mode"), 2) or 0)
+    valid = int(_finite(state.get("valid"), 0) or 0)
+    if "marks_valid" in state:
+        flags = int(_finite(state.get("marks_valid"), 0) or 0) & 0xFF
+        if mode == 0 or valid == 0:
+            flags &= ~(MARK_DROP | MARK_AIM | MARK_TARGET)
+        return flags
+    # 旧 VER 4：只有 valid && mode!=0 才填标记；未填时 px 保持 0
+    if mode == 0 or valid == 0:
+        return 0
+    flags = 0
+    for bit, name in ((MARK_DROP, "drop_px"), (MARK_AIM, "aim_px"), (MARK_TARGET, "target_px")):
+        px = _finite(state.get(name + "_x"))
+        py = _finite(state.get(name + "_y"))
+        if px is None or py is None:
+            continue
+        if abs(px) + abs(py) < 1e-6:
+            continue
+        if -2 * src_w <= px <= 3 * src_w and -2 * src_h <= py <= 3 * src_h:
+            flags |= bit
+    return flags
+
+
+# ================================================================ 矢量绘制
+
+def _draw_pill_label(img, text, x, y, color, font_scale=0.5, thickness=1,
+                     pad_x=5, pad_y=3, bg=COL_PILL_BG, avoid=None, fallback=None):
+    """深色底 + 彩色字的标签，自动夹在画面内；和 avoid 矩形重叠时改用 fallback 位置。"""
+    h, w = img.shape[:2]
+    if not text:
+        return (0, 0, 0, 0)
+    (tw, th), base = cv2.getTextSize(text, FONT, font_scale, thickness)
+    box_w = tw + 2 * pad_x
+    box_h = th + base + 2 * pad_y
+
+    def _clamp(px, py):
+        px = max(2, min(int(round(px)), max(2, w - box_w - 2)))
+        py = max(2, min(int(round(py)), max(2, h - box_h - 2)))
+        return px, py
+
+    x, y = _clamp(x, y)
+    if avoid is not None and fallback is not None:
+        ax0, ay0, ax1, ay1 = avoid
+        if x < ax1 and x + box_w > ax0 and y < ay1 and y + box_h > ay0:
+            x, y = _clamp(fallback[0], fallback[1])
+    x2 = min(w - 1, x + box_w - 1)
+    y2 = min(h - 1, y + box_h - 1)
+    cv2.rectangle(img, (x, y), (x2, y2), bg, -1)
+    cv2.rectangle(img, (x, y), (x2, y2), color, 1, cv2.LINE_AA)
+    cv2.putText(img, text, (x + pad_x, y + pad_y + th), FONT, font_scale,
+                color, thickness, cv2.LINE_AA)
+    return (x, y, box_w, box_h)
+
+
+def _panel_geom(w, h, lines, *, x=8, y=8, font_scale=None, line_h=None):
+    """状态面板的几何信息：x0,y0,x1,y1,font_scale,line_h,pad_x,pad_y,items。"""
+    if not lines:
+        return None
+    ui = max(0.72, min(1.35, w / 720.0))
+    if font_scale is None:
+        font_scale = 0.46 * ui
+    if line_h is None:
+        line_h = int(round(20 * ui))
+    pad_x = max(4, int(round(8 * ui)))
+    pad_y = max(3, int(round(5 * ui)))
+    items = []
+    max_w = 0
+    for ln in lines:
+        if isinstance(ln, (tuple, list)):
+            text, color = ln[0], ln[1]
+        else:
+            text, color = ln, COL_TEXT
+        (tw, th), _ = cv2.getTextSize(text, FONT, font_scale, 1)
+        max_w = max(max_w, tw)
+        items.append((text, color, th))
+    pw = min(w - 2 * x, max_w + 2 * pad_x) if w > 2 * x + 8 else w
+    ph = min(h - 2 * y, len(items) * line_h + 2 * pad_y) if h > 2 * y + 8 else h
+    x0, y0 = max(0, min(x, w - 1)), max(0, min(y, h - 1))
+    x1, y1 = min(w, x0 + pw), min(h, y0 + ph)
+    return x0, y0, x1, y1, font_scale, line_h, pad_x, pad_y, items
+
+
+def _draw_text_panel(img, lines, *, x=8, y=8, font_scale=None, line_h=None,
+                     bg=COL_PANEL_BG, border=COL_PANEL_EDGE, alpha=0.74):
+    """左上角半透明状态面板。lines 为 str 或 (str, color)。返回面板矩形 (x0,y0,x1,y1)。"""
+    h, w = img.shape[:2]
+    geom = _panel_geom(w, h, lines, x=x, y=y, font_scale=font_scale, line_h=line_h)
+    if geom is None:
+        return None
+    x0, y0, x1, y1, font_scale, line_h, pad_x, pad_y, items = geom
+    if x1 <= x0 or y1 <= y0:
+        return None
+    roi = img[y0:y1, x0:x1]
+    if alpha < 1.0:
+        fill = np.full_like(roi, bg)
+        roi[:] = cv2.addWeighted(roi, 1.0 - alpha, fill, alpha, 0.0)
+    else:
+        roi[:] = bg
+    cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), border, 1, cv2.LINE_AA)
+    for i, (text, color, th) in enumerate(items):
+        ty = y0 + pad_y + th + i * line_h
+        if ty >= y1 - 1:
+            break
+        tx = x0 + pad_x
+        cv2.putText(img, text, (tx, ty), FONT, font_scale, color, 1, cv2.LINE_AA)
+    return (x0, y0, x1, y1)
+
+
+def _draw_detections(canvas, dets, sx, sy, ui, avoid=None):
+    w, h = canvas.shape[1], canvas.shape[0]
+    fs = max(0.42, 0.52 * ui)
+    pad_x = max(4, int(round(5 * ui)))
+    pad_y = max(2, int(round(3 * ui)))
+    r_halo = max(3, int(round(4 * ui)))
+    r_dot = max(2, int(round(3 * ui)))
+    for d in dets or []:
+        coords = []
+        ok = True
+        for k in ("x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"):
+            v = _finite(d.get(k))
+            if v is None:
+                ok = False
+                break
+            coords.append(v)
+        if not ok:
+            continue
+        xs = [coords[0] * sx, coords[2] * sx, coords[4] * sx, coords[6] * sx]
+        ys = [coords[1] * sy, coords[3] * sy, coords[5] * sy, coords[7] * sy]
+        if max(xs) < 0 or min(xs) > w or max(ys) < 0 or min(ys) > h:
+            continue
+        if max(abs(v) for v in xs + ys) > 1.0e6:
+            continue
+        pts = [(int(round(xs[i])), int(round(ys[i]))) for i in range(4)]
+        poly = np.array(pts, np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [poly], True, COL_BOX, 2, cv2.LINE_AA)
+        for p in pts:
+            cv2.circle(canvas, p, r_halo, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(canvas, p, r_dot, COL_CORNER, -1, cv2.LINE_AA)
+        cid = int(_finite(d.get("class_id"), -1))
+        name = CLASS_NAMES[cid] if 0 <= cid < len(CLASS_NAMES) else "C%d" % cid
+        conf = _finite(d.get("conf"))
+        label = name if conf is None or conf <= 0 else "%s %.2f" % (name, conf)
+        left = min(xs)
+        top = min(ys)
+        (tw, th), base = cv2.getTextSize(label, FONT, fs, 1)
+        lh = th + base + 2 * pad_y
+        ly = top - lh - 4
+        if ly < 2:
+            ly = max(ys) + 4
+        # 默认在框上方；上方被裁或撞到左上角状态面板时改放框下方
+        _draw_pill_label(canvas, label, left, ly, COL_BOX, font_scale=fs,
+                         thickness=1, pad_x=pad_x, pad_y=pad_y,
+                         avoid=avoid, fallback=(left, max(ys) + 4))
+
+
+def _in_frame(x, y, w, h, margin=0.0):
+    return (0.0 - margin) <= x <= (w - 1 + margin) and (0.0 - margin) <= y <= (h - 1 + margin)
+
+
+def _draw_marks(canvas, state, flags, sx, sy, ui, avoid=None):
+    w, h = canvas.shape[1], canvas.shape[0]
+    fs = max(0.42, 0.50 * ui)
+    pad_x = max(4, int(round(5 * ui)))
+    pad_y = max(2, int(round(3 * ui)))
+
+    def _mark_xy(name):
+        px = _finite(state.get(name + "_px_x"))
+        py = _finite(state.get(name + "_px_y"))
+        if px is None or py is None:
+            return None
+        x, y = px * sx, py * sy
+        return (x, y) if _in_frame(x, y, w, h) else None
+
+    aim_xy = _mark_xy("aim") if (flags & MARK_AIM) else None
+    drop_xy = _mark_xy("drop") if (flags & MARK_DROP) else None
+    target_xy = _mark_xy("target") if (flags & MARK_TARGET) else None
+    # 预测点与绿环/红十字几乎重合时不再另画（否则会在环里多一个挤在一起的菱形）
+    distinct_target = target_xy is not None
+    if distinct_target:
+        for ref in (aim_xy, drop_xy):
+            if ref is not None and math.hypot(target_xy[0] - ref[0], target_xy[1] - ref[1]) < 15 * ui:
+                distinct_target = False
+
+    if distinct_target:
+        x, y = target_xy
+        r = max(4, int(round(5.5 * ui)))
+        ix, iy = int(round(x)), int(round(y))
+        diamond = np.array([(ix, iy - r), (ix + r, iy), (ix, iy + r), (ix - r, iy)],
+                           np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [diamond], True, (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.polylines(canvas, [diamond], True, COL_TARGET, 2, cv2.LINE_AA)
+        _draw_pill_label(canvas, "TGT", x + 8 * ui, y + 4 * ui, COL_TARGET,
+                         font_scale=fs, thickness=1, pad_x=pad_x, pad_y=pad_y,
+                         avoid=avoid, fallback=(x - 42 * ui, y - 9 * ui))
+
+    if aim_xy is not None:
+        x, y = aim_xy
+        r = max(8, int(round(12 * ui)))
+        ix, iy = int(round(x)), int(round(y))
+        # 深色描边 + 亮绿环，亮/暗背景上都清楚
+        cv2.circle(canvas, (ix, iy), r + 1, (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.circle(canvas, (ix, iy), r, COL_HIT, 2, cv2.LINE_AA)
+        tick = max(3, int(round(4 * ui)))           # 环心小十字
+        cv2.line(canvas, (ix - tick, iy), (ix + tick, iy), COL_HIT, 1, cv2.LINE_AA)
+        cv2.line(canvas, (ix, iy - tick), (ix, iy + tick), COL_HIT, 1, cv2.LINE_AA)
+        ready = int(_finite(state.get("fire_ready"), 0) or 0) == 1
+        txt = "HIT READY" if ready else "HIT"
+        _draw_pill_label(canvas, txt, ix + r + 4, iy - r - 16 * ui, COL_HIT,
+                         font_scale=fs, thickness=1, pad_x=pad_x, pad_y=pad_y,
+                         avoid=avoid, fallback=(ix + r + 4, iy + r + 2))
+
+    if drop_xy is not None:
+        x, y = drop_xy
+        arm = max(9, int(round(11 * ui)))
+        ix, iy = int(round(x)), int(round(y))
+        # 红十字画在绿环之上：两个点几乎重合时两边都看得见
+        cv2.line(canvas, (ix - arm, iy), (ix + arm, iy), (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.line(canvas, (ix, iy - arm), (ix, iy + arm), (0, 0, 0), 5, cv2.LINE_AA)
+        cv2.line(canvas, (ix - arm, iy), (ix + arm, iy), COL_DROP, 3, cv2.LINE_AA)
+        cv2.line(canvas, (ix, iy - arm), (ix, iy + arm), COL_DROP, 3, cv2.LINE_AA)
+        dm = _finite(state.get("drop_m"))
+        txt = "DROP %.2fm" % dm if dm is not None else "DROP"
+        _draw_pill_label(canvas, txt, ix + arm + 4, iy + max(4, int(round(6 * ui))),
+                         COL_DROP, font_scale=fs, thickness=1, pad_x=pad_x, pad_y=pad_y,
+                         avoid=avoid, fallback=(ix + arm + 4, iy - arm - 24 * ui))
+
+
+def _draw_paused(canvas, ui):
+    text = "PAUSED"
+    fs = max(0.6, 0.8 * ui)
+    (tw, th), base = cv2.getTextSize(text, FONT, fs, 2)
+    x = canvas.shape[1] - tw - 22
+    y = 8
+    _draw_pill_label(canvas, text, x, y, (0, 200, 255), font_scale=fs, thickness=2,
+                     pad_x=8, pad_y=4, bg=COL_PANEL_BG)
+
+
+def render_overlay(img, state, *, status_lines=None, paused=False):
+    """只做矢量叠加（不改原图），返回新画布。
+
+    img: 解压后的 BGR 底图（任意分辨率）。
+    state: 一帧 debug_frame 的字典（含 dets 列表），None 表示没有配对数值帧。
+    """
+    canvas = img.copy()
+    h, w = canvas.shape[:2]
+    avoid = None
+    if status_lines:
+        geom = _panel_geom(w, h, status_lines)
+        if geom is not None:
+            avoid = (geom[0], geom[1], geom[2], geom[3])
+        # 面板先画：它是底层的 HUD；检测标签会避让，瞄准标记允许画在它上面（不能被状态栏挡住）
+        _draw_text_panel(canvas, status_lines)
+    if state:
+        src_w, src_h, _ = infer_source_size(state, w, h)
+        sx = w / float(max(1, src_w))
+        sy = h / float(max(1, src_h))
+        ui = max(0.72, min(1.35, w / 720.0))
+        _draw_detections(canvas, state.get("dets") or [], sx, sy, ui, avoid=avoid)
+        flags = mark_flags_for(state, src_w, src_h)
+        # 旧帧没有 marks_valid bit3：按底图是旧式带叠加图处理
+        _draw_marks(canvas, state, flags, sx, sy, ui, avoid=avoid)
+    if paused:
+        ui = max(0.72, min(1.35, w / 720.0))
+        _draw_paused(canvas, ui)
+    return canvas
+
+
+# ================================================================ 录像
 
 class VideoRecorder:
-    """把收到的叠加画面按帧时间戳写成视频，时间戳间隔不均匀时补重复帧保持时长。"""
+    """把收到的画面按帧时间戳写成视频，时间戳间隔不均匀时补重复帧保持时长。"""
 
     def __init__(self, path, fps=20.0):
         self.path = path
@@ -99,8 +450,11 @@ class VideoRecorder:
             print("[viewer] 未收到任何画面帧，录像文件未生成：%s" % self.path)
 
 
+# ================================================================ Viewer
+
 class Viewer:
-    def __init__(self, prot, win="RM vision", scale=1.0, record_path="", record_fps=20.0):
+    def __init__(self, prot, win="RM vision", scale=1.0, record_path="", record_fps=20.0,
+                 max_sync_ms=DEFAULT_MAX_SYNC_MS):
         self.prot = prot
         self.win = win
         self.scale = scale
@@ -108,14 +462,74 @@ class Viewer:
         self.decoder = proto.Decoder(prot)
         self.paused = False
         self.last_img = None
+        self.last_img_meta = {}
+        self.last_rendered = None
         self.status = {}
+        self.data_cache = deque(maxlen=96)      # [{"ts_ms": int, "state": {...}}]
         self.n_img = 0
         self.n_data = 0
         self.save_idx = 0
         self.t0 = time.time()
         self.n_raw = 0
         self.gui_ok = True
+        self.max_sync_ms = float(max_sync_ms)
+        self.img_ts_hist = deque(maxlen=20)
+        self.data_ts_hist = deque(maxlen=50)
+        self.last_sync_dt = None
 
+    # -- 数值帧与图像帧配对 --
+    def state_for_image(self, img_ts):
+        """取 ts_ms 最接近图像帧的那条 debug_frame；超出容差返回 (None, 最近差值)。"""
+        if not self.data_cache:
+            return None, None
+        if img_ts is None:
+            return None, None
+        best = min(self.data_cache, key=lambda e: abs(_ts_diff_ms(e["ts_ms"], img_ts)))
+        dt = _ts_diff_ms(best["ts_ms"], img_ts)
+        if abs(dt) > self.max_sync_ms:
+            return None, dt
+        return best["state"], dt
+
+    def _status_lines(self, state, sync_dt):
+        fif = _rate(self.img_ts_hist)
+        fda = _rate(self.data_ts_hist)
+        img_h, img_w = self.last_img.shape[:2]
+        lines = []
+        if state is not None:
+            s = state
+            def g(k, d=0.0):
+                return _finite(s.get(k), d)
+            sync_txt = "%+dms" % int(round(sync_dt)) if sync_dt is not None else "n/a"
+            line1 = "yaw %+.2f  pitch %+.2f  d %.2fm  fly %.1fms  om %+.1f" % (
+                g("yaw_deg"), g("pitch_deg"), g("distance"), g("flight_ms"), g("omega_deg_s"))
+            line2 = "valid %d  ready %d  mode %d  det %d  seq %d  sync %s" % (
+                int(g("valid")), int(g("fire_ready")), int(g("mode")),
+                len(s.get("dets") or []), int(g("seq")), sync_txt)
+            src_w, src_h, guessed = infer_source_size(s, img_w, img_h)
+            flags = int(g("marks_valid")) if "marks_valid" in s else 0
+            base = "clean" if (flags & MARK_CLEAN_BASE) else "baked"
+            line3 = "%dx%d <- %dx%d%s  img %s  num %s  base %s" % (
+                img_w, img_h, src_w, src_h, "(guess)" if guessed else "",
+                ("%.1ffps" % fif) if fif else "-",
+                ("%.1ffps" % fda) if fda else "-", base)
+            lines.append((line1, COL_TEXT))
+            lines.append((line2, COL_TEXT))
+            lines.append((line3, COL_WARN if guessed else COL_TEXT))
+            return lines
+        # 没有配上的数值帧
+        if sync_dt is not None:
+            line1 = "NO SYNC: nearest debug_frame %+dms (> %.0fms)" % (int(round(sync_dt)), self.max_sync_ms)
+        else:
+            line1 = "waiting for matching debug_frame (cmd 16)"
+        line2 = "%dx%d  img %s  num %s  base unknown" % (
+            img_w, img_h, ("%.1ffps" % fif) if fif else "-", ("%.1ffps" % fda) if fda else "-")
+        return [(line1, COL_WARN), (line2, COL_WARN)]
+
+    def _compose(self, state, sync_dt, *, paused=False):
+        lines = self._status_lines(state, sync_dt)
+        return render_overlay(self.last_img, state, status_lines=lines, paused=paused)
+
+    # -- 收包 --
     def feed(self, data, *, replay=False):
         self.n_raw += 1
         self.decoder.feed(data)
@@ -136,15 +550,27 @@ class Viewer:
                 img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
                 if img is not None:
                     self.last_img = img
+                    self.last_img_meta = meta
                     self.n_img += 1
-                    if self.recorder is not None:
-                        self.recorder.add(img, meta.get("ts_ms"))
+                    ts = meta.get("ts_ms")
+                    if ts:
+                        self.img_ts_hist.append(int(ts))
                     need_draw = True
+                    if self.recorder is not None:
+                        state, dt = self.state_for_image(ts)
+                        rendered = self._compose(state, dt, paused=False)
+                        self.recorder.add(rendered, meta.get("ts_ms"))
             elif name == "debug_frame":
-                v = payload.as_dict()
-                dets = [r.as_dict() for r in payload.records(self.prot.schema("det"), schema.size)]
-                self.status = v
-                self.status["n_dets"] = len(dets)
+                # VER 4 旧帧固定区 75 字节、没有尾巴字段；VER 5 是 84 字节。按帧头 VER 兼容。
+                v, dets = proto.debug_parts(self.prot, payload)
+                state = dict(v)
+                state["dets"] = dets
+                state["n_dets"] = len(dets)
+                self.status = state
+                ts = int(v.get("ts_ms") or 0)
+                self.data_cache.append({"ts_ms": ts, "state": state})
+                if ts:
+                    self.data_ts_hist.append(ts)
                 self.n_data += 1
                 need_draw = True
             elif name == "assist_to_ec":
@@ -153,41 +579,30 @@ class Viewer:
         if need_draw:
             self.draw(replay=replay)
 
+    def _waiting_canvas(self):
+        canvas = np.zeros((360, 640, 3), np.uint8)
+        cv2.putText(canvas, "waiting for debug stream ...", (14, 38),
+                    FONT, 0.8, COL_HIT, 2, cv2.LINE_AA)
+        cv2.putText(canvas,
+                    "raw packets %d   img 0   data %d   %.1fs" %
+                    (self.n_raw, self.n_data, time.time() - self.t0),
+                    (14, 80), FONT, 0.6, COL_HIT, 1, cv2.LINE_AA)
+        cv2.putText(canvas, "check Jetson transport.debug.udp_host = this PC IP",
+                    (14, 118), FONT, 0.58, COL_WARN, 1, cv2.LINE_AA)
+        cv2.putText(canvas, "need cmd 16 (numbers) + cmd 17 (JPEG) on the same UDP port",
+                    (14, 154), FONT, 0.5, (180, 180, 180), 1, cv2.LINE_AA)
+        return canvas
+
     def draw(self, *, replay=False):
         if self.last_img is None:
-            # 还没收到图：先画一块黑板写状态
-            canvas = np.zeros((360, 640, 3), np.uint8)
-            cv2.putText(canvas, "waiting for debug stream ...", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            cv2.putText(canvas,
-                        "raw packets %d   img 0   data %d   %.1fs" %
-                        (self.n_raw, self.n_data, time.time() - self.t0),
-                        (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            cv2.putText(canvas, "check Jetson transport.debug.udp_host = this PC IP",
-                        (10, 94), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 1)
+            canvas = self._waiting_canvas()
+            self.last_rendered = canvas
         else:
-            canvas = self.last_img.copy()
-        if self.paused and not replay:
-            cv2.putText(canvas, "PAUSED", (canvas.shape[1] - 160, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 2)
-        lines = []
-        s = self.status
-        if s:
-            lines.append("yaw %+.2f  pitch %+.2f  dist %.2f m"
-                         % (s.get("yaw_deg") or 0, s.get("pitch_deg") or 0, s.get("distance") or 0))
-            lines.append("flight %.0f ms  omega %+.1f deg/s  valid %s"
-                         % (s.get("flight_ms") or 0, s.get("omega_deg_s") or 0,
-                            s.get("valid", "-")))
-            lines.append("dets %s  mode %s  fire_ready %s"
-                         % (s.get("n_dets", "-"), s.get("mode", "-"),
-                            s.get("fire_ready", "-")))
-        if self.last_img is not None:
-            lines.append("%dx%d  img frames %d  data frames %d"
-                         % (self.last_img.shape[1], self.last_img.shape[0],
-                            self.n_img, self.n_data))
-        for i, t in enumerate(lines):
-            cv2.putText(canvas, t, (10, 26 + i * 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
-                        (0, 255, 0), 2)
+            ts = self.last_img_meta.get("ts_ms")
+            state, dt = self.state_for_image(ts)
+            self.last_sync_dt = dt
+            canvas = self._compose(state, dt, paused=(self.paused and not replay))
+            self.last_rendered = canvas
         if self.scale != 1.0:
             canvas = cv2.resize(canvas, None, fx=self.scale, fy=self.scale,
                                 interpolation=cv2.INTER_AREA)
@@ -213,7 +628,11 @@ class Viewer:
                 os.makedirs(SAVE_DIR, exist_ok=True)
                 fn = os.path.join(SAVE_DIR, "viewer_%06d.png" % self.save_idx)
                 self.save_idx += 1
-                cv2.imencode(".png", self.last_img)[1].tofile(fn)
+                ts = self.last_img_meta.get("ts_ms")
+                state, dt = self.state_for_image(ts)
+                # 存下来的就是带清晰矢量叠加的画面（不是糊掉的 JPEG 底图）
+                canvas = self._compose(state, dt, paused=self.paused)
+                cv2.imencode(".png", canvas)[1].tofile(fn)
                 print("[viewer] 存到 %s" % fn)
         elif k in (ord("+"), ord("=")):
             self.scale = min(2.0, self.scale * 1.25)
@@ -239,22 +658,25 @@ def run_udp(v, port, bind="0.0.0.0", seconds=0.0):
     v.draw()
     last_draw = time.time()
     deadline = time.time() + seconds if seconds > 0 else None
-    while True:
-        if deadline is not None and time.time() >= deadline:
-            break
-        try:
-            data, _ = s.recvfrom(65535)
-        except socket.timeout:
-            data = b""
-        if data:
-            v.feed(data)
-        else:
-            now = time.time()
-            if now - last_draw >= 0.25:
-                v.draw(replay=True)
-                last_draw = now
-        if not v.key():
-            break
+    try:
+        while True:
+            if deadline is not None and time.time() >= deadline:
+                break
+            try:
+                data, _ = s.recvfrom(65535)
+            except socket.timeout:
+                data = b""
+            if data:
+                v.feed(data)
+            else:
+                now = time.time()
+                if now - last_draw >= 0.25:
+                    v.draw(replay=True)
+                    last_draw = now
+            if not v.key():
+                break
+    finally:
+        s.close()
 
 
 def run_file(v, path, fps=10.0):
@@ -283,7 +705,7 @@ def run_serial(v, port, baud):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="PC 端看 Jetson --mode stream 的叠加画面")
+    ap = argparse.ArgumentParser(description="PC 端监看 Jetson 画面（矢量重画清晰的检测/瞄准叠加）")
     ap.add_argument("--udp", type=int, default=0, help="监听 UDP 端口（和 transport.debug.udp_port 一致）")
     ap.add_argument("--file", default="", help="回放字节流文件")
     ap.add_argument("--serial", default="", help="读串口")
@@ -291,11 +713,13 @@ def main(argv=None):
     ap.add_argument("--protocol", default=None, help="协议文件，默认 jetson/config/protocol.yaml")
     ap.add_argument("--scale", type=float, default=1.0, help="初始缩放（0.5 = 一半）")
     ap.add_argument("--record", nargs="?", const="AUTO", default="", metavar="FILE",
-                    help="把收到的叠加画面录成视频；不写文件名时存到 pc\\out\\viewer\\video_时间.mp4")
+                    help="把重绘后的清晰画面录成视频；不写文件名时存到 pc\\out\\viewer\\video_时间.mp4")
     ap.add_argument("--record-fps", type=float, default=20.0,
                     help="录像文件的帧率，默认 20（按帧时间戳补帧保持真实时长）")
     ap.add_argument("--seconds", type=float, default=0.0,
                     help="运行多少秒后自动退出（0 = 一直运行；测试/定时录像用）")
+    ap.add_argument("--max-sync-ms", type=float, default=DEFAULT_MAX_SYNC_MS,
+                    help="数值帧与图像帧允许的最大时间差 ms（默认 150，超过则这一帧不画几何叠加）")
     args = ap.parse_args(argv)
 
     prot = proto.load_protocol(args.protocol)
@@ -306,7 +730,8 @@ def main(argv=None):
             os.makedirs(SAVE_DIR, exist_ok=True)
             record_path = os.path.join(SAVE_DIR, "video_%s.mp4" % time.strftime("%Y%m%d_%H%M%S"))
         print("[viewer] 录像输出：%s（收到首帧画面后创建）" % record_path)
-    v = Viewer(prot, scale=args.scale, record_path=record_path, record_fps=args.record_fps)
+    v = Viewer(prot, scale=args.scale, record_path=record_path, record_fps=args.record_fps,
+               max_sync_ms=args.max_sync_ms)
     print("[viewer] 协议：%s" % prot.path)
     try:
         if args.udp:

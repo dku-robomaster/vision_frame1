@@ -38,7 +38,12 @@ struct AssistMsg {
   bool valid = false;
   double sol_yaw = 0.0;        // 建议发射偏航（弧度，世界系）
   double sol_pitch = 0.0;      // 建议发射俯仰（弧度，世界系）
-  double tgt_cam[3] = {0, 0, 0};  // 预测命中位置（相机系，米）
+  double tgt_cam[3] = {0, 0, 0};  // 预测命中位置（相机系，米）：按 hit_time_ms 外推，含
+                                  // vision+solve+comm+shoot+flight；fire_ready / will_hit 用它
+  // 操作手辅助显示的预测点（相机系，米）：在上面 tgt_cam 的命中时刻上再加
+  // assist.operator_reaction_ms（默认 0 → 与 tgt_cam 逐位相同）。只给操作手看的
+  // 绿环/预测目标点/PC 叠加用，不改自动瞄准角、fire_ready、will_hit。
+  double tgt_react_cam[3] = {0, 0, 0};
   uint64_t ts_ms = 0;
 };
 

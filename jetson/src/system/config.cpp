@@ -609,6 +609,8 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"aimer.min_dwell_frames", "最小驻留帧数", true},
       {"aimer.extrapolate_frames", "外推帧数", true},
       {"aimer.lead_ms", "提前量 ms", true},
+      // ---- 操作手辅助提示 ----
+      {"assist.operator_reaction_ms", "操作手辅助显示额外提前量 ms（只加绿环/预测点；默认 0）", true},
       // ---- EKF ----
       {"ekf.q_pos", "位置过程噪声", true},
       {"ekf.q_vel", "速度过程噪声", true},
@@ -675,6 +677,7 @@ const std::vector<Config::RequiredKey>& Config::required_keys() {
       {"transport.debug.image_max_width", "画面最长边 px", true},
       {"transport.debug.image_quality", "JPEG 质量 1-100", true},
       {"transport.debug.image_max_bytes", "UDP 调试画面单帧字节上限", true},
+      {"transport.debug.clean_base", "发给 PC 的监看画面用无叠加底图（PC 端重画矢量叠加）", false},
       {"transport.debug.device", "serial 后端设备（不推荐）", false},
       {"transport.debug.baud", "serial 后端波特率", false},
       {"transport.debug.file_path", "file 后端落地路径", false},

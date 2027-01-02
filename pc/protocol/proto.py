@@ -506,6 +506,8 @@ def decode_frame(buf: bytes,
         body = data[i + HEADER_SIZE:i + HEADER_SIZE + length]
         schema = protocol.frame_by_cmd(cmd) if protocol is not None else None
         payload = Payload(schema, body)
+        # 帧头里的 VER 留给上层做旧帧兼容（schema 只有最新版；旧 VER 4 debug_frame 固定区少 9 字节）
+        payload.wire_ver = data[i + 2]
         stats.pos = i + total
         return (cmd, payload, i + total)
 
@@ -635,9 +637,46 @@ def decode_debug_frame(buf: bytes,
     cmd, payload, end = res
     if cmd != schema.cmd:
         return None
-    vals = payload.as_dict()
-    dets = [rp.as_dict() for rp in payload.records(rec, schema.size)]
+    vals, dets = debug_parts(proto, payload)
     return (vals, dets, end)
+
+
+# debug_frame VER 5 末尾追加的字段（旧 VER 4 帧里没有，固定区少 9 字节）。
+# 解码旧录制时必须从当前 schema.size 里减掉，才能从正确的偏移切变长 det 记录。
+DEBUG_V5_TAIL_FIELDS = ("img_w", "img_h", "marks_valid", "drop_m")
+
+
+def debug_fixed_size(proto: Protocol, payload: Payload) -> int:
+    """debug_frame 这一帧实际用的固定区长度（兼容 VER 4 旧帧）。"""
+    schema = proto.schema("debug_frame")
+    fixed = schema.size
+    wire_ver = getattr(payload, "wire_ver", None)
+    if wire_ver is not None and wire_ver < 5:
+        # 帧头明确写了 VER<5：固定区只有追加字段之前的部分（75 字节），
+        # 不能拿后面 det 记录的字节当新字段读
+        for name in DEBUG_V5_TAIL_FIELDS:
+            f = schema.field(name)
+            if f is not None:
+                fixed -= f.width
+        return max(0, fixed)
+    for name in DEBUG_V5_TAIL_FIELDS:
+        f = schema.field(name)
+        if f is not None and payload.get(name) is None:
+            fixed -= f.width
+    return max(0, fixed)
+
+
+def debug_parts(proto: Protocol, payload: Payload) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """拆 debug_frame 载荷 → (固定区字段, det 记录列表)；VER 4 旧帧不吐出新版尾巴字段。"""
+    schema = proto.schema("debug_frame")
+    rec = proto.schema("det")
+    fixed = debug_fixed_size(proto, payload)
+    vals = payload.as_dict()
+    if fixed < schema.size:
+        for name in DEBUG_V5_TAIL_FIELDS:
+            vals.pop(name, None)
+    dets = [rp.as_dict() for rp in payload.records(rec, fixed)]
+    return vals, dets
 
 
 def n_det_consistent(values: Dict[str, Any], dets: Sequence[Dict[str, Any]]) -> bool:

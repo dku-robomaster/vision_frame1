@@ -219,6 +219,58 @@ int main() {
     all_ok = all_ok && ok;
   }
 
-  std::printf("%s\n", all_ok ? "七项判据全部通过" : "有判据没过");
+  // ---------- ⑧ will_hit_now：枪口外参 + 出膛前云台转动补偿（shoot_delay） ----------
+  std::printf("== ⑧ will_hit_now：枪口外参 + 出膛前云台转动补偿 ==\n");
+  {
+    const double dist = 4.0;
+    const double tgt_z[3] = {0.0, 0.0, dist};
+    const auto base = rm::compute_marks(0.0, 0.0, 0.0, 0.0, tgt_z, cfg);
+    const double drop = base.cross_p[1];
+
+    // (a) x_off=+0.09 m：目标放在带外参的红十字落点上；同轴枪口差 9 cm > half_w → 不中
+    rm::MuzzleExtrinsics mx;
+    mx.x = 0.09;
+    const auto cmx = rm::compute_marks(0.0, 0.0, 0.0, 0.0, tgt_z, cfg, mx);
+    const bool hit_mx_coax = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, cmx.cross_p, cfg, 0.066, 0.027);
+    const bool hit_mx = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, cmx.cross_p, cfg, 0.066, 0.027, mx);
+    // (b) yaw_off=+1°：4 m 处红十字右移 0.0698 m > half_w → 同轴不中、带外参命中
+    rm::MuzzleExtrinsics my;
+    my.yaw_deg = 1.0;
+    const auto cmy = rm::compute_marks(0.0, 0.0, 0.0, 0.0, tgt_z, cfg, my);
+    const bool hit_my_coax = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, cmy.cross_p, cfg, 0.066, 0.027);
+    const bool hit_my = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, cmy.cross_p, cfg, 0.066, 0.027, my);
+
+    // (c) 出膛前右转 yaw_rate=+20°/s × 15 ms：红十字右移 4·tan(0.3°)≈0.0209 m。
+    //     目标 x=+0.070：不补不中（0.070>0.066），补后 dx≈0.049 命中
+    rm::GimbalLead lyaw;
+    lyaw.yaw_rate_rad_s = 20.0 * 3.14159265358979323846 / 180.0;
+    lyaw.delay_s = cfg.shoot_delay_ms * 0.001;
+    const double tgt_right[3] = {0.070, drop, dist};
+    const bool yaw_no = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, tgt_right, cfg, 0.066, 0.027);
+    const bool yaw_yes = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, tgt_right, cfg, 0.066, 0.027,
+                                          rm::MuzzleExtrinsics{}, lyaw);
+    // (d) 抬头 pitch_rate=+10°/s × 15 ms：红十字上移 4·tan(0.15°)≈0.0105 m。
+    //     目标高 0.035 m（>half_h 0.027）：不补不中，补后剩 0.0245 命中
+    rm::GimbalLead lup;
+    lup.pitch_rate_rad_s = 10.0 * 3.14159265358979323846 / 180.0;
+    lup.delay_s = cfg.shoot_delay_ms * 0.001;
+    const double tgt_above[3] = {0.0, drop - 0.035, dist};
+    const bool pitch_no = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, tgt_above, cfg, 0.066, 0.027);
+    const bool pitch_yes = rm::will_hit_now(0.0, 0.0, 0.0, 0.0, tgt_above, cfg, 0.066, 0.027,
+                                            rm::MuzzleExtrinsics{}, lup);
+    std::printf("  x_off=0.09: 同轴 %s / 带外参 %s\n  yaw_off=1°: 同轴 %s / 带外参 %s\n"
+                "  右转 20°/s×15ms 目标 x=0.070: 无补偿 %s / 补偿 %s\n"
+                "  抬头 10°/s×15ms 目标高 0.035m: 无补偿 %s / 补偿 %s\n",
+                hit_mx_coax ? "命中" : "不中", hit_mx ? "命中" : "不中",
+                hit_my_coax ? "命中" : "不中", hit_my ? "命中" : "不中",
+                yaw_no ? "命中" : "不中", yaw_yes ? "命中" : "不中",
+                pitch_no ? "命中" : "不中", pitch_yes ? "命中" : "不中");
+    const bool ok = !hit_mx_coax && hit_mx && !hit_my_coax && hit_my &&
+                    !yaw_no && yaw_yes && !pitch_no && pitch_yes;
+    std::printf("  → %s\n\n", ok ? "✓" : "✗");
+    all_ok = all_ok && ok;
+  }
+
+  std::printf("%s\n", all_ok ? "八项判据全部通过" : "有判据没过");
   return all_ok ? 0 : 1;
 }

@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "outer_quad_fit.hpp"
 #include "subpixel_quad_fit.hpp"
 
 namespace rm {
@@ -43,8 +44,10 @@ struct Candidate {
   float area = 0.f;                     // 颜色连通域面积
   bool relaxed = false;
   // 精修结果
-  std::array<cv::Point2f, 4> quad{};    // TL, BL, BR, TR（原图像素）
+  std::array<cv::Point2f, 4> quad{};    // TL, BL, BR, TR（原图像素；屏模块外沿 = 亮环外沿 + outer_quad_fit 外扩）
+  std::array<cv::Point2f, 4> ring_quad{};  // 亮环亮芯外沿（外沿细化前，诊断用）
   std::array<cv::Point2f, 4> init_quad{};
+  float outer_shift = 0.f;              // 亮环外沿→屏外沿 四边平均外扩量（px；0=未应用外沿细化）
   float score = 0.f;
   float hull_iou = 0.f;
   float qfill = 0.f;
@@ -506,8 +509,21 @@ inline std::vector<Candidate> detect(const cv::Mat& frame_bgr) {
     for (auto& c : cands) {
       if (std::min(c.box.width, c.box.height) < 24) continue;   // 与拒真门槛一致，避免无谓精修
       if (!detail::refine_candidate(frame_bgr, &c)) continue;
-      detail::debug_dump(c, detail::accept(c) ? "pass" : "reject");
-      if (!detail::accept(c)) continue;
+      if (!detail::accept(c)) {
+        detail::debug_dump(c, "reject");
+        continue;
+      }
+      // 亮环外沿 → 屏模块外沿（光晕/灰壳外轮廓）。仅在已通过拒真后执行，不参与任何 accept 特征。
+      c.ring_quad = c.quad;
+      {
+        std::array<cv::Point2f, 4> outerq;
+        rm::quadfit::OuterRefineInfo oi;
+        if (rm::quadfit::refine_outer_quad(frame_bgr, c.ring_quad, &outerq, &oi)) {
+          c.quad = outerq;
+          c.outer_shift = oi.mean_shift;
+        }
+      }
+      detail::debug_dump(c, "pass");
       const int idx = c.color == 1 ? 0 : 1;
       if (!have[idx] || c.score > best[idx].score) {
         best[idx] = c;

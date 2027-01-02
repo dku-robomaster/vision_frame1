@@ -1,6 +1,12 @@
 # pc\monitor —— 看实时叠加画面、做功能验收、把监看画面导出成视频
 两个脚本都在 PC 上运行，读的是 Jetson 的监看数据，和给 C 板发控制帧的链路无关，开着不影响自瞄。下面 PC 上的命令都在仓库根目录执行，Jetson 上的命令在板子的 `~/rm_vision` 目录执行。
 ## 1. 实时看画面并录像：viewer.py
+viewer 把 cmd 17 的 JPEG 只当底图：检测框、四角点、类别标签（BS/RS 等）、绿环、红十字、HIT/DROP 文字和状态面板全部用 cmd 16 的数值坐标在 PC 端重新画（OpenCV 矢量 + 抗锯齿），所以 JPEG 压缩/缩放把底图弄糊之后，辅助标记和文字仍然清晰，坐标仍是 Jetson 算出来的原值。数值帧和图像帧按 `ts_ms` 取最近的一帧配对（默认容差 150 ms，可用 `--max-sync-ms` 调），超过容差就不画几何叠加，避免把旧坐标硬画到新图上。
+
+cmd 16（`debug_frame` VER 5）末尾新增了 `img_w/img_h`（坐标所在的原图宽高）、`marks_valid`（bit0 红十字 / bit1 绿环 / bit2 预测点有效，bit3 图像是无叠加底图）和 `drop_m`。缩放比例按 `底图宽高 / img_w,img_h` 计算，离线源不是 1440×1080 或 JPEG 因超过 `image_max_bytes` 被二次缩小时也不会偏。旧 VER 4 固件的帧仍能解码（按 720 宽 4:3 → 1440×1080 推断原图尺寸，标记有效位按坐标是否非零推断），升级期间 PC 端可以先更新。
+
+Jetson 配 `transport.debug.clean_base: true` 时，发给 PC 的画面是无叠加底图（Jetson 本地显示/存图仍带旧叠加，C 板/图传链路不受影响），PC 重画后没有旧叠加重影；默认 `false` 保持旧消费者（旧 viewer、`functional_test.py --make-video`）兼容，这时 viewer 仍会画清晰矢量，只是底图上会残留一份被压糊的旧标记。
+
 UDP 要两边配合：`viewer.py` 启动后只在本机监听端口，不会主动连 Jetson；Jetson 要先开监看模式，把画面和数值推给 PC。
 1. 在 Jetson 上启动监看模式，把 `192.168.1.23` 换成 PC 的 IP：
 ```bash
@@ -12,15 +18,16 @@ UDP 要两边配合：`viewer.py` 启动后只在本机监听端口，不会主�
 ```powershell
 python pc\monitor\viewer.py --udp 5600
 ```
-窗口显示 Jetson 发来的叠加画面，以及云台角、距离、检测框数等状态。收不到时检查三点：`--pc-ip` 是 PC 当前 IP，两边在同一网段，Windows 防火墙允许 Python 接收 UDP 5600。
-按键：空格暂停显示，S 把当前这一帧存成 `pc\out\viewer\viewer_000000.png`，`+`/`-` 缩放，Q 或 ESC 退出。S 只存单张图。
+窗口显示 JPEG 底图 + PC 端重画的清晰矢量叠加和状态面板（云台角、距离、检测框数、`valid/ready/mode`、配对时间差和帧率）。收不到时检查三点：`--pc-ip` 是 PC 当前 IP，两边在同一网段，Windows 防火墙允许 Python 接收 UDP 5600。
+按键：空格暂停显示，S 把当前这一帧（带清晰矢量叠加）存成 `pc\out\viewer\viewer_000000.png`，`+`/`-` 缩放，Q 或 ESC 退出。S 只存单张图。
 要边看边自动录成视频，启动时加 `--record`：
 ```powershell
 python pc\monitor\viewer.py --udp 5600 --record
 python pc\monitor\viewer.py --udp 5600 --record D:\rm\live.mp4
 ```
-不写文件名时自动存成 `pc\out\viewer\video_年月日_时分秒.mp4`；写了路径就存到指定位置（`.avi` 用 MJPG，其余用 mp4）。程序收到每一帧叠加画面就同时写进视频，按 Q/ESC/Ctrl+C 退出时自动保存。视频默认 20 fps，按画面自带的帧时间戳补重复帧，所以回放速度和当时一致；要改帧率加 `--record-fps 30`。只有 Jetson 在发画面（`--mode stream` 且 `transport.debug.send_images: true`）时才有内容可录。
+不写文件名时自动存成 `pc\out\viewer\video_年月日_时分秒.mp4`；写了路径就存到指定位置（`.avi` 用 MJPG，其余用 mp4）。程序收到每一帧画面就同时把**重绘后的清晰画面**写进视频（所以 Jetson 开 `clean_base: true` 录出来也带矢量叠加和状态面板），按 Q/ESC/Ctrl+C 退出时自动保存。视频默认 20 fps，按画面自带的帧时间戳补重复帧，所以回放速度和当时一致；要改帧率加 `--record-fps 30`。只有 Jetson 在发画面（`--mode stream` 且 `transport.debug.send_images: true`）时才有内容可录。
 离线看已有字节流：`python pc\monitor\viewer.py --file pc\out\functional_test\dbg.bin`，显示文件里最后一帧画面和状态。`--serial COM7 --baud 460800` 从串口读；串口带宽不够，只适合看数值。
+离线自测（不需要 Jetson、不占 5600）：`python -m unittest pc.monitor.test_viewer_overlay -v`，覆盖新 VER 5 帧、旧 VER 4 兼容、缩放坐标与颜色、状态面板、数值/图像配对容差、录像带矢量叠加、本地 UDP 回环。
 ## 2. 功能验收和导出视频：functional_test.py
 ### 2.1 功能验收（默认）
 这是离线回放验收，不用相机：拿 Jetson 上一段提前录好的测试视频文件，用 `--source` 喂给 `rm_pipeline` 跑完整流程，把数据取回 PC 检查六项：四条流都有帧、数值合理、云台指令不瞬移、发送频率正确、cmd1 和 cmd3 一致、合成画面能解码并且画了检测框。只验功能，不验测距精度。

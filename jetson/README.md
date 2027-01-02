@@ -58,7 +58,7 @@ sudo ip link set can0 up type can bitrate 1000000
 - `thresholds.<target>`：各目标阈值，armor 0.060（实际阈值 = max(它, `model.conf_thres`=0.04)）；green_tape 0.020 / dot_matrix 0.050 仅作配置/元数据校验，不参与几何判定（纯 OpenCV 路径的 conf 为几何质量分，dot_matrix 不低于 0.44）。
 - `prompts.<target>`：三套模型 `owl_text_armor` / `owl_text_green_tape` / `owl_text_dot_matrix`（`.bin/.json` 行与列表一一对应，加载时照旧校验）。`armor` 1 条提示词真正送 OWL；`green_tape` 1 条、`dot_matrix` 2 条（row0 Blue / row1 Red）只保留兼容校验；`--prompt-index 0/1` / 阵营切行仍可调用 `set_active_prompt_row()`，但不影响 `dot_matrix` 纯几何检出颜色。
 
-2027 年方形 LED 点阵屏的 `dot_matrix` 纯 OpenCV 路径：中阈值蓝/红 mask 找候选（蓝 B≥150/B−G≥40/B−R≥60；红 R≥150/R−G≥40/R−B≥60），按过曝亮芯/亮度方差/内圈饱和度排除实心塑料；候选 ROI 内重建 mask → 凸包 → 边线 TLS 拟合取亚像素四角，并按凸包 IoU、边缘密度、填充率、过曝占比等拒真（中阈值全空时走宽松阈值兜底）。`armor` 的 `led_square` 通道仍保留旧 OWL 聚焦 + LED 精修路径。WSL 纯 OpenCV 切片（1440×810，单线程）实测 `dot_matrix`：官方蓝 106/106、红 110/110（同色命中、0 错色），额外蓝 `newarmor_out/frames` 101/101、额外红 `frames_red3` 99/99，150 张绿色胶带场景负样本 0 误检；`green_tape`：150/150 命中、216 张官方帧负样本 0 误检；检测均值约 4.2~5.1 ms/帧（PC 切片），Jetson 真机耗时以板端为准。改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json。
+2027 年方形 LED 点阵屏的 `dot_matrix` 纯 OpenCV 路径：中阈值蓝/红 mask 找候选（蓝 B≥150/B−G≥40/B−R≥60；红 R≥150/R−G≥40/R−B≥60），按过曝亮芯/亮度方差/内圈饱和度排除实心塑料；候选 ROI 内重建 mask → 凸包 → 边线 TLS 拟合取亚像素四角 → `outer_quad_fit.hpp` 沿法线扩到整屏外沿（光晕+灰壳轮廓；物点按 160×160 mm 对应外沿），并按凸包 IoU、边缘密度、填充率、过曝占比等拒真（中阈值全空时走宽松阈值兜底）。`armor` 的 `led_square` 通道仍保留旧 OWL 聚焦 + LED 精修路径。WSL 纯 OpenCV 切片（1440×810，单线程）实测 `dot_matrix`：官方蓝 106/106、红 110/110（同色命中、0 错色），额外蓝 `newarmor_out/frames` 101/101、额外红 `frames_red3` 99/99，150 张绿色胶带场景负样本 0 误检；`green_tape`：150/150 命中、216 张官方帧负样本 0 误检；检测均值约 4.2~5.1 ms/帧（PC 切片），Jetson 真机耗时以板端为准。改 `prompt` 或 `prompt_mode` 后**重启程序**生效；改提示词文本后用 `./set_prompt.sh`（或 `python3 tools/gen_owl_text_embed.py`）重新生成对应目标的 bin/json。
 
 ## 误检过滤
 
@@ -106,6 +106,8 @@ PC 看调试画面（Jetson 发到 `transport.debug.udp_host`，当前 `10.203.1
 单帧上限 `transport.debug.image_max_bytes: 30000`，超限自动降 JPEG 质量/缩图。目标解算结果由预测线程直接发 `vision_to_ec`（无 MPC）：`yaw_deg/pitch_deg` 为位置控制目标角，`yaw_rate_deg_s/pitch_rate_deg_s` 为角速度参考。控制帧按 `transport.ec.tx_hz: 100` 限速（100 Hz，`should_send` 取整节拍 10 ms，每拍取最新解算结果；解算未更新时零阶保持重发最新目标，超过 `min(100 ms, timeout_ms)` 无新解算则发 `valid=0` 心跳）；操作手提示帧 `assist_to_ec` 按 `transport.ec.assist_hz: 20` 限速（20 Hz，50 ms 节拍，在官方 0x0310 的 50 Hz 上限内）。
 
 两路辅助投影分开：PC 叠加（工业相机原图）的红十字/绿环用 `extrinsics` 相机→枪口外参（弹道从枪口出发、沿枪管方向；默认全 0 = 旧同轴行为）；C 板 `assist_to_ec` 的像素用 `referee_camera` 段（裁判/图传相机内参 + 相机→裁判相机外参）投影，`px_frame=1`、`img_w/img_h=referee_camera.img_w/img_h`。`referee_camera` 默认是占位值（单位旋转/零平移、1280×720 占位内参，`calibrated: false`），未标定也按占位值投影；标定方法见 `pc\calib\docs\采图指南--外参.md`。
+
+`vision_to_ec.fire_ready` 与 `assist_to_ec.will_hit` 共用几何命中判据：`cmd.shoot_flag`（距离 1.2~7 m、|ω|<400°/s、非外推帧）且当前实际云台角（含枪口外参、`delays_ms.shoot` 内云台角速度转动补偿）的红十字落点与目标预测命中点 `tgt_cam`（已含 `vision+solve+comm+shoot+flight` 提前量）横向差 ≤ `armor.half_w`、纵向差 ≤ `armor.half_h`。不含操作手反应时间；`assist.operator_reaction_ms`（默认 0）只给操作手显示的绿环/预测目标点加提前量。
 
 ## 更多文档
 

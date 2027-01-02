@@ -117,6 +117,11 @@ struct DebugFrame {
   float armor_cam[3] = {0.f, 0.f, 0.f};
   // VER 4 追加：视觉认为现在能不能打（1/0）。给 PC 复盘用，不是开火命令。
   uint8_t fire_ready = 0;
+  // VER 5 追加：给 PC 端按原图尺寸重画清晰矢量叠加用。
+  uint16_t img_w = 0;             // 四角点/标记坐标所在的原始画面宽
+  uint16_t img_h = 0;             // 原始画面高
+  uint8_t marks_valid = 0;        // bit0 drop / bit1 aim / bit2 target 有效；bit3 图像是无叠加底图
+  float drop_m = 0.f;             // 红十字落点下沉量 m（对应画布上的 "drop xx m"）
   std::vector<DebugDet> dets;
 };
 
@@ -178,6 +183,9 @@ struct LinkConfig {
   int image_max_width = 720;   // 超过就等比缩小再编码
   int image_quality = 80;      // JPEG 质量 1-100
   int image_max_bytes = 30000; // UDP 单帧（含帧头+CRC）字节上限；<=0 不限
+  // true：发给 PC 的 debug_image 用无叠加底图（本地显示/存图仍保留 Jetson 旧叠加）。
+  // PC viewer 用 debug_frame 的数值坐标重画清晰矢量；默认 false 保持旧消费者行为。
+  bool clean_base = false;
 };
 
 LinkConfig load_link_config(const cfg::Config& c, const std::string& section);

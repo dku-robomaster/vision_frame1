@@ -11,6 +11,28 @@ namespace rm {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kDegToRad = kPi / 180.0;
+
+// Rodrigues 转动：out = R(w)·p。w 是相机系转轴×转角（rad），
+// w = (pitch_rate·dt, yaw_rate·dt, 0) 时与 angle_solver 的转动补偿同一约定。
+void rotate_rodrigues(const double w[3], const double p[3], double out[3]) {
+  const double ang = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+  if (!(ang > 1e-12)) {
+    out[0] = p[0];
+    out[1] = p[1];
+    out[2] = p[2];
+    return;
+  }
+  const double kx = w[0] / ang, ky = w[1] / ang, kz = w[2] / ang;
+  const double c = std::cos(ang), sn = std::sin(ang);
+  const double dot = kx * p[0] + ky * p[1] + kz * p[2];
+  const double cx = ky * p[2] - kz * p[1];
+  const double cy = kz * p[0] - kx * p[2];
+  const double cz = kx * p[1] - ky * p[0];
+  const double omc = 1.0 - c;
+  out[0] = p[0] * c + cx * sn + kx * dot * omc;
+  out[1] = p[1] * c + cy * sn + ky * dot * omc;
+  out[2] = p[2] * c + cz * sn + kz * dot * omc;
+}
 }  // namespace
 
 void dir_world(double yaw, double pitch, double out[3]) {
@@ -152,12 +174,47 @@ AssistMarks compute_marks(double cur_yaw, double cur_pitch, double sol_yaw,
 
 bool will_hit_now(double cur_yaw, double cur_pitch, double sol_yaw, double sol_pitch,
                   const double tgt_cam[3], const BallisticsConfig& cfg,
-                  double half_w, double half_h) {
+                  double half_w, double half_h, const MuzzleExtrinsics& muzzle,
+                  const GimbalLead& lead) {
   if (half_w <= 0.0 || half_h <= 0.0) return false;
-  const AssistMarks m = compute_marks(cur_yaw, cur_pitch, sol_yaw, sol_pitch, tgt_cam, cfg);
-  if (!m.has_cross) return false;
-  const double dx = m.cross_p[0] - tgt_cam[0];
-  const double dy = m.cross_p[1] - tgt_cam[1];
+  const bool has_lead =
+      (lead.delay_s > 0.0) &&
+      (lead.yaw_rate_rad_s != 0.0 || lead.pitch_rate_rad_s != 0.0);
+  double cross_p[3] = {0, 0, 0};
+  bool has_cross = false;
+  if (!has_lead) {
+    // 默认路径：与旧版完全一致（只多了 muzzle，默认全 0 时逐位不变）
+    const AssistMarks m =
+        compute_marks(cur_yaw, cur_pitch, sol_yaw, sol_pitch, tgt_cam, cfg, muzzle);
+    if (!m.has_cross) return false;
+    for (int i = 0; i < 3; ++i) cross_p[i] = m.cross_p[i];
+    has_cross = true;
+  } else {
+    // 出膛前云台按估计角速度继续转 ω·delay_s：把出膛瞬间的枪管方向（及枪口偏移）
+    // 在当前相机系里表达，再用当前相机系的重力积分到目标深度平面。
+    if (tgt_cam[2] <= 0.05) return false;
+    const double w[3] = {lead.pitch_rate_rad_s * lead.delay_s,
+                         lead.yaw_rate_rad_s * lead.delay_s, 0.0};
+    double barrel_l[3], barrel[3];
+    muzzle_dir_camera(muzzle.yaw_deg, muzzle.pitch_deg, barrel_l);
+    rotate_rodrigues(w, barrel_l, barrel);
+    double g_cam[3];
+    gravity_in_camera(cur_yaw, cur_pitch, cfg.gravity, g_cam);
+    double origin[3] = {muzzle.x, muzzle.y, muzzle.z};
+    const bool has_offset =
+        (muzzle.x != 0.0 || muzzle.y != 0.0 || muzzle.z != 0.0);
+    if (has_offset) {
+      double rotated_origin[3];
+      rotate_rodrigues(w, origin, rotated_origin);
+      for (int i = 0; i < 3; ++i) origin[i] = rotated_origin[i];
+    }
+    has_cross = simulate_to_plane(barrel, g_cam, tgt_cam[2], cfg, cross_p, nullptr,
+                                  has_offset ? origin : nullptr);
+    if (!has_cross) return false;
+  }
+  if (!has_cross) return false;
+  const double dx = cross_p[0] - tgt_cam[0];
+  const double dy = cross_p[1] - tgt_cam[1];
   return std::fabs(dx) <= half_w && std::fabs(dy) <= half_h;
 }
 
